@@ -9,8 +9,16 @@ export const MESH_PRESENCE_MAX_URL_LENGTH = 256;
 
 // C0, DEL and C1: a terminal or log reading them could be made to show or do something else.
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
+const CONTROL_CHARACTERS_GLOBAL = new RegExp(CONTROL_CHARACTERS.source, "gu");
+
+/** Whether text another machine supplied holds a character a terminal would act on. */
+export const containsControlCharacters = (text: string) => CONTROL_CHARACTERS.test(text);
+
+/** Text from another machine as a terminal may print it: control characters become U+FFFD. */
+export const printableText = (text: string) => text.replace(CONTROL_CHARACTERS_GLOBAL, "\ufffd");
+
 const hasNoControlCharacters = Schema.makeFilter((text: string) =>
-  CONTROL_CHARACTERS.test(text) ? "must not contain control characters" : undefined,
+  containsControlCharacters(text) ? "must not contain control characters" : undefined,
 );
 
 /**
@@ -71,13 +79,19 @@ export type PeerLinkTrustDiscoveredInput = typeof PeerLinkTrustDiscoveredInput.T
  */
 export const MESH_IDENTITY_PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
 
+/** The longest origin a proof request may name, so the whole request is a few hundred bytes. */
+export const MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH = 256;
+
 export const MeshIdentityProofRequest = Schema.Struct({
   /** 32 fresh random bytes, base64url. */
   nonce: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u)),
-  /** The address the caller reached this server at, which the signature covers. */
+  /**
+   * The address the caller says it used. The signature covers it, but the server cannot check
+   * it, so it binds nothing against a relay; the encrypted channel binds the proof instead.
+   */
   origin: Schema.String.check(
     Schema.isNonEmpty(),
-    Schema.isMaxLength(MESH_PRESENCE_MAX_URL_LENGTH),
+    Schema.isMaxLength(MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH),
   ),
 });
 export type MeshIdentityProofRequest = typeof MeshIdentityProofRequest.Type;

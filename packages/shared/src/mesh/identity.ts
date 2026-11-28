@@ -369,8 +369,8 @@ export function verifyMeshPresence(
 
 /**
  * A server's answer to a fresh nonce: its signature, with its mesh identity key, over the nonce,
- * its environment and the address the caller reached it at. It shows the answering server holds
- * the private key, which a copied public key in a descriptor does not.
+ * its environment and the origin the caller names. It shows that whoever answered can reach the
+ * key's holder, which a copied public key does not; it does not stop a relay to that holder.
  */
 export function signMeshIdentityProof(input: {
   readonly identityPrivateKey: Uint8Array;

@@ -92,6 +92,13 @@ export class PeerLinkError extends Schema.TaggedError<PeerLinkError>()("PeerLink
     "unknown_link",
     "storage",
     "disabled",
+    /**
+     * A discovered machine is listed, but trusting it waits for the encrypted mesh channel: it
+     * announces only plain-http addresses, to which no pairing code is sent.
+     */
+    "needs_encrypted_channel",
+    /** The machine proved an identity other than the one approved for its link. */
+    "identity_changed",
   ]),
   message: Schema.String,
   /** The environment that answered at the addresses of the one the user picked, when one did. */
