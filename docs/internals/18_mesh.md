@@ -12,27 +12,38 @@ records the decisions; [`packages/shared/src/mesh`](../../packages/shared/src/me
 Each environment has a mesh identity key (Ed25519), separate from its T3 Connect relay key so that
 rotating or losing one leaves the other. It lives in the server's secret store, and the descriptor
 names its public half as `meshIdentityKey`. Its fingerprint (160 bits of SHA-256, grouped base32) is
-what people compare. Every signed statement (presence, static key certificate, initiator hello) has
-its own signing context, so a signature for one never verifies as another.
+what people compare; `t3 environment discovered` prints the machine's own. Every signed statement
+(presence, identity proof, static key certificate, initiator hello) has its own signing context,
+so a signature for one never verifies as another.
 
 ## Discovery
 
 - **LAN multicast, no external service.** Each server sends a signed presence statement to an IPv4
   Local Scope group (RFC 2365) on its own UDP port, with TTL 1, on every real interface, at a fixed
   interval and at once when its interfaces change. On start it first sends a query, which others
-  answer (rate limited) so it fills its list without waiting an interval.
+  answer (at most once per spacing) so it fills its list without waiting an interval.
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
   machines from their server's `peerLinks.discovered`.
-- **A statement proves key possession, nothing more.** It carries the environment id, label, the
-  addresses it serves at (what `DirectEndpoints` advertises) and a lifetime of minutes, signed by
-  the identity key it names. Tampered, expired or foreign-protocol datagrams are dropped. A copied
-  statement cannot carry another key, so two machines claiming one id show two fingerprints.
-- **Where it runs.** Only where linked environments are on and managed policy lets remote clients
-  in; otherwise the server neither announces nor listens. A port it cannot bind leaves discovery off
-  and logged, never the server down. What it hears is kept for three intervals and saved in the
-  state directory, so `t3 environment` lists it without a running server.
+- **A statement proves key possession, nothing more.** It carries the environment id, label and
+  addresses, valid for 90 seconds, signed by the identity key it names. Tampered, expired,
+  foreign-protocol or unprintable statements are dropped; the label and addresses are checked with
+  the same schemas the listing stores, so whatever verifies can be listed. Two machines claiming
+  one id show as two entries with two fingerprints.
+- **What it discloses.** The statement names the machine and its addresses to everyone on the
+  network, so it is a separate opt-in (`meshDiscoveryEnabled`) on top of linked environments, and
+  managed policy must let remote clients in. Each interface announces only the addresses on its
+  own subnet: a host name, or an address on another network such as a tailnet, never goes out.
+- **What it accepts.** Only datagrams from a private, link-local or loopback source on one of this
+  machine's subnets are read, so a unicast flood to a public interface is dropped unread. What is
+  heard is capped (the oldest entry is evicted) and saved to the state directory at most once per
+  spacing plus at each sweep, so `t3 environment` lists it without a running server and a flood
+  costs bounded memory and writes.
+- **Where it runs.** The socket is bound only while discovery is on. Turning it off closes the
+  socket and forgets what was heard; a port another program holds leaves discovery off, logged,
+  and retried at the next interval, never the server down. The `meshDiscovery` capability says the
+  server can do this, so clients can offer the switch; the setting says whether it is on.
 
 ## Trust
 
@@ -42,13 +53,19 @@ an already trusted machine opens.
 - A discovered machine is listed (`peerLinks.discovered`, `t3 environment discovered`, and after the
   links in `t3 environment list`) with its fingerprint. It has no access here and this machine
   sends it nothing: no pairing code, no token, no request.
-- Trusting reuses peer linking unchanged. `peerLinks.trustDiscovered` (and
-  `t3 environment trust <id> --fingerprint ... --pairing-code ...`) links through the addresses the
-  machine announced with a pairing code from it, which is the owner's approval. The link carries
-  `expectedFingerprint`: an address whose descriptor names another identity, or none, is skipped
-  before the code is sent, so what the owner compared is what gets linked. Over plain HTTP this
-  binds only as far as the route can be trusted, which is why plain-HTTP LAN addresses stay
-  refused until the encrypted channel below carries them.
+- Trusting is linking with one addition. `peerLinks.trustDiscovered` (and
+  `t3 environment trust <id> --fingerprint ... --pairing-code ...`) links an entry still present,
+  through the addresses it announced, with a pairing code from it, which is the owner's approval.
+  The link carries `expectedFingerprint`: before any pairing code is sent, the answering server
+  must sign a fresh nonce, its environment and the address used with the private half of the key
+  of that fingerprint (`/.well-known/t3/mesh-identity-proof`). A server that only copied the
+  public key or the announcement cannot. The proven key is stored on the link
+  (`PeerLink.meshIdentityKey`) for the encrypted channel to pin.
+- **What the proof does not stop.** Over plain HTTP an active relay at the announced address can
+  pass the nonce to the real machine and its answer back. Plain HTTP is accepted only to loopback
+  or a tailnet address, and the Noise channel below closes this gap by binding the proof to the
+  channel ([#65](https://github.com/Mearman/t3code/issues/65)); until then plain-HTTP LAN
+  addresses stay refused.
 - The other approval path is a client paired with both machines: it already mints a code on one
   for the other through `peerLinks.pairLink`, and the client surfaces will offer discovered
   machines there ([#68](https://github.com/Mearman/t3code/issues/68),
@@ -57,8 +74,8 @@ an already trusted machine opens.
 
 ## Routes
 
-Linking and client connections both travel inside a Noise NK channel to the target's pinned
-identity (the channel, certificate and mux are in `packages/shared/src/mesh`). Under it a router
+Linking and client connections both travel inside a Noise NK channel to the identity stored on
+the link (the channel, certificate and mux are in `packages/shared/src/mesh`). Under it a router
 chooses the physical path: any announced address, any https origin, or a relay. Each candidate is
 probed with the same handshake that will carry the traffic, scored by smoothed round trip, and the
 best plus one warm standby kept; new streams move when a candidate is clearly better or the active
