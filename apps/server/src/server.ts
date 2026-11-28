@@ -116,6 +116,8 @@ import * as MeshChannelKey from "./mesh/MeshChannelKey.ts";
 import * as MeshChannelRoute from "./mesh/MeshChannelRoute.ts";
 import * as MeshChannels from "./mesh/MeshChannels.ts";
 import * as MeshIdentity from "./mesh/MeshIdentity.ts";
+import * as MeshRelay from "./mesh/MeshRelay.ts";
+import * as MeshRelayRoute from "./mesh/MeshRelayRoute.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -1017,8 +1019,9 @@ const layerMakeRoutes = Layer.mergeAll(
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
-    MeshChannelRoute.layer.pipe(
-      Layer.provide(MeshChannelKey.layer.pipe(Layer.provide(MeshIdentity.layer))),
+    // One channel key for both: a relayed channel ends at the same certified static key.
+    Layer.mergeAll(MeshChannelRoute.layer, MeshRelayRoute.layer).pipe(
+      Layer.provide(MeshChannelKey.layer.pipe(Layer.provideMerge(MeshIdentity.layer))),
     ),
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
@@ -1060,6 +1063,8 @@ const layerMakeRoutes = Layer.mergeAll(
       PeerClientPairing.layer,
       // Announces this environment and lists the ones it hears, untrusted until linked.
       MeshDiscovery.layer.pipe(Layer.provide(MeshDiscoveryTransport.layerUdp())),
+      // Reaches pinned machines with no direct route through other pinned machines.
+      MeshRelay.layer,
     ).pipe(Layer.provideMerge(PeerMcpClient.layer), Layer.provideMerge(PeerLinks.layer)),
   ),
   Layer.provide(

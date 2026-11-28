@@ -53,6 +53,24 @@ export interface MeshRouteEntry {
   readonly urls: ReadonlyArray<string>;
 }
 
+/**
+ * Opens a channel to the identity of `fingerprint` other than at its own addresses, as through a
+ * relay; `heard` is its announcement, if any. The channel keeps alive on `clock.every`, bounds its
+ * handshake on `clock.after`, and a route that stops answering is reported through
+ * `clock.onMissed`, its `url` the route's key.
+ * Fails with `MeshChannelError`.
+ */
+export type MeshRelayDialer = (
+  fingerprint: string,
+  heard: MeshRoute | undefined,
+  onClosed: (channel: MeshChannel) => void,
+  clock: {
+    readonly every: (ms: number, tick: () => void) => () => void;
+    readonly after: (ms: number, run: () => void) => () => void;
+    readonly onMissed: (failure: MeshRouteFailure) => void;
+  },
+) => Promise<MeshChannel>;
+
 const MeshChannelFailure = Schema.Literals([
   "no_route",
   "no_channel",
@@ -86,6 +104,12 @@ const FAILURE_ORDER: ReadonlyArray<MeshChannelFailure> = [
   "unreachable",
   "no_route",
 ];
+
+const mostSpecific = (failures: ReadonlyArray<MeshChannelFailure>) =>
+  FAILURE_ORDER.find((failure) => failures.includes(failure)) ?? "no_route";
+
+const failureOf = (error: unknown): MeshChannelFailure =>
+  isMeshChannelError(error) ? error.failure : "unreachable";
 
 const MESH_DIAL_TIMEOUT = Duration.seconds(10);
 const EMPTY = new Uint8Array(0);
@@ -287,6 +311,8 @@ const makeMeshChannels = (options: {
   /** Runs `run` once after `ms` on the layer's clock unless the returned cancel runs first. */
   readonly after: (ms: number, run: () => void) => () => void;
   readonly onRouteFailed: (failure: MeshRouteFailure) => void;
+  /** Tried when the identity has no address heard here, or none of them opened. */
+  readonly relay: () => MeshRelayDialer | undefined;
 }) => {
   const open = new Map<string, Promise<LiveChannel>>();
   const live = new Set<MeshChannel>();
@@ -339,8 +365,7 @@ const makeMeshChannels = (options: {
         failures.push(isMeshChannelError(error) ? error.failure : "unreachable");
       }
     }
-    const worst = FAILURE_ORDER.find((failure) => failures.includes(failure)) ?? "no_route";
-    throw channelError(worst);
+    throw channelError(mostSpecific(failures));
   };
 
   const connect = (fingerprint: string): Promise<LiveChannel> => {
@@ -348,7 +373,10 @@ const makeMeshChannels = (options: {
     const current = open.get(key);
     if (current !== undefined) return current;
     const route = resolveRoute(key);
-    if (route === undefined) return Promise.reject(channelError("no_route"));
+    const relay = options.relay();
+    if (route === undefined && relay === undefined) {
+      return Promise.reject(channelError("no_route"));
+    }
     // A closed, failed or draining channel leaves the cache, so the next request opens a fresh one;
     // a draining one serves the streams already on it, and this side closes it once it is empty.
     const uncache = () => {
@@ -365,7 +393,22 @@ const makeMeshChannels = (options: {
       if (closed !== undefined) live.delete(closed);
       uncache();
     };
-    const opening = establish(route, key, { onClosed: forget, onDrain: drain });
+    const relayed = (): Promise<LiveChannel> =>
+      relay === undefined
+        ? Promise.reject(channelError("no_route"))
+        : relay(key, route, forget, {
+            every: options.every,
+            after: options.after,
+            onMissed: options.onRouteFailed,
+          }).then((channel) => ({ channel }));
+    const opening =
+      route === undefined
+        ? relayed()
+        : establish(route, key, { onClosed: forget, onDrain: drain }).catch((direct: unknown) =>
+            relayed().catch((relayError: unknown) => {
+              throw channelError(mostSpecific([failureOf(direct), failureOf(relayError)]));
+            }),
+          );
     open.set(key, opening);
     opening.then(
       ({ channel }) => {
@@ -524,6 +567,17 @@ export const MeshKeepaliveSchedule = Context.Reference("t3/mesh/MeshChannels/Kee
   defaultValue: () => everyOnClock,
 });
 
+/** The same channels as `MeshChannels`, at the level a relay works: whole channels. */
+export class MeshChannelPaths extends Context.Service<
+  MeshChannelPaths,
+  {
+    /** The open channel to the identity of `fingerprint`, opening one if need be. */
+    readonly channel: (fingerprint: string) => Effect.Effect<MeshChannel, MeshChannelError>;
+    /** How identities with no direct route are reached; see `MeshRelayDialer`. */
+    readonly setRelay: (dialer: MeshRelayDialer) => Effect.Effect<void>;
+  }
+>()("t3/mesh/MeshChannels/MeshChannelPaths") {}
+
 /** The channels; `layerHttpClient` is the client that sends mesh origins through them. */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -533,8 +587,10 @@ export const layer = Layer.unwrap(
     // Dial deadlines run as fibers on this layer's clock, so tests drive them with TestClock.
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     let routes: () => ReadonlyArray<MeshRouteEntry> = () => [];
+    let relay: MeshRelayDialer | undefined;
     const channels = makeMeshChannels({
       routes: () => routes(),
+      relay: () => relay,
       nowSeconds: () => Math.floor(clock.currentTimeMillisUnsafe() / 1000),
       every: (ms, tick) => schedule(ms, tick, runFork),
       after: (ms, run) => {
@@ -575,6 +631,23 @@ export const layer = Layer.unwrap(
               try: () => channels.connect(fingerprint),
               catch: (error) =>
                 openFailure(isMeshChannelError(error) ? error.failure : "unreachable", label),
+            });
+          }),
+        }),
+      ),
+      Layer.succeed(
+        MeshChannelPaths,
+        MeshChannelPaths.of({
+          channel: Effect.fn("MeshChannels.channel")(function* (fingerprint) {
+            const live = yield* Effect.tryPromise({
+              try: () => channels.connect(fingerprint),
+              catch: (error) => (isMeshChannelError(error) ? error : channelError("unreachable")),
+            });
+            return live.channel;
+          }),
+          setRelay: Effect.fn("MeshChannels.setRelay")(function* (dialer) {
+            yield* Effect.sync(() => {
+              relay = dialer;
             });
           }),
         }),

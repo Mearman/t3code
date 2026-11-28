@@ -33,7 +33,7 @@ import type * as Socket from "effect/socket/Socket";
 import { resolveClientIpAddress } from "../auth/utils.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
-import { MeshStreamSocket } from "./MeshStreamSocket.ts";
+import { type MeshStreamAddresses, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 /** One pool's bounds: channels at once in total and from one source. */
 interface PoolLimits {
@@ -232,7 +232,7 @@ export const evictionFor = <P extends Provisional>(
   return undefined;
 };
 
-interface RouteState {
+export interface RouteState {
   readonly provisional: Set<Provisional>;
   readonly anonymous: ReturnType<typeof makeChannelAdmissions>;
   readonly authenticated: ReturnType<typeof makeChannelAdmissions>;
@@ -247,13 +247,30 @@ interface RouteState {
 const encoder = new TextEncoder();
 const silent = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
 
-const serveChannel = Effect.fn("MeshChannel.serve")(function* (
+/** Where a stream inside a channel went: the listener, and whether its channel was relayed. */
+export interface MeshStreamOrigin {
+  readonly server: NodeHttp.Server;
+  readonly relayed: boolean;
+}
+
+const streamOrigins = new WeakMap<object, MeshStreamOrigin>();
+
+/** The origin of `connection` when it is a stream inside a channel this server answered. */
+export const meshStreamOrigin = (connection: object): MeshStreamOrigin | undefined =>
+  streamOrigins.get(connection);
+
+/**
+ * Answers the channel's handshake on `request`'s upgraded connection, then hands each stream to
+ * `origin.server` reporting `addresses` as its own.
+ */
+export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   state: RouteState,
   input: {
     readonly request: HttpServerRequest.HttpServerRequest;
-    readonly connection: NodeHttp.IncomingMessage["socket"];
+    /** The source its pool slots are counted against. */
     readonly clientAddress: string;
-    readonly server: NodeHttp.Server;
+    readonly addresses: MeshStreamAddresses;
+    readonly origin: MeshStreamOrigin;
     /** The admitted pool slot; promotion swaps it for an authenticated one. */
     release: () => void;
     authenticated: boolean;
@@ -262,7 +279,7 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   },
 ) {
   const { key, limits } = state;
-  const { connection, server } = input;
+  const { addresses, origin } = input;
   // However the channel ends (linking off, overflow, a violation), the connection goes with it.
   const closing = yield* Queue.unbounded<void>();
   const closeNow = () => {
@@ -327,14 +344,6 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     Effect.forever,
     Effect.forkScoped,
   );
-  // The outer connection's client, as the server would see it there: inner forwarding headers
-  // are the initiator's own words, so `auth/utils` never trusts them on a mesh stream.
-  const addresses = {
-    remoteAddress: input.clientAddress,
-    remotePort: connection.remotePort,
-    localAddress: connection.localAddress,
-    localPort: connection.localPort,
-  };
   const sendTicket = () => {
     channel.open("control", encoder.encode(`ticket ${state.tickets.issue()}`), silent);
   };
@@ -395,7 +404,8 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
       const stream = new MeshStreamSocket(channel, addresses);
       stream.onAuthenticated = promote;
       stream.attach(streamId);
-      server.emit("connection", stream);
+      streamOrigins.set(stream, origin);
+      origin.server.emit("connection", stream);
       return stream.handlers;
     },
     onClose: closeNow,
@@ -470,11 +480,19 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
       headers: { "retry-after": "30" },
     });
   }
+  // The outer connection's client, as the server would see it there: inner forwarding headers
+  // are the initiator's own words, so `auth/utils` never trusts them on a mesh stream.
+  const addresses = {
+    remoteAddress: clientAddress,
+    remotePort: connection.remotePort,
+    localAddress: connection.localAddress,
+    localPort: connection.localPort,
+  };
   const admitted = {
     request,
-    connection,
     clientAddress,
-    server,
+    addresses,
+    origin: { server, relayed: false },
     release,
     authenticated: ticketed,
     ticket: ticketed ? ticket : undefined,
@@ -493,34 +511,45 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   return HttpServerResponse.empty();
 });
 
+/**
+ * What one route answering channels holds: its pools, tickets and the channels it admitted, which
+ * turning linking off closes, handshaking ones included.
+ */
+export const makeRouteState = Effect.fn("MeshChannel.makeRouteState")(function* (
+  key: MeshChannelKey.MeshChannelKey["Service"],
+  settings: ServerSettings.ServerSettingsService["Service"],
+  limits: Limits,
+) {
+  const clock = yield* Clock.Clock;
+  const open = new Set<() => void>();
+  yield* settings.streamChanges.pipe(
+    Stream.runForEach((changed) =>
+      Effect.sync(() => {
+        if (changed.linkedEnvironmentsEnabled) return;
+        for (const close of open) close();
+      }),
+    ),
+    Effect.forkScoped,
+  );
+  return {
+    provisional: new Set(),
+    anonymous: makeChannelAdmissions(limits.anonymous),
+    authenticated: makeChannelAdmissions(limits.authenticated),
+    tickets: makeTickets(limits.ticketLifetime, () => clock.currentTimeMillisUnsafe()),
+    key,
+    settings,
+    limits,
+    open,
+  } satisfies RouteState;
+});
+
 /** The responder: the channel's handshake, then each stream replayed into this server. */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const key = yield* MeshChannelKey.MeshChannelKey;
     const settings = yield* ServerSettings.ServerSettingsService;
     const limits = yield* MeshChannelLimits;
-    const clock = yield* Clock.Clock;
-    const open = new Set<() => void>();
-    // Turning linking off closes every channel admitted, handshaking ones included.
-    yield* settings.streamChanges.pipe(
-      Stream.runForEach((changed) =>
-        Effect.sync(() => {
-          if (changed.linkedEnvironmentsEnabled) return;
-          for (const close of open) close();
-        }),
-      ),
-      Effect.forkScoped,
-    );
-    const state: RouteState = {
-      provisional: new Set(),
-      anonymous: makeChannelAdmissions(limits.anonymous),
-      authenticated: makeChannelAdmissions(limits.authenticated),
-      tickets: makeTickets(limits.ticketLifetime, () => clock.currentTimeMillisUnsafe()),
-      key,
-      settings,
-      limits,
-      open,
-    };
+    const state = yield* makeRouteState(key, settings, limits);
     return HttpRouter.add("GET", MESH_CHANNEL_ROUTE, handler(state));
   }),
 );
