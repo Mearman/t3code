@@ -30,7 +30,10 @@ export const MESH_DISCOVERED_TTL = Duration.times(MESH_ANNOUNCE_INTERVAL, 3);
  * evicting live entries would let a flood push every real machine out.
  */
 export const MESH_DISCOVERED_MAX_ENTRIES = 64;
-/** The most entries one source address may hold, so one sender cannot fill the list. */
+/**
+ * The most entries one source address may hold, so one sender cannot fill the list. It counts
+ * environments, so a host running more than this many has the rest refused (issue 75).
+ */
 export const MESH_DISCOVERED_MAX_PER_SOURCE = 4;
 /** A newcomer is saved at once unless the file was written this recently; the sweep saves it. */
 export const MESH_DISCOVERED_SAVE_SPACING = Duration.seconds(5);
@@ -188,7 +191,9 @@ export const toDiscoveredEnvironment = (entry: DiscoveredEntry): DiscoveredEnvir
  */
 export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
   discovery: { readonly active: boolean; readonly entries: ReadonlyArray<DiscoveredEntry> },
-  input: PeerLinkTrustDiscoveredInput,
+  // The CLI may omit the fingerprint and code while trust always refuses, so none is minted.
+  input: Pick<PeerLinkTrustDiscoveredInput, "environmentId"> &
+    Partial<Pick<PeerLinkTrustDiscoveredInput, "fingerprint">>,
 ) {
   if (!discovery.active) {
     return yield* new PeerLinkError({ reason: "disabled", message: DISCOVERY_OFF_MESSAGE });
@@ -200,13 +205,16 @@ export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
     return (
       candidate.environmentId === input.environmentId &&
       key !== undefined &&
-      meshIdentityFingerprintMatches(key, input.fingerprint)
+      (input.fingerprint === undefined || meshIdentityFingerprintMatches(key, input.fingerprint))
     );
   });
   if (entry === undefined) {
     return yield* new PeerLinkError({
       reason: "unknown_link",
-      message: `No environment ${input.environmentId} with fingerprint ${input.fingerprint} has been discovered here.`,
+      message:
+        input.fingerprint === undefined
+          ? `No environment ${input.environmentId} has been discovered here.`
+          : `No environment ${input.environmentId} with fingerprint ${input.fingerprint} has been discovered here.`,
     });
   }
   // Discovery announces plain-http addresses on the local network, and no pairing code is sent

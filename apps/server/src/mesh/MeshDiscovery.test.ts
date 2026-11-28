@@ -315,7 +315,7 @@ it.effect("trusts only a present entry, at the id and fingerprint it was heard w
       discovery: { active: boolean; entries: ReadonlyArray<DiscoveredEntry> },
       input: { environmentId: EnvironmentId; fingerprint: string },
     ) =>
-      trustDiscovered(discovery, { ...input, pairingCode: "unused", access: "auto" }).pipe(
+      trustDiscovered(discovery, input).pipe(
         Effect.flip,
         Effect.map((error) => error.reason),
       );

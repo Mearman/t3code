@@ -416,11 +416,15 @@ const environmentTrustCommand = Command.make("trust", {
   ),
   fingerprint: Flag.String("fingerprint").pipe(
     Flag.withDescription(
-      "The fingerprint you compared with the one that environment shows (`t3 environment discovered` there). Nothing is sent to a server that cannot prove it holds that identity.",
+      "The fingerprint you compared with the one that environment shows (`t3 environment discovered` there). Optional until trust is available.",
     ),
+    Flag.optional,
   ),
   pairingCode: Flag.String("pairing-code").pipe(
-    Flag.withDescription("A pairing code from that environment (`t3 pair` there)."),
+    Flag.withDescription(
+      "A pairing code from that environment (`t3 pair` there). Optional until trust is available, so mint none for now.",
+    ),
+    Flag.optional,
   ),
   access: Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
     Flag.withDescription(
@@ -435,13 +439,15 @@ const environmentTrustCommand = Command.make("trust", {
   Command.withHandler((flags) =>
     runWithPeerLinks(flags, (_links, discovered) =>
       Effect.gen(function* () {
+        // The code and access are unused while trust refuses; issue 65 brings them into play.
         return yield* trustDiscovered(
           { active: discovered.active, entries: yield* discovered.entries },
           {
             environmentId: EnvironmentId.make(flags.environmentId),
-            fingerprint: flags.fingerprint,
-            pairingCode: flags.pairingCode,
-            access: flags.access,
+            ...Option.match(flags.fingerprint, {
+              onNone: () => ({}),
+              onSome: (fingerprint) => ({ fingerprint }),
+            }),
           },
         );
       }),

@@ -206,6 +206,15 @@ it.effect("lists discovered machines as untrusted and refuses to trust one yet",
       expect(refused).toMatchObject({
         userMessage: expect.stringContaining("needs the encrypted mesh channel"),
       });
+      // No pairing code or fingerprint is needed for a command that refuses, so none is minted.
+      const bare = yield* cli(["environment", "trust", "environment-studio"]).pipe(Effect.flip);
+      expect(bare).toMatchObject({
+        userMessage: expect.stringContaining("needs the encrypted mesh channel"),
+      });
+      const unknown = yield* cli(["environment", "trust", "environment-unheard"]).pipe(Effect.flip);
+      expect(unknown).toMatchObject({
+        userMessage: "No environment environment-unheard has been discovered here.",
+      });
       // A fingerprint the user typed is printed back without anything a terminal acts on.
       const hostile = yield* cli([
         "environment",
