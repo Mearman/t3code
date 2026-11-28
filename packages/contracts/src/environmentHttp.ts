@@ -72,6 +72,11 @@ import {
   EnvironmentSpeechTranscriptionResult,
 } from "./speech.ts";
 import { PeerLinkClientPairingCredential, PeerLinkClientPairingRequest } from "./peerLink.ts";
+import {
+  MESH_IDENTITY_PROOF_ROUTE,
+  MeshIdentityProof,
+  MeshIdentityProofRequest,
+} from "./meshDiscovery.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
   OrchestrationV2ShellHttpSnapshot,
@@ -592,6 +597,14 @@ class EnvironmentMetadataHttpApi extends HttpApiGroup.make("metadata").add(
   }),
 ) {}
 
+/** Public like the descriptor: anyone may ask, and the answer proves only key possession. */
+class EnvironmentMeshIdentityHttpApi extends HttpApiGroup.make("meshIdentity").add(
+  HttpApiEndpoint.post("proof", MESH_IDENTITY_PROOF_ROUTE, {
+    payload: MeshIdentityProofRequest,
+    success: MeshIdentityProof,
+  }),
+) {}
+
 class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
   .add(
     HttpApiEndpoint.get("session", "/api/auth/session", {
@@ -1102,6 +1115,7 @@ class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
 
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
+  .add(EnvironmentMeshIdentityHttpApi)
   .add(EnvironmentAuthHttpApi)
   .add(EnvironmentMcpOAuthHttpApi)
   .add(EnvironmentOrchestrationHttpApi)
