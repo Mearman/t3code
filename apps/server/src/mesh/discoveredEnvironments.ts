@@ -197,7 +197,7 @@ export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
   input: PeerLinkTrustDiscoveredInput,
   mesh: {
     readonly links: PeerLinks.PeerLinks["Service"];
-    readonly channels: MeshChannels.MeshChannels["Service"];
+    readonly channels: Pick<MeshChannels.MeshChannels["Service"], "open">;
   },
 ) {
   if (!discovery.active) {

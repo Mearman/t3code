@@ -234,8 +234,10 @@ const make = Effect.gen(function* () {
       receive(bytes, source).pipe(
         Effect.catchCause((cause) => Effect.logWarning("Mesh discovery dropped a datagram", cause)),
       ),
+    // Routes are measured again too, so channels leave an address the change took away.
     onNetworkChange: announce.pipe(
       Effect.catchCause((cause) => Effect.logWarning("Mesh discovery announcement failed", cause)),
+      Effect.andThen(channels.networkChanged),
     ),
   };
 
