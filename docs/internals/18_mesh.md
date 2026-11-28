@@ -20,13 +20,14 @@ so a signature for one never verifies as another.
 
 - **LAN multicast, no external service.** Each server sends a signed presence statement to an IPv4
   Local Scope group (RFC 2365) and to an IPv6 link-local group (`ff02`) on its own UDP port, with
-  TTL and hop limit 1, on every real interface, at a fixed interval and at once when its interfaces
-  change. The two families have their own sockets, so a network with no IPv4 is discovered over IPv6
-  and the reverse. IPv6 is joined once per interface by scope (the interface name, or its index on
-  Windows) and sent from that interface's link-local address, never one per address, since several
-  senders on one link would each replace the last announcement heard. On start it first sends a
-  query, which others answer (at most once per spacing) so it fills its list without waiting an
-  interval.
+  TTL and hop limit 1, on every real interface (no container bridge, no peer-to-peer radio link such
+  as `awdl`, and for IPv6 no tunnel), at a fixed interval and at once when its interfaces change.
+  The two families have their own sockets, so a network with no IPv4 is discovered over IPv6 and the
+  reverse. IPv6 is joined once per interface by scope (the interface name, or its index on Windows,
+  where the socket layer reads a name as scope zero) and sent from that interface's link-local
+  address, never one per address, since several senders on one link would each replace the last
+  announcement heard. On start it first sends a query, which others answer (at most once per
+  spacing) so it fills its list without waiting an interval.
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
@@ -41,9 +42,11 @@ so a signature for one never verifies as another.
   and the addresses on that network. The id and key are stable, so anyone who hears them can
   recognise the machine on every network it joins. That is why discovery is a separate opt-in
   (`meshDiscoveryEnabled`) on top of linked environments, with managed policy letting remote
-  clients in. Each interface announces only the addresses on a network it is on (an IPv6
-  interface may hold several prefixes): a host name, or an address on another network such as a
-  tailnet, never goes out.
+  clients in. Each interface announces only addresses it holds, an exact match and never a
+  prefix: an address a router advertisement or a DHCP netmask merely places in range of the
+  interface is not announced on it, and neither is a host name or an address on another network
+  such as a tailnet. A link-local address still in duplicate-address detection is retried at the
+  next poll.
 - **What it accepts.** Only datagrams from a private, link-local or loopback IPv4 source, or a
   link-local or unique-local IPv6 source, on one of this machine's subnets are read. fe80::/64 is
   the same on every link, so an IPv6 link-local source also has to arrive in the zone of an
