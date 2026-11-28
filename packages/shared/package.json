@@ -711,6 +711,10 @@
       "types": "./src/mesh/mux.ts",
       "import": "./src/mesh/mux.ts"
     },
+    "./mesh/relay": {
+      "types": "./src/mesh/relay.ts",
+      "import": "./src/mesh/relay.ts"
+    },
     "./mesh/channel": {
       "types": "./src/mesh/channel.ts",
       "import": "./src/mesh/channel.ts"

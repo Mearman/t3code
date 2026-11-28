@@ -1,0 +1,54 @@
+import { describe, expect, it } from "@effect/vitest";
+
+import {
+  createMeshRelayAdmissions,
+  MESH_RELAY_DEFAULT_LIMITS,
+  meshRelayRouteCandidate,
+  normaliseMeshFingerprint,
+} from "./relay.ts";
+
+// Grouped and in lower case, as a person might type it.
+const FINGERPRINT = "abcd-efgh-ijkl-mnop-qrst-uvwx-yz23-4567";
+const NORMALISED = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+describe("mesh relay", () => {
+  it("names a relay route by the fingerprint it goes through, however it was written", () => {
+    expect(meshRelayRouteCandidate(FINGERPRINT)).toEqual({
+      key: `relay:${NORMALISED}`,
+      kind: "relay",
+      via: NORMALISED,
+    });
+    expect(normaliseMeshFingerprint("not a fingerprint")).toBeUndefined();
+  });
+
+  it("refills a source's allowance over time, and not by reopening a channel", () => {
+    let now = 0;
+    const admissions = createMeshRelayAdmissions(
+      { ...MESH_RELAY_DEFAULT_LIMITS, burstBytesPerSource: 100, bytesPerSecondPerSource: 10 },
+      () => now,
+    );
+    const first = admissions.acquire("a");
+    expect(first?.spend(100)).toBe(true);
+    expect(first?.spend(1)).toBe(false);
+    first?.release();
+    expect(admissions.acquire("a")).toBeUndefined();
+    expect(admissions.acquire("b")).toBeDefined();
+    now = 1_000;
+    expect(admissions.acquire("a")?.spend(9)).toBe(true);
+  });
+
+  it("counts channels from every source together and from each", () => {
+    const admissions = createMeshRelayAdmissions(
+      { ...MESH_RELAY_DEFAULT_LIMITS, maxChannels: 2, maxChannelsPerSource: 1 },
+      () => 0,
+    );
+    const a = admissions.acquire("a");
+    expect(admissions.acquire("a")).toBeUndefined();
+    expect(admissions.acquire("b")).toBeDefined();
+    expect(admissions.acquire("c")).toBeUndefined();
+    a?.release();
+    a?.release();
+    expect(admissions.open).toBe(1);
+    expect(admissions.acquire("c")).toBeDefined();
+  });
+});
