@@ -5,6 +5,7 @@ import {
   EnvironmentHttpApi,
   EnvironmentId,
   type ExecutionEnvironmentCapabilities,
+  type ExecutionEnvironmentDescriptor,
   MCP_PEER_LINK_SOFTWARE_ID,
   type PeerLink,
   type PeerLinkCreateInput,
@@ -38,7 +39,9 @@ import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
 import {
   decodeMeshIdentityKey,
+  MESH_IDENTITY_PROOF_NONCE_BYTES,
   meshIdentityFingerprintMatches,
+  verifyMeshIdentityProof,
 } from "@t3tools/shared/mesh/identity";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -48,6 +51,7 @@ import { PRODUCT_NAME, UPSTREAM_PRODUCT_NAME } from "@t3tools/shared/productName
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
+  .add(EnvironmentHttpApi.groups.meshIdentity)
   .add(EnvironmentHttpApi.groups.mcpOAuth)
   .annotateMerge(EnvironmentHttpApi.annotations);
 
@@ -163,6 +167,7 @@ interface PeerLinkRow {
   readonly last_reached_at: string | null;
   readonly last_error: string | null;
   readonly fenced: number;
+  readonly mesh_identity_key: string | null;
 }
 
 const decodeUrls = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
@@ -253,14 +258,14 @@ export const LoopbackHost = Context.Reference<(host: string) => boolean>(
   { defaultValue: () => isLocalLoopbackHost },
 );
 
-/** Whether a descriptor names the mesh identity whose fingerprint the user approved. */
-const answersWithIdentity = (
+/** The mesh identity key a descriptor names, when its fingerprint is the one the user approved. */
+const approvedIdentityKey = (
   peer: { readonly capabilities: ExecutionEnvironmentCapabilities },
   fingerprint: string,
 ) => {
   const encoded = peer.capabilities.meshIdentityKey;
   const key = encoded === undefined ? undefined : decodeMeshIdentityKey(encoded);
-  return key !== undefined && meshIdentityFingerprintMatches(key, fingerprint);
+  return key !== undefined && meshIdentityFingerprintMatches(key, fingerprint) ? key : undefined;
 };
 
 const identityRefused = (origin: string, label: string) =>
@@ -321,6 +326,39 @@ const make = Effect.gen(function* () {
     );
   };
 
+  /**
+   * The approved identity key, once the server at `origin` has signed a fresh nonce with its
+   * private half. A descriptor's key is public, so naming it proves nothing on its own.
+   */
+  const provenIdentity = Effect.fn("PeerLinks.provenIdentity")(function* (
+    origin: string,
+    peer: ExecutionEnvironmentDescriptor,
+    fingerprint: string,
+  ) {
+    const refused = identityRefused(origin, peer.label);
+    const key = approvedIdentityKey(peer, fingerprint);
+    if (key === undefined) return yield* refused;
+    const nonce = yield* random.randomBytes(MESH_IDENTITY_PROOF_NONCE_BYTES).pipe(Effect.orDie);
+    const proof = yield* clientFor(origin).pipe(
+      Effect.flatMap((client) =>
+        client.meshIdentity.proof({ payload: { nonce: Base64Url.encode(nonce), origin } }),
+      ),
+      Effect.timeout(probeTimeout(origin)),
+      Effect.mapError(() => refused),
+    );
+    const proven =
+      proof.environmentId === peer.environmentId &&
+      verifyMeshIdentityProof({
+        identityPublicKey: key,
+        environmentId: peer.environmentId,
+        nonce,
+        origin,
+        signature: proof.signature,
+      });
+    if (!proven) return yield* refused;
+    return Base64Url.encode(key);
+  });
+
   /** Whether `url` answers as `environmentId`, counting any failure as no. */
   const answersAs = Effect.fn("PeerLinks.answersAs")(function* (
     url: string,
@@ -342,6 +380,7 @@ const make = Effect.gen(function* () {
       expiresAt: DateTime.makeUnsafe(row.fenced === 1 ? row.expires_at : row.linked_at),
       lastReachedAt: row.last_reached_at === null ? null : DateTime.makeUnsafe(row.last_reached_at),
       lastError: row.last_error,
+      ...(row.mesh_identity_key === null ? {} : { meshIdentityKey: row.mesh_identity_key }),
     } satisfies PeerLink;
   }, Effect.catch(failStorage));
 
@@ -508,10 +547,11 @@ const make = Effect.gen(function* () {
               answeredAs: descriptor.label,
             });
           }
-          if (fingerprint !== undefined && !answersWithIdentity(descriptor, fingerprint)) {
-            return yield* identityRefused(origin, descriptor.label);
-          }
-          return { origin, descriptor };
+          const identityKey =
+            fingerprint === undefined
+              ? undefined
+              : yield* provenIdentity(origin, descriptor, fingerprint);
+          return { origin, descriptor, identityKey };
         }).pipe(Effect.result),
       { concurrency: "unbounded" },
     );
@@ -532,7 +572,12 @@ const make = Effect.gen(function* () {
     }
     // Each address is kept once, even when two spellings share an origin.
     const origins = [...new Set(matching.map((found) => found.origin))];
-    return { primary: first.origin, peer: first.descriptor, origins };
+    return {
+      primary: first.origin,
+      peer: first.descriptor,
+      origins,
+      identityKey: first.identityKey,
+    };
   });
 
   /** The peer at `url`, with every address checked for credentials first. */
@@ -543,10 +588,9 @@ const make = Effect.gen(function* () {
     const origins = yield* Effect.forEach(urls, peerOrigin);
     const primary = origins[0]!;
     const peer = yield* probe(primary);
-    if (fingerprint !== undefined && !answersWithIdentity(peer, fingerprint)) {
-      return yield* identityRefused(primary, peer.label);
-    }
-    return { primary, peer, origins };
+    const identityKey =
+      fingerprint === undefined ? undefined : yield* provenIdentity(primary, peer, fingerprint);
+    return { primary, peer, origins, identityKey };
   });
 
   const linkWith = Effect.fn("PeerLinks.link")(function* (
@@ -559,7 +603,7 @@ const make = Effect.gen(function* () {
     const urls = [input.url, ...(input.alternateUrls ?? [])];
     // The user picked a machine: link through the addresses that answer as
     // it, so one that now answers as another never receives the pairing code.
-    const { primary, peer, origins } =
+    const { primary, peer, origins, identityKey } =
       input.expectedEnvironmentId === undefined
         ? yield* answeringAt(urls, input.expectedFingerprint)
         : yield* answeringAs(
@@ -602,6 +646,7 @@ const make = Effect.gen(function* () {
     }
     const issued = yield* signIn(primary, input, `${LINK_CLIENT_NAME_PREFIX}${self.label}`);
     const now = yield* DateTime.now;
+    const pinnedKey = identityKey ?? stored?.meshIdentityKey;
     const linked: PeerLink = {
       environmentId: peer.environmentId,
       label: peer.label,
@@ -611,6 +656,7 @@ const make = Effect.gen(function* () {
       expiresAt: DateTime.add(now, { seconds: issued.expires_in }),
       lastReachedAt: now,
       lastError: null,
+      ...(pinnedKey === undefined ? {} : { meshIdentityKey: pinnedKey }),
     };
     // The token goes under a name of its own before the row points at it,
     // so the row and its token are replaced together.
@@ -625,11 +671,11 @@ const make = Effect.gen(function* () {
       yield* sql`
         INSERT INTO peer_environment_links (
           environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
-          last_reached_at, last_error, fenced
+          last_reached_at, last_error, fenced, mesh_identity_key
         ) VALUES (
           ${linked.environmentId}, ${secretName}, ${linked.label}, ${urlsJson}, ${linked.access},
           ${DateTime.formatIso(linked.linkedAt)}, ${DateTime.formatIso(linked.expiresAt)},
-          ${DateTime.formatIso(now)}, NULL, 1
+          ${DateTime.formatIso(now)}, NULL, 1, ${identityKey ?? null}
         )
         ON CONFLICT (environment_id) DO UPDATE SET
           secret_name = excluded.secret_name,
@@ -640,7 +686,11 @@ const make = Effect.gen(function* () {
           linked_at = excluded.linked_at,
           expires_at = excluded.expires_at,
           last_reached_at = excluded.last_reached_at,
-          last_error = NULL
+          last_error = NULL,
+          -- A renewal at a known address proves no key, so it keeps the one already approved.
+          mesh_identity_key = COALESCE(
+            excluded.mesh_identity_key, peer_environment_links.mesh_identity_key
+          )
       `.pipe(Effect.catch(failStorage));
       return previous;
     }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
