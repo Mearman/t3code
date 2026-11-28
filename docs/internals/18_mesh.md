@@ -19,9 +19,14 @@ so a signature for one never verifies as another.
 ## Discovery
 
 - **LAN multicast, no external service.** Each server sends a signed presence statement to an IPv4
-  Local Scope group (RFC 2365) on its own UDP port, with TTL 1, on every real interface, at a fixed
-  interval and at once when its interfaces change. On start it first sends a query, which others
-  answer (at most once per spacing) so it fills its list without waiting an interval.
+  Local Scope group (RFC 2365) and to an IPv6 link-local group (`ff02`) on its own UDP port, with
+  TTL and hop limit 1, on every real interface, at a fixed interval and at once when its interfaces
+  change. The two families have their own sockets, so a network with no IPv4 is discovered over IPv6
+  and the reverse. IPv6 is joined once per interface by scope (the interface name, or its index on
+  Windows) and sent from that interface's link-local address, never one per address, since several
+  senders on one link would each replace the last announcement heard. On start it first sends a
+  query, which others answer (at most once per spacing) so it fills its list without waiting an
+  interval.
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
@@ -36,25 +41,32 @@ so a signature for one never verifies as another.
   and the addresses on that network. The id and key are stable, so anyone who hears them can
   recognise the machine on every network it joins. That is why discovery is a separate opt-in
   (`meshDiscoveryEnabled`) on top of linked environments, with managed policy letting remote
-  clients in. Each interface announces only the addresses on its own subnet: a host name, or an
-  address on another network such as a tailnet, never goes out.
-- **What it accepts.** Only datagrams from a private, link-local or loopback source on one of this
-  machine's subnets are read, and the filter runs before a datagram takes a slot in the receive
-  queue, so a flood from anywhere else is dropped unread and cannot push genuine ones out. What is
-  heard is capped in total and per source address; a full list refuses newcomers rather than
-  evicting live entries, so one sender cannot push real machines out. The per-source cap counts
-  environments, so a host running more of them than the cap has the rest refused
-  ([#75](https://github.com/Mearman/t3code/issues/75)). A sender that forges many source
-  addresses on the subnet can fill the list, and by re-announcing within the time-to-live keep it
-  full and refuse real newcomers for as long as it keeps sending; machines already listed stay.
-  The list is saved to the state directory at most once per spacing plus at each sweep, so
-  `t3 environment` lists it without a running server and a flood costs bounded memory and writes.
+  clients in. Each interface announces only the addresses on a network it is on (an IPv6
+  interface may hold several prefixes): a host name, or an address on another network such as a
+  tailnet, never goes out.
+- **What it accepts.** Only datagrams from a private, link-local or loopback IPv4 source, or a
+  link-local or unique-local IPv6 source, on one of this machine's subnets are read. fe80::/64 is
+  the same on every link, so an IPv6 link-local source also has to arrive in the zone of an
+  interface that holds its prefix, and one with no zone is dropped. Global and loopback IPv6 sources
+  are dropped. The filter runs before a datagram takes a slot in the receive queue, so a flood from
+  anywhere else is dropped unread and cannot push genuine ones out. What is heard is capped in total
+  and per source address; a full list refuses newcomers rather than evicting live entries, so one
+  sender cannot push real machines out. The per-source cap counts environments, so a host running
+  more of them than the cap has the rest refused
+  ([#75](https://github.com/Mearman/t3code/issues/75)). A sender that forges many source addresses
+  on the subnet can fill the list, and by re-announcing within the time-to-live keep it full and
+  refuse real newcomers for as long as it keeps sending; machines already listed stay. The list is
+  saved to the state directory at most once per spacing plus at each sweep, so `t3 environment`
+  lists it without a running server and a flood costs bounded memory and writes.
 - **Where it runs.** The socket is bound only while discovery is on. Turning it off closes the
-  socket and forgets what was heard; a port another program holds leaves discovery off, logged,
-  and retried at the next interval, never the server down. The `meshDiscovery` capability says the
-  server can do this, so clients can offer the switch; the setting says whether it is on.
-- **Known limit.** The socket is IPv4 only, so a network without IPv4 gets no discovery
-  ([#74](https://github.com/Mearman/t3code/issues/74)).
+  socket and forgets what was heard; a port another program holds, on either family, leaves
+  discovery off, logged, and retried at the next interval, never the server down. A host with no
+  IPv6 stack carries on with IPv4 alone. The `meshDiscovery` capability says the server can do this,
+  so clients can offer the switch; the setting says whether it is on.
+- **Known limit.** What is announced is what the direct endpoints resolve, and those are private
+  IPv4 addresses (plus a tailnet IPv6 address), so on a network with no IPv4 a machine is heard and
+  listed but names no address to link at
+  ([#80](https://github.com/Mearman/t3code/issues/80)).
 
 ## Trust
 
