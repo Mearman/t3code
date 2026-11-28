@@ -27,7 +27,11 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import { descriptorOf, layerLinkingEnvironment, servePeer } from "../peer/PeerLinks.testkit.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { MESH_DISCOVERED_TTL, readDiscoveredFile } from "./discoveredEnvironments.ts";
+import {
+  MESH_ANNOUNCE_INTERVAL,
+  MESH_DISCOVERED_TTL,
+  readDiscoveredFile,
+} from "./discoveredEnvironments.ts";
 import * as MeshDiscovery from "./MeshDiscovery.ts";
 import * as MeshDiscoveryTransport from "./MeshDiscoveryTransport.ts";
 import * as MeshIdentity from "./MeshIdentity.ts";
@@ -202,31 +206,41 @@ it.effect("two machines on one network list each other, and neither lists itself
   ),
 );
 
-it.effect("drops forged statements, ignores the network while linking is off, and forgets", () =>
+it.effect("drops forged statements, forgets everything while linking is off, and expires", () =>
   Effect.scoped(
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const bus = yield* MeshDiscoveryTransport.makeMemoryBus;
       const a = yield* discovering(laptop, bus.layer);
       const changes = yield* a.discovery.subscribeChanges;
+      const nextChange = changes.pipe(Stream.take(1), Stream.runDrain);
+      const labels = a.discovery.discovered.pipe(
+        Effect.map((listed) => listed.map((environment) => environment.label)),
+      );
       const forger = generateMeshIdentityKeyPair();
       const honest = generateMeshIdentityKeyPair();
 
       const forged = presenceOf(forger, "environment-forged", "Forged", []);
       const renamed = { ...forged.presence, label: "Renamed" };
       yield* bus.send(encodeMeshDiscoveryPacket({ type: "presence", presence: renamed })!);
-      yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
-      yield* bus.send(presenceOf(honest, "environment-while-off", "While off", []).bytes);
-      yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: true });
       yield* bus.send(presenceOf(honest, "environment-honest", "Honest", []).bytes);
-      // Datagrams are handled in order, so the two before were handled and dropped.
-      yield* changes.pipe(Stream.take(1), Stream.runDrain);
-      expect((yield* a.discovery.discovered).map((environment) => environment.label)).toEqual([
-        "Honest",
-      ]);
+      // Datagrams are handled in order, so the forged one was handled and dropped.
+      yield* nextChange;
+      expect(yield* labels).toEqual(["Honest"]);
 
+      // Off, nothing is listed, and the next sweep forgets what was heard.
+      yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+      expect(yield* labels).toEqual([]);
+      yield* TestClock.adjust(MESH_ANNOUNCE_INTERVAL);
+      yield* nextChange;
+      yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: true });
+      expect(yield* labels).toEqual([]);
+
+      yield* bus.send(presenceOf(honest, "environment-honest", "Honest", []).bytes);
+      yield* nextChange;
+      expect(yield* labels).toEqual(["Honest"]);
       yield* TestClock.adjust(Duration.sum(MESH_DISCOVERED_TTL, Duration.seconds(1)));
-      expect(yield* a.discovery.discovered).toEqual([]);
+      expect(yield* labels).toEqual([]);
     }),
   ),
 );

@@ -17,6 +17,8 @@ import * as Stream from "effect/Stream";
 import * as NodeDgram from "node:dgram";
 import * as NodeOS from "node:os";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
 import { isVirtualInterface } from "../startupAccess.ts";
 
 /**
@@ -50,10 +52,10 @@ const INTERFACE_POLL_INTERVAL = Duration.seconds(10);
 const RECEIVE_BUFFER = 256;
 
 /** This machine's IPv4 addresses on real networks: no loopback, container or VPN-app bridge. */
-const multicastAddresses = () =>
+const multicastAddresses = (platform: NodeJS.Platform) =>
   Object.entries(NodeOS.networkInterfaces())
     .flatMap(([name, entries = []]) =>
-      isVirtualInterface(name, process.platform)
+      isVirtualInterface(name, platform)
         ? []
         : entries.filter((entry) => !entry.internal && entry.family === "IPv4"),
     )
@@ -108,6 +110,7 @@ const closeQuietly = (socket: NodeDgram.Socket) =>
 export const layerUdp = Layer.effect(
   MeshDiscoveryTransport,
   Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
     const inbox = yield* Queue.sliding<Uint8Array>(RECEIVE_BUFFER);
     const changes = yield* PubSub.unbounded<void>();
     const bound = yield* Effect.acquireRelease(
@@ -128,7 +131,7 @@ export const layerUdp = Layer.effect(
     const senders = yield* Ref.make(new Map<string, NodeDgram.Socket>());
 
     const sync = Effect.gen(function* () {
-      const addresses = multicastAddresses();
+      const addresses = multicastAddresses(platform);
       const current = yield* Ref.get(senders);
       if (addresses.length === current.size && addresses.every((a) => current.has(a))) return;
       const next = new Map<string, NodeDgram.Socket>();
