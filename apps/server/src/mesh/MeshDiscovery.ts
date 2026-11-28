@@ -198,6 +198,7 @@ const make = Effect.gen(function* () {
 
   return MeshDiscovery.of({
     discovered: Effect.gen(function* () {
+      if (!(yield* active)) return [];
       const listed = yield* listedDiscovered(links, yield* entries, yield* DateTime.now);
       return listed.map(toDiscoveredEnvironment);
     }),
