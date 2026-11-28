@@ -11,6 +11,8 @@ import {
   type PeerLinkCreateInput,
   PeerLinkError,
   type PeerLinkName,
+  containsControlCharacters,
+  printableText,
   type PeerLinkSummary,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -40,6 +42,7 @@ import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassifi
 import {
   decodeMeshIdentityKey,
   MESH_IDENTITY_PROOF_NONCE_BYTES,
+  meshIdentityFingerprint,
   meshIdentityFingerprintMatches,
   verifyMeshIdentityProof,
 } from "@t3tools/shared/mesh/identity";
@@ -271,8 +274,14 @@ const approvedIdentityKey = (
 const identityRefused = (origin: string, label: string) =>
   new PeerLinkError({
     reason: "unreachable",
-    message: `${origin} answered as ${label}, but not with the identity you approved, so nothing was sent there.`,
+    message: `${origin} answered as ${printableText(label)}, but not with the identity you approved, so nothing was sent there.`,
   });
+
+/** The fingerprint of a stored key, for messages; the key's own text when it does not decode. */
+const fingerprintOf = (encoded: string) => {
+  const key = decodeMeshIdentityKey(encoded);
+  return key === undefined ? printableText(encoded) : meshIdentityFingerprint(key);
+};
 
 /** Whether a peer holds a linked agent to its limits and keeps its work within its link. */
 const linkLimitsHold = (peer: { readonly capabilities: ExecutionEnvironmentCapabilities }) =>
@@ -314,7 +323,8 @@ const make = Effect.gen(function* () {
     const timeout = probeTimeout(origin);
     return clientFor(origin).pipe(
       Effect.flatMap((client) => client.metadata.descriptor()),
-      // A brief network drop must not list a live peer as down; the timeout still bounds both tries.
+      // A brief network drop must not list a live peer as down; the timeout still bounds both
+      // tries.
       Effect.retry({
         times: 1,
         schedule: Schedule.spaced("1 second"),
@@ -323,6 +333,16 @@ const make = Effect.gen(function* () {
       Effect.timeout(timeout),
       // No cause: a decode error can carry the response body to the client.
       Effect.mapError((error) => probeFailure(origin, error, timeout)),
+      // Its name is printed in terminals and messages here, so one that could act on them is
+      // refused.
+      Effect.filterOrFail(
+        (descriptor) => !containsControlCharacters(descriptor.label),
+        () =>
+          new PeerLinkError({
+            reason: "not_a_t3_environment",
+            message: `${origin} answered with a name holding control characters, so it is not used.`,
+          }),
+      ),
     );
   };
 
@@ -384,13 +404,19 @@ const make = Effect.gen(function* () {
     } satisfies PeerLink;
   }, Effect.catch(failStorage));
 
+  // The approved key lives in the fork's own table, so an upstream rebuild of the link table keeps
+  // it.
   const readRows = sql<PeerLinkRow>`
-    SELECT * FROM peer_environment_links ORDER BY label, environment_id
+    SELECT link.*, identity.mesh_identity_key FROM peer_environment_links AS link
+    LEFT JOIN fork_peer_link_mesh_identity AS identity USING (environment_id)
+    ORDER BY link.label, link.environment_id
   `.pipe(NodeSqliteClient.readOnly, Effect.catch(failStorage));
 
   const readRow = (environmentId: EnvironmentId) =>
     sql<PeerLinkRow>`
-      SELECT * FROM peer_environment_links WHERE environment_id = ${environmentId}
+      SELECT link.*, identity.mesh_identity_key FROM peer_environment_links AS link
+      LEFT JOIN fork_peer_link_mesh_identity AS identity USING (environment_id)
+      WHERE link.environment_id = ${environmentId}
     `.pipe(
       NodeSqliteClient.readOnly,
       Effect.catch(failStorage),
@@ -543,7 +569,7 @@ const make = Effect.gen(function* () {
           if (descriptor.environmentId !== environmentId) {
             return yield* new PeerLinkError({
               reason: "unreachable",
-              message: `${origin} answered as another environment, ${descriptor.label}.`,
+              message: `${origin} answered as another environment, ${printableText(descriptor.label)}.`,
               answeredAs: descriptor.label,
             });
           }
@@ -644,9 +670,18 @@ const make = Effect.gen(function* () {
         message: `${peer.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
       });
     }
+    // A new key for a machine already approved is surfaced, never taken: unlinking and linking
+    // again is how the user accepts it. Checked before the pairing code is sent.
+    const approvedKey = stored?.meshIdentityKey;
+    if (identityKey !== undefined && approvedKey !== undefined && identityKey !== approvedKey) {
+      return yield* new PeerLinkError({
+        reason: "identity_changed",
+        message: `${printableText(peer.label)} now proves the identity ${fingerprintOf(identityKey)}, not ${fingerprintOf(approvedKey)} approved for its link, so nothing was sent. If it was reinstalled, forget its link and trust it again.`,
+      });
+    }
     const issued = yield* signIn(primary, input, `${LINK_CLIENT_NAME_PREFIX}${self.label}`);
     const now = yield* DateTime.now;
-    const pinnedKey = identityKey ?? stored?.meshIdentityKey;
+    const pinnedKey = identityKey ?? approvedKey;
     const linked: PeerLink = {
       environmentId: peer.environmentId,
       label: peer.label,
@@ -671,11 +706,11 @@ const make = Effect.gen(function* () {
       yield* sql`
         INSERT INTO peer_environment_links (
           environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
-          last_reached_at, last_error, fenced, mesh_identity_key
+          last_reached_at, last_error, fenced
         ) VALUES (
           ${linked.environmentId}, ${secretName}, ${linked.label}, ${urlsJson}, ${linked.access},
           ${DateTime.formatIso(linked.linkedAt)}, ${DateTime.formatIso(linked.expiresAt)},
-          ${DateTime.formatIso(now)}, NULL, 1, ${identityKey ?? null}
+          ${DateTime.formatIso(now)}, NULL, 1
         )
         ON CONFLICT (environment_id) DO UPDATE SET
           secret_name = excluded.secret_name,
@@ -686,12 +721,16 @@ const make = Effect.gen(function* () {
           linked_at = excluded.linked_at,
           expires_at = excluded.expires_at,
           last_reached_at = excluded.last_reached_at,
-          last_error = NULL,
-          -- A renewal at a known address proves no key, so it keeps the one already approved.
-          mesh_identity_key = COALESCE(
-            excluded.mesh_identity_key, peer_environment_links.mesh_identity_key
-          )
+          last_error = NULL
       `.pipe(Effect.catch(failStorage));
+      // A renewal at a known address proves no key, so it leaves the approved one as it is.
+      if (identityKey !== undefined) {
+        yield* sql`
+          INSERT INTO fork_peer_link_mesh_identity (environment_id, mesh_identity_key)
+          VALUES (${linked.environmentId}, ${identityKey})
+          ON CONFLICT (environment_id) DO UPDATE SET mesh_identity_key = excluded.mesh_identity_key
+        `.pipe(Effect.catch(failStorage));
+      }
       return previous;
     }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
     // Linking again replaces the old token. A racing link may leave its own
@@ -794,6 +833,9 @@ const make = Effect.gen(function* () {
       const deleted = yield* sql<{ secret_name: string; urls_json: string }>`
         DELETE FROM peer_environment_links WHERE environment_id = ${environmentId}
         RETURNING secret_name, urls_json
+      `.pipe(Effect.catch(failStorage));
+      yield* sql`
+        DELETE FROM fork_peer_link_mesh_identity WHERE environment_id = ${environmentId}
       `.pipe(Effect.catch(failStorage));
       let endedThere = false;
       for (const row of deleted) {

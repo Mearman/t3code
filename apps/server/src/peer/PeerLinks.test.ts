@@ -144,7 +144,7 @@ it.effect("routes peer reads to readers and sees uncommitted link updates", () =
     yield* links.list.pipe(trace);
     expect(Option.getOrThrow(yield* links.get(box.environmentId).pipe(trace)).label).toBe("Box");
     const reads = queries.filter(({ query }) =>
-      query.includes("SELECT * FROM peer_environment_links"),
+      query.includes("FROM peer_environment_links AS link"),
     );
     expect(reads).toHaveLength(2);
     expect(reads.map((row) => row.connection)).toEqual(["reader", "reader"]);

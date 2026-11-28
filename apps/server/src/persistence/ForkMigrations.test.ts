@@ -16,6 +16,8 @@ import {
   runForkMigrations,
   runUpstreamThenForkMigrations,
 } from "./ForkMigrations.ts";
+import ForkMigration0001 from "./ForkMigrations/001_ClaudeSessionSyncState.ts";
+import ForkMigration0002 from "./ForkMigrations/002_ClaudeSessionSyncProgress.ts";
 import { migrationManifest, runMigrations } from "./Migrations.ts";
 import * as SqlitePersistence from "./Sqlite.ts";
 
@@ -62,11 +64,56 @@ describe("runForkMigrations", () => {
         "fork_claude_session_sync_state_thread_idx",
         "fork_claude_session_turns",
         "fork_migrations",
+        "fork_peer_link_mesh_identity",
         forkIndex,
       ]);
       // Upstream still validates its own history with the fork schema present.
       assert.deepStrictEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(memory)),
+  );
+
+  it.effect(
+    "adds the link identity table at fork migration 3, and an upstream rebuild keeps it",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations();
+        // The database this fork's earlier build left: upstream's latest, fork migrations 1 and 2.
+        yield* ForkMigration0001;
+        yield* ForkMigration0002;
+        yield* sql`
+        CREATE TABLE fork_migrations (
+          migration_id integer PRIMARY KEY NOT NULL,
+          created_at datetime NOT NULL DEFAULT current_timestamp,
+          name VARCHAR(255) NOT NULL
+        )
+      `;
+        yield* sql`
+        INSERT INTO fork_migrations (migration_id, name)
+        VALUES (1, 'ClaudeSessionSyncState'), (2, 'ClaudeSessionSyncProgress')
+      `;
+        const upstreamBefore = yield* ledger("effect_sql_migrations");
+
+        assert.deepStrictEqual(yield* runForkMigrations(), [[3, "PeerLinkMeshIdentity"]]);
+
+        assert.deepStrictEqual(yield* ledger("effect_sql_migrations"), upstreamBefore);
+        yield* sql`
+        INSERT INTO fork_peer_link_mesh_identity (environment_id, mesh_identity_key)
+        VALUES ('environment-box', 'key-of-box')
+      `;
+        // SQLite's table rebuild, as an upstream migration changing its link table would run it.
+        yield* sql`CREATE TABLE rebuilt AS SELECT * FROM peer_environment_links`;
+        yield* sql`DROP TABLE peer_environment_links`;
+        yield* sql`ALTER TABLE rebuilt RENAME TO peer_environment_links`;
+        const kept = yield* sql<{ readonly mesh_identity_key: string }>`
+        SELECT mesh_identity_key FROM fork_peer_link_mesh_identity
+        WHERE environment_id = 'environment-box'
+      `;
+        assert.deepStrictEqual(
+          kept.map((row) => row.mesh_identity_key),
+          ["key-of-box"],
+        );
+      }).pipe(Effect.provide(memory)),
   );
 
   it.effect("runs every fork migration over an empty ledger", () =>
