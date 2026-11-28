@@ -314,7 +314,10 @@ export function signMeshPresence(input: {
     issuedAt,
     notAfter,
   };
-  const signature = ed25519.sign(presenceMessage(body, identityPublicKey), input.identityPrivateKey);
+  const signature = ed25519.sign(
+    presenceMessage(body, identityPublicKey),
+    input.identityPrivateKey,
+  );
   const presence = {
     ...body,
     identityKey: Base64Url.encode(identityPublicKey),
@@ -341,7 +344,12 @@ export type MeshPresenceVerification =
     }
   | {
       readonly ok: false;
-      readonly reason: "invalid_input" | "malformed" | "not_yet_valid" | "expired" | "invalid_signature";
+      readonly reason:
+        | "invalid_input"
+        | "malformed"
+        | "not_yet_valid"
+        | "expired"
+        | "invalid_signature";
     };
 
 /**
@@ -371,9 +379,14 @@ export function verifyMeshPresence(
     return { ok: false, reason: "not_yet_valid" };
   }
   if (body.notAfter <= nowSeconds) return { ok: false, reason: "expired" };
-  const valid = ed25519.verify(signature, presenceMessage(body, identityPublicKey), identityPublicKey, {
-    zip215: false,
-  });
+  const valid = ed25519.verify(
+    signature,
+    presenceMessage(body, identityPublicKey),
+    identityPublicKey,
+    {
+      zip215: false,
+    },
+  );
   if (!valid) return { ok: false, reason: "invalid_signature" };
   return {
     ok: true,

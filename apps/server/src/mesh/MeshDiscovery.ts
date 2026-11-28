@@ -32,7 +32,7 @@ import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
-import * as ManagedLimits from "../policy/ManagedLimits.ts";
+import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -85,8 +85,7 @@ const make = Effect.gen(function* () {
   // Discovery leads to linking: off where linking is off or policy keeps other machines out.
   const active = settings.getSettings.pipe(
     Effect.map(
-      (current) =>
-        current.linkedEnvironmentsEnabled && ManagedLimits.allowsRemoteClients(policy),
+      (current) => current.linkedEnvironmentsEnabled && ManagedLimits.allowsRemoteClients(policy),
     ),
     Effect.orElseSucceed(() => false),
   );
@@ -94,7 +93,9 @@ const make = Effect.gen(function* () {
   const persist = Ref.get(heard).pipe(
     Effect.tap(() => Ref.set(unsaved, false)),
     Effect.flatMap((entries) => writeDiscoveredFile(config.stateDir, [...entries.values()])),
-    Effect.catch((cause) => Effect.logWarning("Mesh discovery could not save what it heard", cause)),
+    Effect.catch((cause) =>
+      Effect.logWarning("Mesh discovery could not save what it heard", cause),
+    ),
     Effect.andThen(PubSub.publish(changes, undefined)),
   );
 
@@ -180,7 +181,10 @@ const make = Effect.gen(function* () {
     ),
     Effect.forkScoped,
   );
-  yield* transport.networkChanged.pipe(Stream.runForEach(() => announce), Effect.forkScoped);
+  yield* transport.networkChanged.pipe(
+    Stream.runForEach(() => announce),
+    Effect.forkScoped,
+  );
   yield* Effect.gen(function* () {
     // Ask first, so machines already on the network answer without waiting an interval.
     if (yield* active) {
