@@ -316,17 +316,102 @@ export const linking = (
   );
 export type Linking = Effect.Success<ReturnType<typeof linking>>;
 
+/**
+ * Every byte between two machines, each way, as anyone on the network could record it. A tap can
+ * go dark as a route does when its network goes away: open connections stay open but carry
+ * nothing, and new ones are cut at once.
+ */
+export const tapTo = (url: string) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<{
+          readonly url: string;
+          readonly sent: Array<Buffer>;
+          readonly received: Array<Buffer>;
+          readonly server: NodeNet.Server;
+          readonly sockets: Set<NodeNet.Socket>;
+          readonly connections: () => number;
+          readonly goDark: () => void;
+          /** Resolves when the dark tap next swallows bytes the initiator sent. */
+          readonly swallowed: () => Promise<void>;
+          /** Resolves when a connection through the tap next closes, from either end. */
+          readonly nextClose: () => Promise<void>;
+        }>((resolve) => {
+          const target = new URL(url);
+          const sent: Array<Buffer> = [];
+          const received: Array<Buffer> = [];
+          const sockets = new Set<NodeNet.Socket>();
+          let connections = 0;
+          let dark = false;
+          const waiting: Array<() => void> = [];
+          const closing: Array<() => void> = [];
+          const server = NodeNet.createServer((client) => {
+            connections += 1;
+            if (dark) return client.destroy();
+            const upstream = NodeNet.connect(Number(target.port), target.hostname);
+            for (const socket of [client, upstream]) {
+              sockets.add(socket);
+              socket.on("error", () => {});
+              socket.on("close", () => {
+                client.destroy();
+                upstream.destroy();
+                for (const wake of closing.splice(0)) wake();
+              });
+            }
+            client.on("data", (chunk: Buffer) => {
+              if (dark) return void waiting.splice(0).forEach((wake) => wake());
+              sent.push(chunk);
+              upstream.write(chunk);
+            });
+            upstream.on("data", (chunk: Buffer) => {
+              if (dark) return;
+              received.push(chunk);
+              client.write(chunk);
+            });
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const address = server.address();
+            const port = typeof address === "object" && address !== null ? address.port : 0;
+            resolve({
+              url: `http://127.0.0.1:${port}/`,
+              sent,
+              received,
+              server,
+              sockets,
+              connections: () => connections,
+              goDark: () => {
+                dark = true;
+              },
+              swallowed: () => new Promise((wake) => waiting.push(wake)),
+              nextClose: () => new Promise((wake) => closing.push(wake)),
+            });
+          });
+        }),
+    ),
+    (tap) =>
+      Effect.sync(() => {
+        for (const socket of tap.sockets) socket.destroy();
+        tap.server.close();
+      }),
+  );
+
+/** Everything a tap recorded, as text, to search for what must not appear in clear. */
+export const concatenated = (chunks: ReadonlyArray<Buffer>) =>
+  Buffer.concat(chunks).toString("latin1");
+
+/** A discovered entry for `identity`, announcing `urls`. */
 export const entryFor = (
   descriptor: ExecutionEnvironmentDescriptor,
   identity: MeshIdentityKeyPair,
-  url: string,
+  ...urls: ReadonlyArray<string>
 ): Effect.Effect<DiscoveredEntry> =>
   DateTime.now.pipe(
     Effect.map((now) => ({
       environmentId: descriptor.environmentId,
       label: descriptor.label,
       fingerprint: meshIdentityFingerprint(identity.publicKey),
-      urls: [url],
+      urls,
       firstSeenAt: now,
       lastSeenAt: now,
       identityKey: Base64Url.encode(identity.publicKey),

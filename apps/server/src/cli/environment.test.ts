@@ -207,7 +207,7 @@ it.effect("lists discovered machines as untrusted, with the command that trusts 
       ]).pipe(Effect.flip);
       // Trust dials the channel at the announced address, and nothing else.
       expect(refused).toMatchObject({
-        userMessage: "Studio did not answer at any address it announced.",
+        userMessage: "Studio did not answer at any address known for it.",
       });
       const unknown = yield* cli([
         "environment",

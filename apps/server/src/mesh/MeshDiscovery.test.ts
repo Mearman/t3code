@@ -50,6 +50,7 @@ import {
   readDiscoveredFile,
   trustDiscovered,
 } from "./discoveredEnvironments.ts";
+import * as MeshChannels from "./MeshChannels.ts";
 import * as MeshDiscovery from "./MeshDiscovery.ts";
 import type * as MeshDiscoveryTransport from "./MeshDiscoveryTransport.ts";
 import { LAN, LINK6, makeMemoryBus } from "./MeshDiscoveryTransport.testkit.ts";
@@ -72,10 +73,13 @@ const discovering = (
   options: {
     readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
     readonly endpoints?: Layer.Layer<DirectEndpoints.DirectEndpoints>;
+    /** Channels in place of the linking environment's own. */
+    readonly channels?: Layer.Layer<MeshChannels.MeshChannels>;
   } = {},
 ) =>
   MeshDiscovery.layer.pipe(
     Layer.provide(transport),
+    Layer.provide(options.channels ?? Layer.empty),
     Layer.provide(options.endpoints ?? noEndpoints),
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(
@@ -672,6 +676,34 @@ it.effect("keeps announcing on network changes after one announcement fails", ()
       expect((yield* presencesFrom(bus, laptop.environmentId)).length).toBe(before);
       yield* bus.changeNetwork;
       expect((yield* presencesFrom(bus, laptop.environmentId)).length).toBe(before + 1);
+    }),
+  ),
+);
+
+it.effect("measures routes again when the interfaces change, with no step from anyone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const bus = yield* makeMemoryBus;
+      const remeasured = yield* Ref.make(0);
+      yield* discovering(laptop, bus.layer(), {
+        channels: Layer.succeed(
+          MeshChannels.MeshChannels,
+          MeshChannels.MeshChannels.of({
+            setRoutes: () => Effect.void,
+            remember: () => Effect.void,
+            forget: () => Effect.void,
+            addressesOf: () => Effect.succeed([]),
+            fetchVia: (base) => base,
+            routeFailures: Stream.empty,
+            open: () => Effect.void,
+            probe: Effect.void,
+            networkChanged: Ref.update(remeasured, (count) => count + 1),
+          }),
+        ),
+      });
+      yield* bus.changeNetwork;
+      expect(yield* Ref.get(remeasured)).toBe(1);
     }),
   ),
 );

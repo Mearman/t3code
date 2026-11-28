@@ -50,64 +50,14 @@ import {
   cutCount,
   holdEntered,
   rawChannel,
-  requestOver,
+  tapTo,
+  concatenated,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
 const linking = linking_(laptop);
-
-/** Every byte between two machines, each way, as anyone on the network could record it. */
-const tapTo = (url: string) =>
-  Effect.acquireRelease(
-    Effect.promise(
-      () =>
-        new Promise<{
-          readonly url: string;
-          readonly sent: Array<Buffer>;
-          readonly received: Array<Buffer>;
-          readonly server: NodeNet.Server;
-          readonly sockets: Set<NodeNet.Socket>;
-        }>((resolve) => {
-          const target = new URL(url);
-          const sent: Array<Buffer> = [];
-          const received: Array<Buffer> = [];
-          const sockets = new Set<NodeNet.Socket>();
-          const server = NodeNet.createServer((client) => {
-            const upstream = NodeNet.connect(Number(target.port), target.hostname);
-            for (const socket of [client, upstream]) {
-              sockets.add(socket);
-              socket.on("error", () => {});
-              socket.on("close", () => {
-                client.destroy();
-                upstream.destroy();
-              });
-            }
-            client.on("data", (chunk: Buffer) => {
-              sent.push(chunk);
-              upstream.write(chunk);
-            });
-            upstream.on("data", (chunk: Buffer) => {
-              received.push(chunk);
-              client.write(chunk);
-            });
-          });
-          server.listen(0, "127.0.0.1", () => {
-            const address = server.address();
-            const port = typeof address === "object" && address !== null ? address.port : 0;
-            resolve({ url: `http://127.0.0.1:${port}/`, sent, received, server, sockets });
-          });
-        }),
-    ),
-    (tap) =>
-      Effect.sync(() => {
-        for (const socket of tap.sockets) socket.destroy();
-        tap.server.close();
-      }),
-  );
-
-const concatenated = (chunks: ReadonlyArray<Buffer>) => Buffer.concat(chunks).toString("latin1");
 
 it.effect(
   "trusts a discovered machine through the channel, and nothing on the wire reads in clear",
