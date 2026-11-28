@@ -55,6 +55,16 @@ describe("RPC authorization scopes", () => {
     }
   });
 
+  it("lists discovered machines to access readers and trusts one only with access write", () => {
+    // Trusting links the machine, so it takes what linking takes.
+    expect(requiredScopeForRpcMethod(WS_METHODS.peerLinksTrustDiscovered)).toBe(
+      requiredScopeForRpcMethod(WS_METHODS.peerLinksLink),
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.peerLinksDiscovered)).toBe(
+      requiredScopeForRpcMethod(WS_METHODS.peerLinksList),
+    );
+  });
+
   it("lets only a session that operates threads approve sending a feedback report", () => {
     // Guest links have no RPC session, and read-only sessions lack this scope.
     expect(requiredScopeForRpcMethod(WS_METHODS.agentFeedbackAnswerRequest)).toBe(

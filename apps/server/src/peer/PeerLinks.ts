@@ -36,6 +36,10 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
+import {
+  decodeMeshIdentityKey,
+  meshIdentityFingerprintMatches,
+} from "@t3tools/shared/mesh/identity";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -248,6 +252,22 @@ export const LoopbackHost = Context.Reference<(host: string) => boolean>(
   "t3/peer/PeerLinks/LoopbackHost",
   { defaultValue: () => isLocalLoopbackHost },
 );
+
+/** Whether a descriptor names the mesh identity whose fingerprint the user approved. */
+const answersWithIdentity = (
+  peer: { readonly capabilities: ExecutionEnvironmentCapabilities },
+  fingerprint: string,
+) => {
+  const encoded = peer.capabilities.meshIdentityKey;
+  const key = encoded === undefined ? undefined : decodeMeshIdentityKey(encoded);
+  return key !== undefined && meshIdentityFingerprintMatches(key, fingerprint);
+};
+
+const identityRefused = (origin: string, label: string) =>
+  new PeerLinkError({
+    reason: "unreachable",
+    message: `${origin} answered as ${label}, but not with the identity you approved, so nothing was sent there.`,
+  });
 
 /** Whether a peer holds a linked agent to its limits and keeps its work within its link. */
 const linkLimitsHold = (peer: { readonly capabilities: ExecutionEnvironmentCapabilities }) =>
@@ -466,6 +486,7 @@ const make = Effect.gen(function* () {
     urls: ReadonlyArray<string>,
     environmentId: EnvironmentId,
     name: string,
+    fingerprint: string | undefined,
   ) {
     const checked = yield* Effect.forEach(
       urls,
@@ -486,6 +507,9 @@ const make = Effect.gen(function* () {
               message: `${origin} answered as another environment, ${descriptor.label}.`,
               answeredAs: descriptor.label,
             });
+          }
+          if (fingerprint !== undefined && !answersWithIdentity(descriptor, fingerprint)) {
+            return yield* identityRefused(origin, descriptor.label);
           }
           return { origin, descriptor };
         }).pipe(Effect.result),
@@ -512,10 +536,17 @@ const make = Effect.gen(function* () {
   });
 
   /** The peer at `url`, with every address checked for credentials first. */
-  const answeringAt = Effect.fn("PeerLinks.answeringAt")(function* (urls: ReadonlyArray<string>) {
+  const answeringAt = Effect.fn("PeerLinks.answeringAt")(function* (
+    urls: ReadonlyArray<string>,
+    fingerprint: string | undefined,
+  ) {
     const origins = yield* Effect.forEach(urls, peerOrigin);
     const primary = origins[0]!;
-    return { primary, peer: yield* probe(primary), origins };
+    const peer = yield* probe(primary);
+    if (fingerprint !== undefined && !answersWithIdentity(peer, fingerprint)) {
+      return yield* identityRefused(primary, peer.label);
+    }
+    return { primary, peer, origins };
   });
 
   const linkWith = Effect.fn("PeerLinks.link")(function* (
@@ -530,11 +561,12 @@ const make = Effect.gen(function* () {
     // it, so one that now answers as another never receives the pairing code.
     const { primary, peer, origins } =
       input.expectedEnvironmentId === undefined
-        ? yield* answeringAt(urls)
+        ? yield* answeringAt(urls, input.expectedFingerprint)
         : yield* answeringAs(
             urls,
             input.expectedEnvironmentId,
             input.expectedLabel ?? input.expectedEnvironmentId,
+            input.expectedFingerprint,
           );
     const row = yield* readRow(peer.environmentId);
     const stored = Option.isSome(row) ? yield* toLink(row.value) : undefined;

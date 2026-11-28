@@ -57,6 +57,11 @@ export const PeerLinkCreateInput = Schema.Struct({
   expectedEnvironmentId: Schema.optionalKey(EnvironmentId),
   /** What the user calls that environment, to name it when it cannot be reached. */
   expectedLabel: Schema.optionalKey(TrimmedNonEmptyString),
+  /**
+   * The mesh identity fingerprint the user approved. Addresses that answer without that identity
+   * are skipped, as are those whose server does not name one.
+   */
+  expectedFingerprint: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type PeerLinkCreateInput = typeof PeerLinkCreateInput.Type;
 
