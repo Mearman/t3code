@@ -39,6 +39,7 @@ import {
   type DiscoveredEntry,
   MESH_ANNOUNCE_INTERVAL,
   MESH_DISCOVERED_MAX_ENTRIES,
+  MESH_DISCOVERED_MAX_PER_SOURCE,
   MESH_DISCOVERED_TTL,
   readDiscoveredFile,
   trustDiscovered,
@@ -138,63 +139,141 @@ const box = descriptorOf("environment-box", "Box");
 const labelsOf = (a: Effect.Success<ReturnType<typeof discovering>>) =>
   a.discovery.discovered.pipe(Effect.map((listed) => listed.map((entry) => entry.label)));
 
-it.effect(
-  "lists a machine heard on the network as untrusted, and trusting it pins the proven key",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW_MS);
-        const boxIdentity = generateMeshIdentityKeyPair();
-        const b = yield* servePeer(
-          withIdentity(box, boxIdentity),
-          Layer.empty,
-          Layer.empty,
-          boxIdentity,
-        );
-        const bus = yield* makeMemoryBus;
-        const a = yield* discovering(laptop, bus.layer());
+it.effect("lists a machine heard on the network as untrusted, and refuses to trust it yet", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const boxIdentity = generateMeshIdentityKeyPair();
+      const bus = yield* makeMemoryBus;
+      const a = yield* discovering(laptop, bus.layer());
+      // What a real announcer sends: a plain-http IPv4 address on the shared subnet.
+      const announced = "http://192.168.1.20:3773/";
+      yield* bus.send(
+        presenceOf(boxIdentity, box.environmentId, "Box", [announced]),
+        "192.168.1.20",
+      );
+      const fingerprint = meshIdentityFingerprint(boxIdentity.publicKey);
+      expect(yield* a.discovery.discovered).toMatchObject([
+        { environmentId: box.environmentId, label: "Box", fingerprint, urls: [announced] },
+      ]);
+      // The CLI reads what the server heard from its state directory.
+      expect((yield* readDiscoveredFile(a.stateDir)).map((entry) => entry.fingerprint)).toEqual([
+        fingerprint,
+      ]);
 
-        yield* bus.send(presenceOf(boxIdentity, box.environmentId, "Box", [b.url]));
-        const fingerprint = meshIdentityFingerprint(boxIdentity.publicKey);
-        expect(yield* a.discovery.discovered).toMatchObject([
-          { environmentId: box.environmentId, label: "Box", fingerprint, urls: [b.url] },
-        ]);
-        // Being heard grants nothing: nothing was sent there and nothing is linked.
-        expect(yield* Ref.get(b.bearers)).toEqual([]);
-        expect(Option.isNone(yield* a.links.get(box.environmentId))).toBe(true);
-        // The CLI reads what the server heard from its state directory.
-        expect((yield* readDiscoveredFile(a.stateDir)).map((entry) => entry.fingerprint)).toEqual([
-          fingerprint,
-        ]);
-
-        const pairing = yield* b.auth.issuePairingCredential();
-        const linked = yield* a.discovery.trust({
+      // No pairing code goes over plain http on the network, so trust waits for the channel.
+      const refused = yield* a.discovery
+        .trust({
           environmentId: box.environmentId,
-          fingerprint: fingerprint.toLowerCase(),
-          pairingCode: pairing.credential,
+          fingerprint,
+          pairingCode: "code",
           access: "auto",
-        });
-        const key = Base64Url.encode(boxIdentity.publicKey);
-        expect(linked).toMatchObject({ environmentId: box.environmentId, meshIdentityKey: key });
-        // The approved key is stored with the link, for the encrypted channel to pin.
-        expect(Option.getOrUndefined(yield* a.links.get(box.environmentId))?.meshIdentityKey).toBe(
-          key,
-        );
-        expect((yield* b.linkedSessions).length).toBe(1);
-        // Trusted now, so it is listed with the links and no longer as discovered.
-        expect(yield* a.discovery.discovered).toEqual([]);
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+        })
+        .pipe(Effect.flip);
+      expect(refused.reason).toBe("needs_encrypted_channel");
+      expect(Option.isNone(yield* a.links.get(box.environmentId))).toBe(true);
+      expect(yield* a.discovery.discovered).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("sends no pairing code to a server that names the announced key but cannot sign", () =>
+/** Links `a` to `peer` at an approved fingerprint, as trust will once the channel carries it. */
+const linkAtIdentity = (
+  a: Effect.Success<ReturnType<typeof discovering>>,
+  peer: Effect.Success<ReturnType<typeof servePeer>>,
+  fingerprint: string,
+) =>
+  peer.auth.issuePairingCredential().pipe(
+    Effect.flatMap((pairing) =>
+      a.links.link({
+        url: peer.url,
+        pairingCode: pairing.credential,
+        access: "auto",
+        expectedEnvironmentId: box.environmentId,
+        expectedLabel: "Box",
+        expectedFingerprint: fingerprint,
+      }),
+    ),
+  );
+
+it.effect("links at an approved identity only once the server proves it, and pins the key", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const boxIdentity = generateMeshIdentityKeyPair();
+      const b = yield* servePeer(
+        withIdentity(box, boxIdentity),
+        Layer.empty,
+        Layer.empty,
+        boxIdentity,
+      );
+      const bus = yield* makeMemoryBus;
+      const a = yield* discovering(laptop, bus.layer());
+      const fingerprint = meshIdentityFingerprint(boxIdentity.publicKey);
+      const linked = yield* linkAtIdentity(a, b, fingerprint.toLowerCase());
+      const key = Base64Url.encode(boxIdentity.publicKey);
+      expect(linked).toMatchObject({ environmentId: box.environmentId, meshIdentityKey: key });
+      expect(Option.getOrUndefined(yield* a.links.get(box.environmentId))?.meshIdentityKey).toBe(
+        key,
+      );
+      expect((yield* b.linkedSessions).length).toBe(1);
+      // A renewal at the link's own address proves nothing new and keeps the approved key.
+      const renewal = yield* b.auth.issuePairingCredential();
+      yield* a.links.link({ url: b.url, pairingCode: renewal.credential, access: "auto" });
+      expect(Option.getOrUndefined(yield* a.links.get(box.environmentId))?.meshIdentityKey).toBe(
+        key,
+      );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("refuses a machine that proves another identity than the one its link approved", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const first = generateMeshIdentityKeyPair();
+      const b = yield* servePeer(withIdentity(box, first), Layer.empty, Layer.empty, first);
+      const second = generateMeshIdentityKeyPair();
+      const reinstalled = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
+        Effect.flatMap((server) =>
+          servePeer(withIdentity(box, second), Layer.empty, Layer.empty, second).pipe(
+            Effect.provideContext(server),
+          ),
+        ),
+      );
+      const bus = yield* makeMemoryBus;
+      const a = yield* discovering(laptop, bus.layer());
+      yield* linkAtIdentity(a, b, meshIdentityFingerprint(first.publicKey));
+      const changed = yield* linkAtIdentity(
+        a,
+        reinstalled,
+        meshIdentityFingerprint(second.publicKey),
+      ).pipe(Effect.flip);
+      expect(changed).toMatchObject({ _tag: "PeerLinkError", reason: "identity_changed" });
+      expect(changed.message).toContain(meshIdentityFingerprint(first.publicKey));
+      expect(changed.message).toContain(meshIdentityFingerprint(second.publicKey));
+      expect(yield* reinstalled.linkedSessions).toEqual([]);
+      expect(Option.getOrUndefined(yield* a.links.get(box.environmentId))?.meshIdentityKey).toBe(
+        Base64Url.encode(first.publicKey),
+      );
+      // Forgetting the link is how the new identity is accepted.
+      yield* a.links.unlink(box.environmentId);
+      yield* linkAtIdentity(a, reinstalled, meshIdentityFingerprint(second.publicKey));
+      expect(Option.getOrUndefined(yield* a.links.get(box.environmentId))?.meshIdentityKey).toBe(
+        Base64Url.encode(second.publicKey),
+      );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("sends no pairing code to a server that names the approved key but cannot sign", () =>
   Effect.scoped(
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const boxIdentity = generateMeshIdentityKeyPair();
       // Its descriptor copies the box's public key; it holds a key of its own.
       const copied = yield* servePeer(withIdentity(box, boxIdentity), Layer.empty);
-      // Its descriptor names a key of its own, which is not the one announced.
+      // Its descriptor names a key of its own, which is not the one approved.
       const own = generateMeshIdentityKeyPair();
       const other = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
         Effect.flatMap((server) =>
@@ -207,16 +286,7 @@ it.effect("sends no pairing code to a server that names the announced key but ca
       const a = yield* discovering(laptop, bus.layer());
       const fingerprint = meshIdentityFingerprint(boxIdentity.publicKey);
       for (const impostor of [copied, other]) {
-        yield* bus.send(presenceOf(boxIdentity, box.environmentId, "Box", [impostor.url]));
-        const pairing = yield* impostor.auth.issuePairingCredential();
-        const refused = yield* a.discovery
-          .trust({
-            environmentId: box.environmentId,
-            fingerprint,
-            pairingCode: pairing.credential,
-            access: "auto",
-          })
-          .pipe(Effect.flip);
+        const refused = yield* linkAtIdentity(a, impostor, fingerprint).pipe(Effect.flip);
         expect(refused.message).toContain("not with the identity you approved");
         expect(yield* Ref.get(impostor.bearers)).toEqual([]);
         expect(yield* impostor.linkedSessions).toEqual([]);
@@ -235,25 +305,22 @@ it.effect("trusts only a present entry, at the id and fingerprint it was heard w
       environmentId: box.environmentId,
       label: "Box",
       fingerprint,
-      urls: ["http://192.168.1.20:3773"],
+      urls: ["http://192.168.1.20:3773/"],
       firstSeenAt: now,
       lastSeenAt: now,
       identityKey: Base64Url.encode(boxIdentity.publicKey),
+      source: "192.168.1.20",
     };
-    // Every attempt here is refused before anything would be linked.
     const attempt = (
       discovery: { active: boolean; entries: ReadonlyArray<DiscoveredEntry> },
       input: { environmentId: EnvironmentId; fingerprint: string },
     ) =>
-      PeerLinks.PeerLinks.pipe(
-        Effect.flatMap((links) =>
-          trustDiscovered(links, discovery, { ...input, pairingCode: "unused", access: "auto" }),
-        ),
+      trustDiscovered(discovery, { ...input, pairingCode: "unused", access: "auto" }).pipe(
         Effect.flip,
         Effect.map((error) => error.reason),
-        Effect.provide(Layer.mock(PeerLinks.PeerLinks)({})),
       );
     const present = { active: true, entries: [entry] };
+    expect(yield* attempt(present, entry)).toBe("needs_encrypted_channel");
     expect(
       yield* attempt(present, {
         environmentId: EnvironmentId.make("environment-other"),
@@ -432,23 +499,39 @@ it.effect("keeps announcing on network changes after one announcement fails", ()
   ),
 );
 
-it.effect("keeps at most the cap of entries and writes the file at most once per spacing", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(NOW_MS);
-      const bus = yield* makeMemoryBus;
-      const a = yield* discovering(laptop, bus.layer());
-      const flood = MESH_DISCOVERED_MAX_ENTRIES + 10;
-      for (let index = 0; index < flood; index++) {
+it.effect(
+  "a flood of fresh keys from one source neither displaces a genuine entry nor fills the list",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const bus = yield* makeMemoryBus;
+        const a = yield* discovering(laptop, bus.layer());
         yield* bus.send(
-          presenceOf(generateMeshIdentityKeyPair(), `environment-${index}`, `Flood ${index}`, []),
+          presenceOf(generateMeshIdentityKeyPair(), "environment-box", "Box", []),
+          "192.168.1.20",
         );
-      }
-      expect((yield* a.discovery.discovered).length).toBe(MESH_DISCOVERED_MAX_ENTRIES);
-      // The first newcomer was saved at once; the rest wait for the sweep.
-      expect((yield* readDiscoveredFile(a.stateDir)).length).toBe(1);
-    }),
-  ).pipe(Effect.provide(NodeServices.layer)),
+        for (let index = 0; index < MESH_DISCOVERED_MAX_ENTRIES; index++) {
+          yield* bus.send(
+            presenceOf(generateMeshIdentityKeyPair(), `environment-${index}`, `Flood ${index}`, []),
+            "192.168.1.66",
+          );
+        }
+        const labels = yield* labelsOf(a);
+        expect(labels).toContain("Box");
+        expect(labels.filter((label) => label.startsWith("Flood"))).toHaveLength(
+          MESH_DISCOVERED_MAX_PER_SOURCE,
+        );
+        // Another genuine machine still finds room.
+        yield* bus.send(
+          presenceOf(generateMeshIdentityKeyPair(), "environment-nas", "NAS", []),
+          "192.168.1.30",
+        );
+        expect(yield* labelsOf(a)).toContain("NAS");
+        // The first newcomer was saved at once; the rest wait for the sweep.
+        expect((yield* readDiscoveredFile(a.stateDir)).length).toBe(1);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("starts when another program holds the port, and binds at the next interval", () =>

@@ -5,6 +5,7 @@ import {
   PeerLinkError,
   peerLinkFailureKind,
   type PeerLinkSummary,
+  printableText,
 } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
@@ -97,7 +98,10 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
   }).pipe(
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
     Effect.catchIf(Schema.is(PeerLinkError), (error) =>
-      Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),
+      // Messages may quote another machine's name, so nothing a terminal acts on is printed.
+      Effect.fail(
+        new CliError.UserError({ cause: error, userMessage: printableText(error.message) }),
+      ),
     ),
     Effect.provide(
       PeerLinks.layer.pipe(
@@ -158,7 +162,7 @@ const formatLinks = (links: ReadonlyArray<PeerLinkSummary>) =>
     : `${links
         .map(
           (link) =>
-            `${link.label} (${link.environmentId})\n  ${link.status}, access ${link.access}, expires ${DateTime.formatIso(link.expiresAt)}\n  ${link.urls.join(", ")}${link.lastError === null ? "" : `\n  last error: ${link.lastError}`}`,
+            `${printableText(link.label)} (${link.environmentId})\n  ${link.status}, access ${link.access}, expires ${DateTime.formatIso(link.expiresAt)}\n  ${link.urls.join(", ")}${link.lastError === null ? "" : `\n  last error: ${printableText(link.lastError)}`}`,
         )
         .join("\n\n")}\n`;
 
@@ -238,13 +242,13 @@ const linkBatch = Effect.fn("environment.linkBatch")(function* (
             Effect.map(({ link, alreadyLinked }) => ({
               linked: true,
               text: alreadyLinked
-                ? `${linkBatchEntryName(entry)}: already linked as ${link.label} (${link.environmentId}), left as it is`
-                : `${linkBatchEntryName(entry)}: linked ${link.label} (${link.environmentId}) with ${link.access} access`,
+                ? `${linkBatchEntryName(entry)}: already linked as ${printableText(link.label)} (${link.environmentId}), left as it is`
+                : `${linkBatchEntryName(entry)}: linked ${printableText(link.label)} (${link.environmentId}) with ${link.access} access`,
             })),
             Effect.catch((error) =>
               Effect.succeed({
                 linked: false,
-                text: `${linkBatchEntryName(entry)}: ${FAILURE_KIND_LABELS[peerLinkFailureKind(error)]}: ${error.message}`,
+                text: `${linkBatchEntryName(entry)}: ${FAILURE_KIND_LABELS[peerLinkFailureKind(error)]}: ${printableText(error.message)}`,
               }),
             ),
           ),
@@ -332,7 +336,7 @@ const environmentLinkCommand = Command.make("link", {
             access: flags.access,
           });
           yield* Console.log(
-            `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
+            `Linked ${printableText(linked.label)} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
           );
         }),
       );
@@ -426,13 +430,12 @@ const environmentTrustCommand = Command.make("trust", {
   ),
 }).pipe(
   Command.withDescription(
-    "Trust a discovered environment: link it through the addresses it announced, as `t3 environment link` does.",
+    "Trust a discovered environment by linking it at the identity you approved. Until the encrypted mesh channel arrives it is refused, since no pairing code goes over plain http on the network.",
   ),
   Command.withHandler((flags) =>
-    runWithPeerLinks(flags, (links, discovered) =>
+    runWithPeerLinks(flags, (_links, discovered) =>
       Effect.gen(function* () {
-        const linked = yield* trustDiscovered(
-          links,
+        return yield* trustDiscovered(
           { active: discovered.active, entries: yield* discovered.entries },
           {
             environmentId: EnvironmentId.make(flags.environmentId),
@@ -440,9 +443,6 @@ const environmentTrustCommand = Command.make("trust", {
             pairingCode: flags.pairingCode,
             access: flags.access,
           },
-        );
-        yield* Console.log(
-          `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
         );
       }),
     ),

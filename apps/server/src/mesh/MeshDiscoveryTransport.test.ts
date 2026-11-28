@@ -176,4 +176,117 @@ describe("UDP discovery transport", () => {
       }),
     ),
   );
+
+  it.live("drops a flood from elsewhere before it can push a genuine datagram out", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = hostInterface();
+        const port = yield* freePort;
+        const gate = yield* Deferred.make<void>();
+        const received: Array<string> = [];
+        const done = yield* Deferred.make<void>();
+        const transport = yield* MeshDiscoveryTransport.pipe(
+          Effect.provide(
+            layerUdp({ port, networkInterfaces: () => ({ [host.name]: [host.entry] }) }),
+          ),
+        );
+        yield* transport.open({
+          onDatagram: (bytes) =>
+            Effect.gen(function* () {
+              const text = new TextDecoder().decode(bytes);
+              received.push(text);
+              // The first datagram holds the consumer, so everything after it waits in the inbox.
+              if (text === "hold") yield* Deferred.await(gate);
+              if (text === "last") yield* Deferred.succeed(done, undefined);
+            }),
+          onNetworkChange: Effect.void,
+        });
+        yield* sendFrom(host.entry.address, host.entry.address, port, "hold");
+        yield* sendFrom(host.entry.address, host.entry.address, port, "genuine");
+        // More than the inbox holds, from a source on no listed network.
+        for (let index = 0; index < 300; index++) {
+          yield* sendFrom("127.0.0.1", "127.0.0.1", port, "flood");
+        }
+        yield* sendFrom(host.entry.address, host.entry.address, port, "last");
+        yield* Deferred.succeed(gate, undefined);
+        yield* Deferred.await(done);
+        expect(received).toEqual(["hold", "genuine", "last"]);
+      }),
+    ),
+  );
+
+  it.live("joins an interface that appears, and leaves and closes one that goes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = hostInterface();
+        const port = yield* freePort;
+        const calls: Array<string> = [];
+        let present = true;
+        let netmask = host.entry.netmask;
+        const changed = yield* Queue.unbounded<void>();
+        const vias: Array<string> = [];
+        const transport = yield* MeshDiscoveryTransport.pipe(
+          Effect.provide(
+            layerUdp({
+              port,
+              pollInterval: "10 millis",
+              networkInterfaces: () =>
+                present ? { [host.name]: [{ ...host.entry, netmask }] } : {},
+              createSocket: (socketOptions) => {
+                const socket = NodeDgram.createSocket(socketOptions);
+                const role = socketOptions.reuseAddr === true ? "receiver" : "sender";
+                const add = socket.addMembership.bind(socket);
+                const drop = socket.dropMembership.bind(socket);
+                const close = socket.close.bind(socket);
+                socket.addMembership = (group, address) => {
+                  calls.push(`join ${address}`);
+                  add(group, address);
+                };
+                socket.dropMembership = (group, address) => {
+                  calls.push(`leave ${address}`);
+                  drop(group, address);
+                };
+                socket.close = (callback) => {
+                  calls.push(`close ${role}`);
+                  return close(callback);
+                };
+                return socket;
+              },
+            }),
+          ),
+        );
+        const session = yield* transport.open({
+          onDatagram: () => Effect.void,
+          onNetworkChange: Queue.offer(changed, undefined).pipe(Effect.asVoid),
+        });
+        const via = session.broadcast((interfaceVia) => {
+          vias.push(interfaceVia.netmask);
+          return undefined;
+        });
+        yield* Queue.take(changed);
+        expect(calls).toEqual([`join ${host.entry.address}`]);
+
+        present = false;
+        yield* Queue.take(changed);
+        expect(calls).toEqual([
+          `join ${host.entry.address}`,
+          `leave ${host.entry.address}`,
+          "close sender",
+        ]);
+
+        // Back with another netmask: announcements follow the new subnet.
+        netmask = "255.255.255.255";
+        present = true;
+        yield* Queue.take(changed);
+        yield* via;
+        expect(vias).toEqual(["255.255.255.255"]);
+
+        // The same address with a new netmask, never absent: the sender is replaced.
+        netmask = "255.255.0.0";
+        yield* Queue.take(changed);
+        yield* via;
+        expect(vias).toEqual(["255.255.255.255", "255.255.0.0"]);
+      }),
+    ),
+  );
 });
