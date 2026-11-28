@@ -72,8 +72,15 @@ const machine = (
     const fingerprint = meshIdentityFingerprint(identity.publicKey);
     const descriptor = withIdentity(descriptorOf(`environment-${name}`, name), identity);
     const heard: Array<DiscoveredEntry> = [];
-    const context = yield* Layer.build(
+    const services = yield* Layer.build(
       Layer.fresh(MeshRelay.layer.pipe(Layer.provideMerge(layerLinkingEnvironment(descriptor)))),
+    );
+    // The HTTP client this machine's services dial with, for calls a test makes as they would.
+    const context = Context.merge(
+      services,
+      yield* Layer.build(
+        MeshChannels.layerHttpClient.pipe(Layer.provide(Layer.succeedContext(services))),
+      ),
     );
     const links = Context.get(context, PeerLinks.PeerLinks);
     const channels = Context.get(context, MeshChannels.MeshChannels);
