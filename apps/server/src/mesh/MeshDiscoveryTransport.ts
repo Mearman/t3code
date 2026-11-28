@@ -154,7 +154,6 @@ export const acceptsDiscoverySource = (source: string, interfaces: ReadonlyArray
   if (NodeNet.isIPv6(address)) {
     const linkLocal = isIpv6LinkLocal(address);
     if (!linkLocal && !isIpv6UniqueLocal(address)) return false;
-    if (linkLocal && zone === undefined) return false;
     return interfaces.some(
       (candidate) =>
         NodeNet.isIPv6(candidate.address) &&
@@ -335,7 +334,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
       /** A socket that sends to the group on one interface only, so each network hears it once. */
       const openSender = (family: Family, via: MeshInterface) =>
         Effect.callback<DatagramSocket, MeshDiscoveryBindError>((resume) => {
-          const socket = createSocket({ type: family, ipv6Only: family === "udp6" });
+          const socket = createSocket({ type: family });
           const failed = (cause: Error) =>
             resume(Effect.fail(new MeshDiscoveryBindError({ port: 0, cause })));
           socket.once("error", failed);
