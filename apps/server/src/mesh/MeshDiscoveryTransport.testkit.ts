@@ -18,7 +18,7 @@ export const LINK6: MeshInterface = {
   address: "fe80::10",
   netmask: "ffff:ffff:ffff:ffff::",
   zone: "en0",
-  networks: [{ address: "fd00:1::10", netmask: "ffff:ffff:ffff:ffff::" }],
+  held: ["fd00:1::10"],
 };
 
 /** What one open session sent, as every listener on the bus heard it. */

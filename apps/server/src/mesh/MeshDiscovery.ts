@@ -70,9 +70,9 @@ const entryKey = (entry: Pick<DiscoveredEntry, "environmentId" | "fingerprint">)
   `${entry.environmentId}\u0000${entry.fingerprint}`;
 
 /**
- * The addresses announced on `via`: those on a network the interface is on. A host name or an
- * address on another network (a tailnet address, say) never goes out on a network it does not
- * belong to.
+ * The addresses announced on `via`: those the interface holds. A host name, an address on another
+ * network (a tailnet address, say) or one that merely falls in a prefix a router advertisement or
+ * DHCP netmask put on the interface never goes out on it.
  */
 const urlsFor = (urls: ReadonlyArray<string>, via: MeshDiscoveryTransport.MeshInterface) =>
   urls
@@ -80,11 +80,7 @@ const urlsFor = (urls: ReadonlyArray<string>, via: MeshDiscoveryTransport.MeshIn
       // An IPv6 host is bracketed in a URL.
       const host = URL.parse(url)?.hostname.replace(/^\[(.*)\]$/u, "$1");
       return (
-        host !== undefined &&
-        isAnnouncedUrl(url) &&
-        (via.networks ?? [via]).some((network) =>
-          MeshDiscoveryTransport.onSameSubnet(host, network.address, network.netmask),
-        )
+        host !== undefined && isAnnouncedUrl(url) && MeshDiscoveryTransport.holdsAddress(via, host)
       );
     })
     .slice(0, MESH_PRESENCE_MAX_URLS);

@@ -474,7 +474,36 @@ it.effect("announces on each network only the addresses that belong to it", () =
   ),
 );
 
-it.effect("announces on an IPv6 interface only the addresses on its own prefixes", () =>
+it.effect(
+  "announces on an interface only an address it holds, never one in a prefix it was given",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const bus = yield* makeMemoryBus;
+        // A router advertisement gave en0 an address in the tailnet's range, and a rogue DHCP
+        // netmask widened the LAN to a /16.
+        const tailnetRange = { ...LINK6, held: ["fd7a:115c:a1e0::99"] };
+        const wideLan = { address: "192.168.1.10", netmask: "255.255.0.0" };
+        yield* discovering(laptop, bus.layer([wideLan, tailnetRange]), {
+          endpoints: endpointsOf(() =>
+            Effect.succeed([
+              { kind: "tailnet", httpBaseUrl: "http://[fd7a:115c:a1e0::5]:3773/" },
+              { kind: "lan", httpBaseUrl: "http://192.168.2.5:3773/" },
+              { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+            ]),
+          ),
+        });
+        const sent = yield* presencesFrom(bus, laptop.environmentId);
+        expect(sent.find((presence) => presence.source === LINK6.address)?.urls).toEqual([]);
+        expect(sent.find((presence) => presence.source === wideLan.address)?.urls).toEqual([
+          "http://192.168.1.10:3773/",
+        ]);
+      }),
+    ),
+);
+
+it.effect("announces on an IPv6 interface only the addresses it holds", () =>
   Effect.scoped(
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
