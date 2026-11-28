@@ -14,10 +14,7 @@ import type { MeshChannel } from "@t3tools/shared/mesh/channel";
 import { decodeMeshIdentityKey, meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
 import { isMeshInitiatorError, openMeshInitiator } from "@t3tools/shared/mesh/initiator";
 import { meshHostFingerprint, meshOriginFingerprint } from "@t3tools/shared/mesh/origin";
-import {
-  meshRelayRouteCandidate,
-  normaliseMeshFingerprint,
-} from "@t3tools/shared/mesh/relay";
+import { meshRelayRouteCandidate, normaliseMeshFingerprint } from "@t3tools/shared/mesh/relay";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -46,6 +43,8 @@ export class MeshRelayError extends Schema.TaggedError<MeshRelayError>()("MeshRe
 }) {}
 
 const refused = (refusal: MeshRelayRefusal) => new MeshRelayError({ refusal });
+const isMeshRelayError = Schema.is(MeshRelayError);
+const decodeRefusal = Schema.decodeUnknownOption(MeshRelayRefusal);
 
 /** A link this machine pinned at an identity key: where a channel to it must end. */
 export interface PinnedLink extends MeshChannelTarget {
@@ -75,9 +74,7 @@ const upgradeInside = (channel: MeshChannel, host: string, headers: Record<strin
     request.on("error", () => reject(refused("unreachable")));
     request.on("response", (response) => {
       response.resume();
-      const said = Schema.decodeUnknownOption(MeshRelayRefusal)(
-        response.headers[MESH_RELAY_REFUSED_HEADER],
-      );
+      const said = decodeRefusal(response.headers[MESH_RELAY_REFUSED_HEADER]);
       reject(refused(Option.getOrElse(said, () => "unreachable" as const)));
     });
     request.on("upgrade", (_response, socket, head) => resolve({ socket, head }));
@@ -138,9 +135,9 @@ const make = Effect.gen(function* () {
   }) {
     const via = yield* pinned(input.via);
     if (Option.isNone(via)) return yield* refused("unknown_target");
-    const resolved = yield* links.resolve(via.value.environmentId).pipe(
-      Effect.mapError(() => refused("unreachable")),
-    );
+    const resolved = yield* links
+      .resolve(via.value.environmentId)
+      .pipe(Effect.mapError(() => refused("unreachable")));
     // The token goes only into the channel to the identity pinned for that link.
     const named = meshOriginFingerprint(resolved.url);
     if (named === undefined || normaliseMeshFingerprint(named) !== via.value.fingerprint) {
@@ -158,7 +155,7 @@ const make = Effect.gen(function* () {
           [MESH_RELAY_TARGET_HEADER]: input.target.toLowerCase(),
           ...(input.hops > 0 ? { [MESH_RELAY_HOPS_HEADER]: String(input.hops) } : {}),
         }),
-      catch: (error) => (Schema.is(MeshRelayError)(error) ? error : refused("unreachable")),
+      catch: (error) => (isMeshRelayError(error) ? error : refused("unreachable")),
     });
   });
 

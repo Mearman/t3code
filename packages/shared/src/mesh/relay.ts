@@ -12,9 +12,6 @@ export interface MeshRelayRouteCandidate {
   readonly via: string;
 }
 
-/** Added to a relay's measured round trip, which already spans both hops, so direct wins a tie. */
-export const MESH_RELAY_ROUTE_COST_MS = 20;
-
 const FINGERPRINT = /^[A-Z2-7]{32}$/u;
 
 /** A fingerprint as typed, printed or carried in a header, normalised; undefined if it is none. */
