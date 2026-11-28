@@ -46,7 +46,7 @@ import {
 } from "./discoveredEnvironments.ts";
 import * as MeshDiscovery from "./MeshDiscovery.ts";
 import type * as MeshDiscoveryTransport from "./MeshDiscoveryTransport.ts";
-import { LAN, makeMemoryBus } from "./MeshDiscoveryTransport.testkit.ts";
+import { LAN, LINK6, makeMemoryBus } from "./MeshDiscoveryTransport.testkit.ts";
 import * as MeshIdentity from "./MeshIdentity.ts";
 
 const NOW_MS = Date.UTC(2026, 10, 1);
@@ -470,6 +470,50 @@ it.effect("announces on each network only the addresses that belong to it", () =
       expect(sent.flatMap((presence) => presence.urls)).not.toContain(
         "https://laptop.tail1234.ts.net/",
       );
+    }),
+  ),
+);
+
+it.effect("announces on an IPv6 interface only the addresses on its own prefixes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const bus = yield* makeMemoryBus;
+      yield* discovering(laptop, bus.layer([LAN, LINK6]), {
+        endpoints: endpointsOf(() =>
+          Effect.succeed([
+            { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+            { kind: "lan", httpBaseUrl: "http://[fd00:1::10]:3773/" },
+            // A prefix the interface is not on.
+            { kind: "lan", httpBaseUrl: "http://[fd00:2::10]:3773/" },
+          ]),
+        ),
+      });
+      const sent = yield* presencesFrom(bus, laptop.environmentId);
+      expect(sent.find((presence) => presence.source === LAN.address)?.urls).toEqual([
+        "http://192.168.1.10:3773/",
+      ]);
+      expect(sent.find((presence) => presence.source === LINK6.address)?.urls).toEqual([
+        "http://[fd00:1::10]:3773/",
+      ]);
+    }),
+  ),
+);
+
+it.effect("lists a machine heard over IPv6 and holds its source to the per-source cap", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const bus = yield* makeMemoryBus;
+      const a = yield* discovering(laptop, bus.layer([LAN, LINK6]));
+      const source = "fe80::66%en0";
+      for (let index = 0; index < MESH_DISCOVERED_MAX_PER_SOURCE + 3; index++) {
+        yield* bus.send(
+          presenceOf(generateMeshIdentityKeyPair(), `environment-${index}`, `Six ${index}`, []),
+          source,
+        );
+      }
+      expect(yield* labelsOf(a)).toHaveLength(MESH_DISCOVERED_MAX_PER_SOURCE);
     }),
   ),
 );

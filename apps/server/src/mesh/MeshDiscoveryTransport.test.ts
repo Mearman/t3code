@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - These tests drive real UDP sockets.
+import { EventEmitter } from "node:events";
 import * as NodeDgram from "node:dgram";
 import * as NodeOS from "node:os";
 
@@ -8,8 +9,11 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 
+import * as TestClock from "effect/testing/TestClock";
+
 import {
   acceptsDiscoverySource,
+  type DatagramSocket,
   layerUdp,
   MESH_DISCOVERY_MULTICAST_TTL,
   MeshDiscoveryTransport,
@@ -19,6 +23,9 @@ import {
 type Interfaces = ReturnType<typeof NodeOS.networkInterfaces>;
 
 const LAN = { address: "192.168.1.10", netmask: "255.255.255.0" };
+const SLASH_64 = "ffff:ffff:ffff:ffff::";
+const EN0 = { address: "fe80::1", netmask: SLASH_64, zone: "en0", scopeId: 14 };
+const EN0_ULA = { address: "fd00:1::10", netmask: SLASH_64, zone: "en0", scopeId: 14 };
 
 describe("discovery source filter", () => {
   it("reads only private, link-local or loopback sources on one of this machine's subnets", () => {
@@ -298,5 +305,290 @@ describe("UDP discovery transport", () => {
         expect(vias).toEqual(["255.255.255.255", "255.255.0.0"]);
       }),
     ),
+  );
+});
+
+describe("IPv6 discovery source filter", () => {
+  const interfaces = [EN0, EN0_ULA, { address: "::1", netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", zone: "lo0", scopeId: 1 }];
+
+  it("reads a link-local source only in the zone of an interface that holds its prefix", () => {
+    expect(acceptsDiscoverySource("fe80::77%en0", interfaces)).toBe(true);
+    // Windows names the zone by interface index.
+    expect(acceptsDiscoverySource("fe80::77%14", interfaces)).toBe(true);
+    // The same fe80::/64 is on every link, so the zone is what says which one it came in on.
+    expect(acceptsDiscoverySource("fe80::77%en1", interfaces)).toBe(false);
+    expect(acceptsDiscoverySource("fe80::77", interfaces)).toBe(false);
+  });
+
+  it("reads a unique-local source on one of this machine's prefixes, and nothing else", () => {
+    expect(acceptsDiscoverySource("fd00:1::77", interfaces)).toBe(true);
+    expect(acceptsDiscoverySource("fd00:2::77", interfaces)).toBe(false);
+    // Global and loopback sources are dropped even on a prefix this machine holds.
+    const global = { address: "2001:db8::1", netmask: SLASH_64, zone: "en0", scopeId: 14 };
+    expect(acceptsDiscoverySource("2001:db8::77", [global])).toBe(false);
+    expect(acceptsDiscoverySource("::1", interfaces)).toBe(false);
+    // An IPv6 interface says nothing about IPv4 sources.
+    expect(acceptsDiscoverySource("192.168.1.5", interfaces)).toBe(false);
+  });
+
+  it("compares IPv6 addresses by the prefix the netmask defines", () => {
+    expect(onSameSubnet("fd00:1:2::1", "fd00:1:2:ffff::9", "ffff:ffff:ffff::")).toBe(true);
+    expect(onSameSubnet("fd00:1:2::1", "fd00:1:2:ffff::9", SLASH_64)).toBe(false);
+    expect(onSameSubnet("fd00:1::1", "fd00:1:0:0:0:0:0:2", SLASH_64)).toBe(true);
+    expect(onSameSubnet("fd00:1::1", "192.168.1.1", SLASH_64)).toBe(false);
+  });
+});
+
+/** A datagram socket that records what the transport does to it and fails binds on request. */
+class FakeSocket extends EventEmitter implements DatagramSocket {
+  constructor(
+    readonly options: NodeDgram.SocketOptions,
+    private readonly log: Array<string>,
+    private readonly bindFailure: string | undefined,
+  ) {
+    super();
+  }
+  private get role() {
+    return `${this.options.type === "udp6" ? "v6" : "v4"} ${this.options.reuseAddr === true ? "receiver" : "sender"}`;
+  }
+  bind(target: number | { readonly address: string; readonly port: number }, callback: () => void) {
+    this.log.push(`${this.role} bind ${typeof target === "number" ? "port" : target.address}`);
+    queueMicrotask(() =>
+      this.bindFailure === undefined
+        ? callback()
+        : this.emit("error", Object.assign(new Error(this.bindFailure), { code: this.bindFailure })),
+    );
+  }
+  close() {
+    this.log.push(`${this.role} close`);
+  }
+  addMembership(group: string, address: string) {
+    this.log.push(`${this.role} join ${group} ${address}`);
+  }
+  dropMembership(group: string, address: string) {
+    this.log.push(`${this.role} leave ${group} ${address}`);
+  }
+  setMulticastInterface(address: string) {
+    this.log.push(`${this.role} via ${address}`);
+  }
+  setMulticastTTL(ttl: number) {
+    this.log.push(`${this.role} ttl ${ttl}`);
+  }
+  setMulticastLoopback(flag: boolean) {
+    this.log.push(`${this.role} loopback ${flag}`);
+  }
+  send(
+    _message: Uint8Array,
+    port: number,
+    address: string,
+    callback: (error: Error | null) => void,
+  ) {
+    this.log.push(`${this.role} send ${address} ${port}`);
+    callback(null);
+  }
+  /** A datagram arriving as the kernel reports it: the source carries its zone. */
+  hear(text: string, source: string) {
+    const family = source.includes(":") ? "IPv6" : "IPv4";
+    this.emit("message", Buffer.from(text), { address: source, family, port: 9, size: text.length });
+  }
+}
+
+const entryOf = (address: string, family: "IPv4" | "IPv6", netmask: string, scopeid = 0) =>
+  family === "IPv4"
+    ? { address, netmask, family, mac: "00:00:00:00:00:00", internal: false, cidr: null }
+    : { address, netmask, family, mac: "00:00:00:00:00:00", internal: false, cidr: null, scopeid };
+const EN0_ENTRIES: Interfaces = {
+  en0: [
+    entryOf("192.168.1.10", "IPv4", "255.255.255.0"),
+    entryOf("fe80::1", "IPv6", SLASH_64, 14),
+    entryOf("fd00:1::10", "IPv6", SLASH_64, 0),
+  ],
+};
+const GROUP6 = "ff02::5433";
+
+/** The transport over fake sockets: the sockets made, and the log of what was done to them. */
+const fakeNetwork = (
+  interfaces: () => Interfaces,
+  failures: Partial<Record<"udp4" | "udp6", string>> = {},
+) => {
+  const log: Array<string> = [];
+  const sockets: Array<FakeSocket> = [];
+  const layer = layerUdp({
+    port: 41763,
+    pollInterval: "10 seconds",
+    networkInterfaces: interfaces,
+    createSocket: (socketOptions) => {
+      const type = socketOptions.type === "udp6" ? "udp6" : "udp4";
+      const socket = new FakeSocket(
+        socketOptions,
+        log,
+        socketOptions.reuseAddr === true ? failures[type] : undefined,
+      );
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  return { log, sockets, layer };
+};
+
+const noHandlers = { onDatagram: () => Effect.void, onNetworkChange: Effect.void };
+
+describe("IPv6 discovery transport", () => {
+  it.effect("joins the group once per interface by scope, and sends from its link-local address", () =>
+    Effect.gen(function* () {
+      const network = fakeNetwork(() => EN0_ENTRIES);
+      const vias: Array<string> = [];
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(network.layer));
+          const session = yield* transport.open(noHandlers);
+          yield* session.broadcast((via) => {
+            vias.push(`${via.address}%${via.zone} ${via.networks?.map((n) => n.address)}`);
+            return new Uint8Array([1]);
+          });
+        }),
+      );
+      const v6 = network.log.filter((line) => line.startsWith("v6"));
+      // One membership although the interface has a link-local and a unique-local address.
+      expect(v6.filter((line) => line.includes("join"))).toEqual([
+        `v6 receiver join ${GROUP6} fe80::1%en0`,
+      ]);
+      expect(v6).toContain("v6 sender bind fe80::1%en0");
+      expect(v6).toContain("v6 sender via fe80::1%en0");
+      expect(v6).toContain("v6 sender ttl 1");
+      expect(v6).toContain(`v6 sender send ${GROUP6} 41763`);
+      expect(vias).toEqual(["192.168.1.10%undefined undefined", "fe80::1%en0 fd00:1::10"]);
+      // Neither family's receiver takes the other's traffic, and both close with the session.
+      const receivers = network.sockets.filter((socket) => socket.options.reuseAddr === true);
+      expect(receivers.map((socket) => [socket.options.type, socket.options.ipv6Only === true])).toEqual([
+        ["udp4", false],
+        ["udp6", true],
+      ]);
+      expect(v6).toContain("v6 receiver close");
+    }),
+  );
+
+  it.effect("drops IPv6 datagrams from elsewhere before a flood can take an inbox slot", () =>
+    Effect.gen(function* () {
+      const network = fakeNetwork(() => EN0_ENTRIES);
+      const holding = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+      const received: Array<string> = [];
+      const transport = yield* MeshDiscoveryTransport.pipe(
+        Effect.provide(
+          layerUdp({
+            port: 41763,
+            receiveBuffer: 4,
+            pollInterval: "10 seconds",
+            networkInterfaces: () => EN0_ENTRIES,
+            createSocket: (socketOptions) => {
+              const socket = new FakeSocket(socketOptions, [], undefined);
+              network.sockets.push(socket);
+              return socket;
+            },
+          }),
+        ),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* transport.open({
+            onDatagram: (bytes) =>
+              Effect.gen(function* () {
+                const text = new TextDecoder().decode(bytes);
+                received.push(text);
+                if (text === "hold") {
+                  yield* Deferred.succeed(holding, undefined);
+                  yield* Deferred.await(gate);
+                }
+                if (text === "last") yield* Deferred.succeed(done, undefined);
+              }),
+            onNetworkChange: Effect.void,
+          });
+          const receiver = network.sockets.find(
+            (socket) => socket.options.type === "udp6" && socket.options.reuseAddr === true,
+          );
+          expect(receiver).toBeDefined();
+          receiver?.hear("hold", "fe80::77%en0");
+          yield* Deferred.await(holding);
+          receiver?.hear("genuine", "fd00:1::77");
+          // Global, off-prefix unique-local, wrong-zone and zoneless sources, past the inbox size.
+          for (let index = 0; index < 10; index++) {
+            for (const source of ["2001:db8::5", "fd00:9::5", "fe80::5%en1", "fe80::5"]) {
+              receiver?.hear("flood", source);
+            }
+          }
+          receiver?.hear("last", "fe80::78%en0");
+          yield* Deferred.succeed(gate, undefined);
+          yield* Deferred.await(done);
+        }),
+      );
+      expect(received).toEqual(["hold", "genuine", "last"]);
+    }),
+  );
+
+  it.effect("carries on with IPv4 alone on a host with no IPv6", () =>
+    Effect.gen(function* () {
+      const network = fakeNetwork(() => EN0_ENTRIES, { udp6: "EAFNOSUPPORT" });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(network.layer));
+          yield* transport.open(noHandlers);
+        }),
+      );
+      expect(network.log.filter((line) => line.includes("join"))).toEqual([
+        "v4 receiver join 239.255.84.51 192.168.1.10",
+      ]);
+      expect(network.log.some((line) => line.startsWith("v6 sender"))).toBe(false);
+    }),
+  );
+
+  it.effect("fails to open while another program holds the port on IPv6", () =>
+    Effect.gen(function* () {
+      const network = fakeNetwork(() => EN0_ENTRIES, { udp6: "EADDRINUSE" });
+      const failure = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(network.layer));
+          yield* transport.open(noHandlers);
+        }),
+      ).pipe(Effect.flip);
+      expect(failure._tag).toBe("MeshDiscoveryBindError");
+    }),
+  );
+
+  it.effect("leaves a vanished interface, and replaces the sender when its prefixes change", () =>
+    Effect.gen(function* () {
+      let current: Interfaces = EN0_ENTRIES;
+      const network = fakeNetwork(() => current);
+      let changes = 0;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(network.layer));
+          yield* transport.open({
+            onDatagram: () => Effect.void,
+            onNetworkChange: Effect.sync(() => void (changes += 1)),
+          });
+          expect(changes).toBe(1);
+          const before = network.log.length;
+
+          // A second unique-local prefix on the same interface: one sender, replaced, rejoined.
+          current = {
+            en0: [...(EN0_ENTRIES.en0 ?? []), entryOf("fd00:2::10", "IPv6", SLASH_64)],
+          };
+          yield* TestClock.adjust("10 seconds");
+          expect(changes).toBe(2);
+          expect(network.log.slice(before).filter((line) => line.startsWith("v6 receiver"))).toEqual([
+            "v6 receiver leave ff02::5433 fe80::1%en0",
+            `v6 receiver join ${GROUP6} fe80::1%en0`,
+          ]);
+
+          current = {};
+          yield* TestClock.adjust("10 seconds");
+          expect(changes).toBe(3);
+          expect(network.log.at(-2)).toBe("v6 receiver leave ff02::5433 fe80::1%en0");
+          expect(network.log.at(-1)).toBe("v6 sender close");
+        }),
+      );
+    }),
   );
 });
