@@ -49,7 +49,10 @@ export function encodeMeshDiscoveryPacket(packet: MeshDiscoveryPacket): Uint8Arr
  */
 export function decodeMeshDiscoveryPacket(
   bytes: Uint8Array,
-): { readonly type: "presence"; readonly presence: unknown } | { readonly type: "query" } | undefined {
+):
+  | { readonly type: "presence"; readonly presence: unknown }
+  | { readonly type: "query" }
+  | undefined {
   if (bytes.length > MESH_DISCOVERY_MAX_PACKET_BYTES) return undefined;
   let text: string;
   try {

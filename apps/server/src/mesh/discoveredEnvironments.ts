@@ -38,7 +38,8 @@ const DiscoveredFile = Schema.Struct({
   version: Schema.Literal(1),
   environments: Schema.Array(DiscoveredEntry),
 });
-const DiscoveredFileJson = Schema.fromJsonString(DiscoveredFile);
+// Through the JSON codec, so times are stored as ISO strings.
+const DiscoveredFileJson = Schema.fromJsonString(Schema.toCodecJson(DiscoveredFile));
 const decodeFile = Schema.decodeUnknownEffect(DiscoveredFileJson);
 const encodeFile = Schema.encodeEffect(DiscoveredFileJson);
 
@@ -62,9 +63,7 @@ export const writeDiscoveredFile = Effect.fn("MeshDiscovery.writeFile")(function
 });
 
 /** What the server last heard, or nothing when it has never written the file. */
-export const readDiscoveredFile = Effect.fn("MeshDiscovery.readFile")(function* (
-  stateDir: string,
-) {
+export const readDiscoveredFile = Effect.fn("MeshDiscovery.readFile")(function* (stateDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const filePath = yield* discoveredFilePath(stateDir);
   const text = yield* fs.readFileString(filePath).pipe(

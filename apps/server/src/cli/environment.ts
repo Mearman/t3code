@@ -13,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
@@ -44,18 +45,24 @@ import { authLocationFlags, type CliAuthLocationFlags, resolveCliAuthConfig } fr
  * Links live in this environment's database and secret store, so these
  * commands work whether or not its server is running.
  */
-const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A, E, R>(
+type DiscoveredRead = Effect.Effect<
+  ReadonlyArray<DiscoveredEntry>,
+  PeerLinkError,
+  FileSystem.FileSystem | Path.Path
+>;
+
+const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A, E>(
   flags: CliAuthLocationFlags,
   run: (
     links: PeerLinks.PeerLinks["Service"],
     /** What this environment's server last heard on its networks, as it saved it. */
-    discovered: Effect.Effect<ReadonlyArray<DiscoveredEntry>, PeerLinkError, R>,
-  ) => Effect.Effect<A, E, R>,
+    discovered: DiscoveredRead,
+  ) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
   options?: { readonly quietLogs?: boolean },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
-  const discovered = readDiscoveredFile(config.stateDir);
+  const discovered: DiscoveredRead = readDiscoveredFile(config.stateDir);
   return yield* PeerLinks.PeerLinks.pipe(
     Effect.flatMap((links) => run(links, discovered)),
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
