@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - These tests drive real UDP sockets.
-import { EventEmitter } from "node:events";
+import * as NodeEvents from "node:events";
 import * as NodeDgram from "node:dgram";
 import * as NodeOS from "node:os";
 
@@ -309,7 +309,11 @@ describe("UDP discovery transport", () => {
 });
 
 describe("IPv6 discovery source filter", () => {
-  const interfaces = [EN0, EN0_ULA, { address: "::1", netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", zone: "lo0", scopeId: 1 }];
+  const interfaces = [
+    EN0,
+    EN0_ULA,
+    { address: "::1", netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", zone: "lo0", scopeId: 1 },
+  ];
 
   it("reads a link-local source only in the zone of an interface that holds its prefix", () => {
     expect(acceptsDiscoverySource("fe80::77%en0", interfaces)).toBe(true);
@@ -340,7 +344,7 @@ describe("IPv6 discovery source filter", () => {
 });
 
 /** A datagram socket that records what the transport does to it and fails binds on request. */
-class FakeSocket extends EventEmitter implements DatagramSocket {
+class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
   readonly options: NodeDgram.SocketOptions;
   private readonly log: Array<string>;
   private readonly bindFailure: string | undefined;
@@ -362,7 +366,10 @@ class FakeSocket extends EventEmitter implements DatagramSocket {
     queueMicrotask(() =>
       this.bindFailure === undefined
         ? callback()
-        : this.emit("error", Object.assign(new Error(this.bindFailure), { code: this.bindFailure })),
+        : this.emit(
+            "error",
+            Object.assign(new Error(this.bindFailure), { code: this.bindFailure }),
+          ),
     );
   }
   close() {
@@ -395,7 +402,12 @@ class FakeSocket extends EventEmitter implements DatagramSocket {
   /** A datagram arriving as the kernel reports it: the source carries its zone. */
   hear(text: string, source: string) {
     const family = source.includes(":") ? "IPv6" : "IPv4";
-    this.emit("message", Buffer.from(text), { address: source, family, port: 9, size: text.length });
+    this.emit("message", Buffer.from(text), {
+      address: source,
+      family,
+      port: 9,
+      size: text.length,
+    });
   }
 }
 
@@ -440,38 +452,42 @@ const fakeNetwork = (
 const noHandlers = { onDatagram: () => Effect.void, onNetworkChange: Effect.void };
 
 describe("IPv6 discovery transport", () => {
-  it.effect("joins the group once per interface by scope, and sends from its link-local address", () =>
-    Effect.gen(function* () {
-      const network = fakeNetwork(() => EN0_ENTRIES);
-      const vias: Array<string> = [];
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(network.layer));
-          const session = yield* transport.open(noHandlers);
-          yield* session.broadcast((via) => {
-            vias.push(`${via.address}%${via.zone} ${via.networks?.map((n) => n.address)}`);
-            return new Uint8Array([1]);
-          });
-        }),
-      );
-      const v6 = network.log.filter((line) => line.startsWith("v6"));
-      // One membership although the interface has a link-local and a unique-local address.
-      expect(v6.filter((line) => line.includes("join"))).toEqual([
-        `v6 receiver join ${GROUP6} fe80::1%en0`,
-      ]);
-      expect(v6).toContain("v6 sender bind fe80::1%en0");
-      expect(v6).toContain("v6 sender via fe80::1%en0");
-      expect(v6).toContain("v6 sender ttl 1");
-      expect(v6).toContain(`v6 sender send ${GROUP6} 41763`);
-      expect(vias).toEqual(["192.168.1.10%undefined undefined", "fe80::1%en0 fd00:1::10"]);
-      // Neither family's receiver takes the other's traffic, and both close with the session.
-      const receivers = network.sockets.filter((socket) => socket.options.reuseAddr === true);
-      expect(receivers.map((socket) => [socket.options.type, socket.options.ipv6Only === true])).toEqual([
-        ["udp4", false],
-        ["udp6", true],
-      ]);
-      expect(v6).toContain("v6 receiver close");
-    }),
+  it.effect(
+    "joins the group once per interface by scope, and sends from its link-local address",
+    () =>
+      Effect.gen(function* () {
+        const network = fakeNetwork(() => EN0_ENTRIES);
+        const vias: Array<string> = [];
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(network.layer));
+            const session = yield* transport.open(noHandlers);
+            yield* session.broadcast((via) => {
+              vias.push(`${via.address}%${via.zone} ${via.networks?.map((n) => n.address)}`);
+              return new Uint8Array([1]);
+            });
+          }),
+        );
+        const v6 = network.log.filter((line) => line.startsWith("v6"));
+        // One membership although the interface has a link-local and a unique-local address.
+        expect(v6.filter((line) => line.includes("join"))).toEqual([
+          `v6 receiver join ${GROUP6} fe80::1%en0`,
+        ]);
+        expect(v6).toContain("v6 sender bind fe80::1%en0");
+        expect(v6).toContain("v6 sender via fe80::1%en0");
+        expect(v6).toContain("v6 sender ttl 1");
+        expect(v6).toContain(`v6 sender send ${GROUP6} 41763`);
+        expect(vias).toEqual(["192.168.1.10%undefined undefined", "fe80::1%en0 fd00:1::10"]);
+        // Neither family's receiver takes the other's traffic, and both close with the session.
+        const receivers = network.sockets.filter((socket) => socket.options.reuseAddr === true);
+        expect(
+          receivers.map((socket) => [socket.options.type, socket.options.ipv6Only === true]),
+        ).toEqual([
+          ["udp4", false],
+          ["udp6", true],
+        ]);
+        expect(v6).toContain("v6 receiver close");
+      }),
   );
 
   it.effect("drops IPv6 datagrams from elsewhere before a flood can take an inbox slot", () =>
@@ -583,7 +599,9 @@ describe("IPv6 discovery transport", () => {
           };
           yield* TestClock.adjust("10 seconds");
           expect(changes).toBe(2);
-          expect(network.log.slice(before).filter((line) => line.startsWith("v6 receiver"))).toEqual([
+          expect(
+            network.log.slice(before).filter((line) => line.startsWith("v6 receiver")),
+          ).toEqual([
             "v6 receiver leave ff02::5433 fe80::1%en0",
             `v6 receiver join ${GROUP6} fe80::1%en0`,
           ]);
