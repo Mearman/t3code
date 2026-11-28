@@ -7,33 +7,52 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as NodeDgram from "node:dgram";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { isVirtualInterface } from "../startupAccess.ts";
+import { isPrivateNetworkAddress, isVirtualInterface } from "../startupAccess.ts";
+
+/** One IPv4 interface a datagram goes out on. */
+export interface MeshInterface {
+  readonly address: string;
+  readonly netmask: string;
+}
+
+export interface MeshDiscoveryHandlers {
+  /** A datagram that passed the source filter, with the address it came from. */
+  readonly onDatagram: (bytes: Uint8Array, source: string) => Effect.Effect<void>;
+  /** The interfaces the transport sends on changed. */
+  readonly onNetworkChange: Effect.Effect<void>;
+}
+
+export interface MeshDiscoverySession {
+  /**
+   * Sends on every interface the datagram `build` makes for it, so each network hears only what belongs on it. An interface it returns undefined for gets nothing.
+   */
+  readonly broadcast: (
+    build: (via: MeshInterface) => Uint8Array | undefined,
+  ) => Effect.Effect<void>;
+}
 
 /**
- * Datagrams between machines on the networks this one is on. Nothing received is trusted: the
- * discovery service verifies every statement and grants nothing on one.
+ * Datagrams between machines on the networks this one is on, bound only while a session's scope is open. Nothing received is trusted: the discovery service verifies every statement and grants nothing on one.
  */
 export class MeshDiscoveryTransport extends Context.Service<
   MeshDiscoveryTransport,
   {
-    /** Sends one datagram on every network this machine is on. */
-    readonly broadcast: (bytes: Uint8Array) => Effect.Effect<void>;
-    /** Every datagram received, this machine's own included. */
-    readonly received: Stream.Stream<Uint8Array>;
-    /** Emits when the networks this machine is on change, so it can announce at once. */
-    readonly networkChanged: Stream.Stream<void>;
+    readonly open: (
+      handlers: MeshDiscoveryHandlers,
+    ) => Effect.Effect<MeshDiscoverySession, MeshDiscoveryBindError, Scope.Scope>;
   }
 >()("t3/mesh/MeshDiscoveryTransport") {}
 
@@ -46,56 +65,48 @@ export class MeshDiscoveryBindError extends Schema.TaggedError<MeshDiscoveryBind
   }
 }
 
-// Node has no interface change event, so the interfaces are compared on this interval.
-const INTERFACE_POLL_INTERVAL = Duration.seconds(10);
+// Announcements stay on the link they were sent on; no router forwards them.
+export const MESH_DISCOVERY_MULTICAST_TTL = 1;
 // A burst beyond this is dropped oldest first; each datagram is verified, which costs CPU.
 const RECEIVE_BUFFER = 256;
 
-/** This machine's IPv4 addresses on real networks: no loopback, container or VPN-app bridge. */
-const multicastAddresses = (platform: NodeJS.Platform) =>
-  Object.entries(NodeOS.networkInterfaces())
-    .flatMap(([name, entries = []]) =>
-      isVirtualInterface(name, platform)
-        ? []
-        : entries.filter((entry) => !entry.internal && entry.family === "IPv4"),
-    )
-    .map((entry) => entry.address)
-    .toSorted();
+const ipv4Number = (address: string) =>
+  address.split(".").reduce((value, octet) => value * 256 + Number(octet), 0);
 
-const bindReceiver = (onMessage: (bytes: Uint8Array) => void) =>
-  Effect.callback<NodeDgram.Socket, MeshDiscoveryBindError>((resume) => {
-    // Shared, so two environments on one machine both hear the group.
-    const socket = NodeDgram.createSocket({ type: "udp4", reuseAddr: true });
-    const failed = (cause: Error) =>
-      resume(Effect.fail(new MeshDiscoveryBindError({ port: MESH_DISCOVERY_PORT, cause })));
-    socket.once("error", failed);
-    socket.on("message", (message) => onMessage(Uint8Array.from(message)));
-    socket.bind(MESH_DISCOVERY_PORT, () => {
-      socket.off("error", failed);
-      socket.on("error", () => undefined);
-      resume(Effect.succeed(socket));
-    });
-    return Effect.sync(() => socket.close());
-  });
+/** Whether two IPv4 addresses share the network that `netmask` defines. */
+export const onSameSubnet = (a: string, b: string, netmask: string) => {
+  if (!NodeNet.isIPv4(a) || !NodeNet.isIPv4(b) || !NodeNet.isIPv4(netmask)) return false;
+  const mask = ipv4Number(netmask);
+  // Unsigned 32-bit arithmetic: bitwise operators would make high addresses negative.
+  const network = (value: number) => value - (value % (2 ** 32 - mask));
+  return network(ipv4Number(a)) === network(ipv4Number(b));
+};
 
-/** A socket that sends to the group on one interface only, so each network hears it once. */
-const openSender = (address: string) =>
-  Effect.callback<NodeDgram.Socket, MeshDiscoveryBindError>((resume) => {
-    const socket = NodeDgram.createSocket({ type: "udp4" });
-    const failed = (cause: Error) =>
-      resume(Effect.fail(new MeshDiscoveryBindError({ port: 0, cause })));
-    socket.once("error", failed);
-    socket.bind({ address, port: 0 }, () => {
-      socket.off("error", failed);
-      socket.on("error", () => undefined);
-      socket.setMulticastInterface(address);
-      // Announcements stay on the link they were sent on; no router forwards them.
-      socket.setMulticastTTL(1);
-      socket.setMulticastLoopback(true);
-      resume(Effect.succeed(socket));
-    });
-    return Effect.sync(() => socket.close());
-  });
+const isLinkLocal = (address: string) => address.startsWith("169.254.");
+
+/**
+ * Whether a datagram from `source` may be read: from a private, link-local or loopback address on the subnet of one of this machine's interfaces. Anything else, such as a unicast datagram to a public interface of a cloud host, is dropped unread.
+ */
+export const acceptsDiscoverySource = (source: string, interfaces: ReadonlyArray<MeshInterface>) =>
+  (isPrivateNetworkAddress(source) || isLinkLocal(source)) &&
+  interfaces.some((candidate) => onSameSubnet(source, candidate.address, candidate.netmask));
+
+type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
+
+/** This machine's IPv4 interfaces on real networks: no container or VPN-app bridge. */
+const realInterfaces = (interfaces: NetworkInterfacesMap, platform: NodeJS.Platform) =>
+  Object.entries(interfaces).flatMap(([name, entries = []]) =>
+    isVirtualInterface(name, platform) ? [] : entries.filter((entry) => entry.family === "IPv4"),
+  );
+
+export interface UdpOptions {
+  readonly port?: number;
+  readonly group?: string;
+  /** Node has no interface change event, so the interfaces are compared on this interval. */
+  readonly pollInterval?: Duration.Input;
+  readonly networkInterfaces?: () => NetworkInterfacesMap;
+  readonly createSocket?: (options: NodeDgram.SocketOptions) => NodeDgram.Socket;
+}
 
 const closeQuietly = (socket: NodeDgram.Socket) =>
   Effect.sync(() => {
@@ -107,123 +118,164 @@ const closeQuietly = (socket: NodeDgram.Socket) =>
   });
 
 /** The UDP multicast transport on the discovery group, joined on every interface as it changes. */
-export const layerUdp = Layer.effect(
-  MeshDiscoveryTransport,
-  Effect.gen(function* () {
-    const platform = yield* HostProcess.Platform;
-    const inbox = yield* Queue.sliding<Uint8Array>(RECEIVE_BUFFER);
-    const changes = yield* PubSub.unbounded<void>();
-    const bound = yield* Effect.acquireRelease(
-      bindReceiver((bytes) => Queue.offerUnsafe(inbox, bytes)),
-      closeQuietly,
-    ).pipe(Effect.result);
-    // Discovery is how machines find each other, not how this one serves: a port it cannot
-    // bind leaves it unannounced, and says so, rather than stopping the server.
-    if (Result.isFailure(bound)) {
-      yield* Effect.logError("Mesh discovery is off on this machine", bound.failure);
-      return MeshDiscoveryTransport.of({
-        broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* () {
-          yield* Effect.logDebug("Mesh discovery is off; nothing was sent");
-        }),
-        received: Stream.empty,
-        networkChanged: Stream.empty,
-      });
-    }
-    const receiver = bound.success;
-    const senders = yield* Ref.make(new Map<string, NodeDgram.Socket>());
-
-    const sync = Effect.gen(function* () {
-      const addresses = multicastAddresses(platform);
-      const current = yield* Ref.get(senders);
-      if (addresses.length === current.size && addresses.every((a) => current.has(a))) return;
-      const next = new Map<string, NodeDgram.Socket>();
-      for (const [address, socket] of current) {
-        if (addresses.includes(address)) {
-          next.set(address, socket);
-          continue;
-        }
-        yield* Effect.sync(() => {
-          try {
-            receiver.dropMembership(MESH_DISCOVERY_MULTICAST_GROUP, address);
-          } catch {
-            // The interface is already gone, and its membership with it.
-          }
-        });
-        yield* closeQuietly(socket);
-      }
-      for (const address of addresses.filter((candidate) => !current.has(candidate))) {
-        const joined = yield* Effect.try({
-          try: () => receiver.addMembership(MESH_DISCOVERY_MULTICAST_GROUP, address),
-          catch: (cause) => new MeshDiscoveryBindError({ port: MESH_DISCOVERY_PORT, cause }),
-        }).pipe(Effect.result);
-        const sender = yield* openSender(address).pipe(Effect.option);
-        if (Result.isFailure(joined) || Option.isNone(sender)) {
-          yield* Effect.logWarning("Mesh discovery could not use an interface", { address });
-          if (Option.isSome(sender)) yield* closeQuietly(sender.value);
-          continue;
-        }
-        next.set(address, sender.value);
-      }
-      yield* Ref.set(senders, next);
-      yield* PubSub.publish(changes, undefined);
-    });
-
-    yield* sync;
-    yield* sync.pipe(Effect.repeat(Schedule.spaced(INTERFACE_POLL_INTERVAL)), Effect.forkScoped);
-    yield* Effect.addFinalizer(() =>
-      Ref.get(senders).pipe(Effect.flatMap((open) => Effect.forEach(open.values(), closeQuietly))),
-    );
-
-    const sendOn = (socket: NodeDgram.Socket, bytes: Uint8Array) =>
-      Effect.callback<void>((resume) => {
-        socket.send(bytes, MESH_DISCOVERY_PORT, MESH_DISCOVERY_MULTICAST_GROUP, (error) => {
-          if (error !== null) {
-            resume(Effect.logDebug("Mesh discovery send failed", { cause: error.message }));
-          } else {
-            resume(Effect.void);
-          }
-        });
-      });
-
-    return MeshDiscoveryTransport.of({
-      broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* (bytes) {
-        const open = yield* Ref.get(senders);
-        yield* Effect.forEach(open.values(), (socket) => sendOn(socket, bytes), {
-          concurrency: "unbounded",
-          discard: true,
-        });
-      }),
-      received: Stream.fromQueue(inbox),
-      networkChanged: Stream.fromPubSub(changes),
-    });
-  }),
-);
-
-/**
- * A network in memory for tests: every transport built from one bus hears every datagram any of
- * them sends, its own included, as multicast loopback does.
- */
-export const makeMemoryBus = Effect.gen(function* () {
-  const datagrams = yield* PubSub.unbounded<Uint8Array>();
-  const changes = yield* PubSub.unbounded<void>();
-  const layer = Layer.effect(
+export const layerUdp = (options: UdpOptions = {}) =>
+  Layer.effect(
     MeshDiscoveryTransport,
     Effect.gen(function* () {
-      const subscription = yield* PubSub.subscribe(datagrams);
-      return MeshDiscoveryTransport.of({
-        broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* (bytes) {
-          yield* PubSub.publish(datagrams, bytes);
-        }),
-        received: Stream.fromSubscription(subscription),
-        networkChanged: Stream.fromPubSub(changes),
+      const platform = yield* HostProcess.Platform;
+      const port = options.port ?? MESH_DISCOVERY_PORT;
+      const group = options.group ?? MESH_DISCOVERY_MULTICAST_GROUP;
+      const pollInterval = options.pollInterval ?? Duration.seconds(10);
+      const readInterfaces = options.networkInterfaces ?? NodeOS.networkInterfaces;
+      const createSocket = options.createSocket ?? NodeDgram.createSocket;
+
+      const bindReceiver = (onMessage: (bytes: Uint8Array, source: string) => void) =>
+        Effect.callback<NodeDgram.Socket, MeshDiscoveryBindError>((resume) => {
+          // Shared, so two environments on one machine both hear the group.
+          const socket = createSocket({ type: "udp4", reuseAddr: true });
+          const failed = (cause: Error) =>
+            resume(Effect.fail(new MeshDiscoveryBindError({ port, cause })));
+          socket.once("error", failed);
+          socket.on("message", (message, rinfo) =>
+            onMessage(Uint8Array.from(message), rinfo.address),
+          );
+          socket.bind(port, () => {
+            socket.off("error", failed);
+            socket.on("error", () => undefined);
+            resume(Effect.succeed(socket));
+          });
+        });
+
+      /** A socket that sends to the group on one interface only, so each network hears it once. */
+      const openSender = (address: string) =>
+        Effect.callback<NodeDgram.Socket, MeshDiscoveryBindError>((resume) => {
+          const socket = createSocket({ type: "udp4" });
+          const failed = (cause: Error) =>
+            resume(Effect.fail(new MeshDiscoveryBindError({ port: 0, cause })));
+          socket.once("error", failed);
+          socket.bind({ address, port: 0 }, () => {
+            socket.off("error", failed);
+            socket.on("error", () => undefined);
+            socket.setMulticastInterface(address);
+            socket.setMulticastTTL(MESH_DISCOVERY_MULTICAST_TTL);
+            socket.setMulticastLoopback(true);
+            resume(Effect.succeed(socket));
+          });
+        });
+
+      const open = Effect.fn("MeshDiscoveryTransport.open")(function* (
+        handlers: MeshDiscoveryHandlers,
+      ) {
+        const inbox = yield* Queue.sliding<{ bytes: Uint8Array; source: string }>(RECEIVE_BUFFER);
+        // Every interface address, the internal ones included: the source filter reads them.
+        const known = yield* Ref.make<ReadonlyArray<MeshInterface>>([]);
+        const receiver = yield* Effect.acquireRelease(
+          bindReceiver((bytes, source) => Queue.offerUnsafe(inbox, { bytes, source })),
+          closeQuietly,
+        );
+        const senders = yield* Ref.make(
+          new Map<string, { readonly socket: NodeDgram.Socket; readonly via: MeshInterface }>(),
+        );
+        // What the last sync was asked to join, failures included, so a join that failed is retried when the interfaces change and not on every poll.
+        const attempted = yield* Ref.make("");
+
+        const sync = Effect.gen(function* () {
+          const all = realInterfaces(readInterfaces(), platform);
+          yield* Ref.set(known, all);
+          const wanted = all.filter((entry) => !entry.internal);
+          const signature = wanted
+            .map((entry) => `${entry.address}/${entry.netmask}`)
+            .toSorted()
+            .join();
+          if (signature === (yield* Ref.getAndSet(attempted, signature))) return;
+          const current = yield* Ref.get(senders);
+          const next = new Map<string, { socket: NodeDgram.Socket; via: MeshInterface }>();
+          for (const [address, sender] of current) {
+            if (wanted.some((entry) => entry.address === address)) {
+              next.set(address, sender);
+              continue;
+            }
+            yield* Effect.sync(() => {
+              try {
+                receiver.dropMembership(group, address);
+              } catch {
+                // The interface is already gone, and its membership with it.
+              }
+            });
+            yield* closeQuietly(sender.socket);
+          }
+          for (const entry of wanted.filter((candidate) => !current.has(candidate.address))) {
+            const joined = yield* Effect.try({
+              try: () => receiver.addMembership(group, entry.address),
+              catch: (cause) => new MeshDiscoveryBindError({ port, cause }),
+            }).pipe(Effect.result);
+            const sender = yield* openSender(entry.address).pipe(Effect.option);
+            if (Result.isFailure(joined) || Option.isNone(sender)) {
+              yield* Effect.logWarning("Mesh discovery could not use an interface", {
+                address: entry.address,
+              });
+              if (Option.isSome(sender)) yield* closeQuietly(sender.value);
+              continue;
+            }
+            next.set(entry.address, {
+              socket: sender.value,
+              via: { address: entry.address, netmask: entry.netmask },
+            });
+          }
+          yield* Ref.set(senders, next);
+          const changed =
+            next.size !== current.size || [...next.keys()].some((address) => !current.has(address));
+          if (changed) yield* handlers.onNetworkChange;
+        });
+
+        yield* sync;
+        yield* sync.pipe(Effect.repeat(Schedule.spaced(pollInterval)), Effect.forkScoped);
+        yield* Effect.addFinalizer(() =>
+          Ref.get(senders).pipe(
+            Effect.flatMap((open) =>
+              Effect.forEach(open.values(), (sender) => closeQuietly(sender.socket)),
+            ),
+          ),
+        );
+        yield* Stream.fromQueue(inbox).pipe(
+          Stream.runForEach(({ bytes, source }) =>
+            Ref.get(known).pipe(
+              Effect.flatMap((interfaces) =>
+                acceptsDiscoverySource(source, interfaces)
+                  ? handlers.onDatagram(bytes, source)
+                  : Effect.void,
+              ),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+
+        const sendOn = (socket: NodeDgram.Socket, bytes: Uint8Array) =>
+          Effect.callback<void>((resume) => {
+            socket.send(bytes, port, group, (error) => {
+              resume(
+                error === null
+                  ? Effect.void
+                  : Effect.logDebug("Mesh discovery send failed", { cause: error.message }),
+              );
+            });
+          });
+
+        return {
+          broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* (build) {
+            const open = yield* Ref.get(senders);
+            yield* Effect.forEach(
+              open.values(),
+              ({ socket, via }) => {
+                const bytes = build(via);
+                return bytes === undefined ? Effect.void : sendOn(socket, bytes);
+              },
+              { concurrency: "unbounded", discard: true },
+            );
+          }),
+        } satisfies MeshDiscoverySession;
       });
+
+      return MeshDiscoveryTransport.of({ open });
     }),
   );
-  return {
-    layer,
-    /** Puts a datagram on the network, as another machine would. */
-    send: (bytes: Uint8Array) => PubSub.publish(datagrams, bytes).pipe(Effect.asVoid),
-    /** Tells every transport its networks changed. */
-    changeNetwork: PubSub.publish(changes, undefined).pipe(Effect.asVoid),
-  };
-});

@@ -1,44 +1,47 @@
-import type {
-  DiscoveredEnvironment,
-  PeerLink,
-  PeerLinkError,
-  PeerLinkTrustDiscoveredInput,
+import {
+  type DiscoveredEnvironment,
+  MESH_PRESENCE_MAX_LABEL_LENGTH,
+  MESH_PRESENCE_MAX_URLS,
+  MeshAnnouncedUrl,
+  type PeerLink,
+  type PeerLinkError,
+  type PeerLinkTrustDiscoveredInput,
 } from "@t3tools/contracts";
 import {
   decodeMeshDiscoveryPacket,
   encodeMeshDiscoveryPacket,
 } from "@t3tools/shared/mesh/discovery";
-import {
-  MESH_PRESENCE_MAX_LABEL_LENGTH,
-  MESH_PRESENCE_MAX_URL_LENGTH,
-  MESH_PRESENCE_MAX_URLS,
-  signMeshPresence,
-  verifyMeshPresence,
-} from "@t3tools/shared/mesh/identity";
+import { signMeshPresence, verifyMeshPresence } from "@t3tools/shared/mesh/identity";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as PubSub from "effect/PubSub";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
-import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  admitEntry,
   type DiscoveredEntry,
+  discoveryActive,
   listedDiscovered,
   MESH_ANNOUNCE_INTERVAL,
+  MESH_DISCOVERED_SAVE_SPACING,
   MESH_DISCOVERED_TTL,
   toDiscoveredEnvironment,
   trustDiscovered,
@@ -54,17 +57,37 @@ export class MeshDiscovery extends Context.Service<
     readonly discovered: Effect.Effect<ReadonlyArray<DiscoveredEnvironment>, PeerLinkError>;
     /** Links a discovered environment with a pairing code from it, at the approved identity. */
     readonly trust: (input: PeerLinkTrustDiscoveredInput) => Effect.Effect<PeerLink, PeerLinkError>;
-    /** Subscribes now; the stream emits after each change to what was heard is saved. */
-    readonly subscribeChanges: Effect.Effect<Stream.Stream<void>, never, Scope.Scope>;
   }
 >()("t3/mesh/MeshDiscovery") {}
 
 // Two queries in quick succession get one answer, so a query storm cannot make this one loud.
-const QUERY_ANSWER_SPACING = Duration.seconds(2);
+export const QUERY_ANSWER_SPACING = Duration.seconds(2);
 const PRESENCE_LIFETIME_SECONDS = Duration.toSeconds(MESH_DISCOVERED_TTL);
+const isAnnouncedUrl = Schema.is(MeshAnnouncedUrl);
 
+// One machine may hold two identities for one id, as after a reinstall: both are listed.
 const entryKey = (entry: Pick<DiscoveredEntry, "environmentId" | "fingerprint">) =>
   `${entry.environmentId}\u0000${entry.fingerprint}`;
+
+/**
+ * The addresses announced on `via`: those on its own subnet. A host name or an address on another network (a tailnet address, say) never goes out on a network it does not belong to.
+ */
+const urlsFor = (urls: ReadonlyArray<string>, via: MeshDiscoveryTransport.MeshInterface) =>
+  urls
+    .filter((url) => {
+      const host = URL.parse(url)?.hostname;
+      return (
+        host !== undefined &&
+        isAnnouncedUrl(url) &&
+        MeshDiscoveryTransport.onSameSubnet(host, via.address, via.netmask)
+      );
+    })
+    .slice(0, MESH_PRESENCE_MAX_URLS);
+
+interface Session {
+  readonly scope: Scope.Closeable;
+  readonly broadcast: MeshDiscoveryTransport.MeshDiscoverySession["broadcast"];
+}
 
 const make = Effect.gen(function* () {
   const transport = yield* MeshDiscoveryTransport.MeshDiscoveryTransport;
@@ -75,68 +98,76 @@ const make = Effect.gen(function* () {
   const endpoints = yield* DirectEndpoints.DirectEndpoints;
   const links = yield* PeerLinks.PeerLinks;
   const config = yield* ServerConfig.ServerConfig;
-  const changes = yield* PubSub.unbounded<void>();
   const self = yield* environment.getEnvironmentId;
-  const heard = yield* Ref.make(new Map<string, DiscoveredEntry>());
+  const heard = yield* Ref.make<ReadonlyMap<string, DiscoveredEntry>>(new Map());
   const lastAnswer = yield* Ref.make(0);
-  // Set when a known environment is heard again, so the next sweep saves its new time.
+  const lastWrite = yield* Ref.make(0);
+  // Set when what was heard changed without a write, so the next sweep saves it.
   const unsaved = yield* Ref.make(false);
+  const session = yield* Ref.make(Option.none<Session>());
+  const reconciling = yield* Semaphore.make(1);
+  // The file is written from the transport's handlers, which run outside this layer's context.
+  const files = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
 
-  // Discovery leads to linking: off where linking is off or policy keeps other machines out.
   const active = settings.getSettings.pipe(
-    Effect.map(
-      (current) => current.linkedEnvironmentsEnabled && ManagedLimits.allowsRemoteClients(policy),
-    ),
+    Effect.map((current) => discoveryActive(current, policy)),
     Effect.orElseSucceed(() => false),
   );
 
-  const persist = Ref.get(heard).pipe(
-    Effect.tap(() => Ref.set(unsaved, false)),
-    Effect.flatMap((entries) => writeDiscoveredFile(config.stateDir, [...entries.values()])),
+  const persist = Effect.gen(function* () {
+    yield* Ref.set(unsaved, false);
+    yield* Ref.set(lastWrite, yield* Clock.currentTimeMillis);
+    yield* writeDiscoveredFile(config.stateDir, [...(yield* Ref.get(heard)).values()]);
+  }).pipe(
+    Effect.provideContext(files),
     Effect.catch((cause) =>
       Effect.logWarning("Mesh discovery could not save what it heard", cause),
     ),
-    Effect.andThen(PubSub.publish(changes, undefined)),
   );
 
-  /** The statement this environment sends: as many of its addresses as fit in one datagram. */
-  const presencePacket = Effect.gen(function* () {
-    const descriptor = yield* environment.getDescriptor;
-    const issuedAt = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-    const urls = (yield* endpoints.resolveAvailable())
-      .map((endpoint) => endpoint.httpBaseUrl)
-      .filter((url) => url.length <= MESH_PRESENCE_MAX_URL_LENGTH)
-      .slice(0, MESH_PRESENCE_MAX_URLS);
-    for (let count = urls.length; count >= 0; count--) {
+  /** This environment's statement for one interface, naming only addresses on that network. */
+  const presenceFor = (
+    label: string,
+    urls: ReadonlyArray<string>,
+    issuedAt: number,
+    via: MeshDiscoveryTransport.MeshInterface,
+  ) => {
+    const reachable = urlsFor(urls, via);
+    for (let count = reachable.length; count >= 0; count--) {
       const presence = signMeshPresence({
         identityPrivateKey: identity.privateKey,
         environmentId: self,
-        label: descriptor.label.slice(0, MESH_PRESENCE_MAX_LABEL_LENGTH),
-        urls: urls.slice(0, count),
+        label,
+        urls: reachable.slice(0, count),
         issuedAt,
         notAfter: issuedAt + PRESENCE_LIFETIME_SECONDS,
       });
       const bytes = encodeMeshDiscoveryPacket({ type: "presence", presence });
       if (bytes !== undefined) return bytes;
     }
-    return yield* Effect.die("A presence statement with no addresses does not fit a datagram.");
-  });
+    return undefined;
+  };
 
   const announce = Effect.gen(function* () {
-    if (!(yield* active)) return;
-    yield* transport.broadcast(yield* presencePacket);
+    const current = yield* Ref.get(session);
+    if (Option.isNone(current)) return;
+    const descriptor = yield* environment.getDescriptor;
+    // The label is the machine's chosen name; anything unprintable in it is not sent.
+    const label = descriptor.label
+      .replace(/[\u0000-\u001f\u007f-\u009f]/gu, "")
+      .slice(0, MESH_PRESENCE_MAX_LABEL_LENGTH);
+    const urls = (yield* endpoints.resolveAvailable()).map((endpoint) => endpoint.httpBaseUrl);
+    const issuedAt = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    yield* current.value.broadcast((via) => presenceFor(label, urls, issuedAt, via));
   });
 
-  /** Forgets environments not heard within the TTL, and everything when discovery is off. */
+  /** Forgets environments not heard within the time-to-live, then saves what changed. */
   const sweep = Effect.gen(function* () {
     const now = yield* DateTime.now;
-    const on = yield* active;
     const before = yield* Ref.get(heard);
     const kept = new Map(
-      [...before].filter(
-        ([, entry]) =>
-          on &&
-          DateTime.isGreaterThan(DateTime.addDuration(entry.lastSeenAt, MESH_DISCOVERED_TTL), now),
+      [...before].filter(([, entry]) =>
+        DateTime.isGreaterThan(DateTime.addDuration(entry.lastSeenAt, MESH_DISCOVERED_TTL), now),
       ),
     );
     yield* Ref.set(heard, kept);
@@ -144,14 +175,16 @@ const make = Effect.gen(function* () {
   });
 
   const receive = Effect.fn("MeshDiscovery.receive")(function* (bytes: Uint8Array) {
+    // A datagram that arrives between turning discovery off and the session closing is ignored.
     if (!(yield* active)) return;
     const packet = decodeMeshDiscoveryPacket(bytes);
     if (packet === undefined) return;
     const nowMillis = yield* Clock.currentTimeMillis;
     if (packet.type === "query") {
-      const previous = yield* Ref.getAndSet(lastAnswer, nowMillis);
-      if (nowMillis - previous >= Duration.toMillis(QUERY_ANSWER_SPACING)) yield* announce;
-      return;
+      const previous = yield* Ref.get(lastAnswer);
+      if (nowMillis - previous < Duration.toMillis(QUERY_ANSWER_SPACING)) return;
+      yield* Ref.set(lastAnswer, nowMillis);
+      return yield* announce;
     }
     const verified = verifyMeshPresence(packet.presence, Math.floor(nowMillis / 1000));
     if (!verified.ok || verified.environmentId === self) return;
@@ -167,35 +200,79 @@ const make = Effect.gen(function* () {
       lastSeenAt: now,
       identityKey: Base64Url.encode(verified.identityPublicKey),
     };
-    yield* Ref.update(heard, (entries) => new Map(entries).set(key, entry));
-    // A newcomer is saved at once; one already known is saved at the next sweep.
-    yield* previous === undefined ? persist : Ref.set(unsaved, true);
+    yield* Ref.update(heard, (entries) => admitEntry(entries, key, entry));
+    // A newcomer is saved at once unless the file was just written; the sweep saves the rest.
+    const spaced =
+      nowMillis - (yield* Ref.get(lastWrite)) >= Duration.toMillis(MESH_DISCOVERED_SAVE_SPACING);
+    yield* previous === undefined && spaced ? persist : Ref.set(unsaved, true);
   });
 
-  yield* transport.received.pipe(
-    Stream.runForEach((bytes) =>
+  const handlers: MeshDiscoveryTransport.MeshDiscoveryHandlers = {
+    onDatagram: (bytes) =>
       receive(bytes).pipe(
         Effect.catchCause((cause) => Effect.logWarning("Mesh discovery dropped a datagram", cause)),
       ),
+    onNetworkChange: announce.pipe(
+      Effect.catchCause((cause) => Effect.logWarning("Mesh discovery announcement failed", cause)),
     ),
-    Effect.forkScoped,
+  };
+
+  /** Opens the transport while discovery is on and closes it, forgetting, when it goes off. */
+  const reconcile = reconciling
+    .withPermits(1)(
+      Effect.gen(function* () {
+        const on = yield* active;
+        const current = yield* Ref.get(session);
+        if (on && Option.isNone(current)) {
+          const scope = yield* Scope.make();
+          const opened = yield* transport.open(handlers).pipe(Scope.provide(scope), Effect.exit);
+          if (Exit.isFailure(opened)) {
+            yield* Scope.close(scope, opened);
+            return yield* Effect.logWarning(
+              "Mesh discovery could not start; retrying",
+              opened.cause,
+            );
+          }
+          yield* Ref.set(session, Option.some({ scope, broadcast: opened.value.broadcast }));
+          // Ask first, so machines already on the network answer without waiting an interval.
+          const query = encodeMeshDiscoveryPacket({ type: "query" });
+          if (query !== undefined) yield* opened.value.broadcast(() => query);
+          yield* announce;
+        } else if (!on && Option.isSome(current)) {
+          yield* Ref.set(session, Option.none());
+          // Forgotten before the transport closes, so a closed transport means an empty file.
+          yield* Ref.set(heard, new Map());
+          yield* persist;
+          yield* Scope.close(current.value.scope, Exit.void);
+        }
+      }),
+    )
+    .pipe(
+      Effect.catchCause((cause) => Effect.logWarning("Mesh discovery could not change", cause)),
+    );
+
+  yield* Effect.addFinalizer(() =>
+    Ref.get(session).pipe(
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.void,
+          onSome: ({ scope }) => Scope.close(scope, Exit.void),
+        }),
+      ),
+    ),
   );
-  yield* transport.networkChanged.pipe(
-    Stream.runForEach(() => announce),
+  yield* reconcile;
+  yield* settings.streamChanges.pipe(
+    Stream.runForEach(() => reconcile),
     Effect.forkScoped,
   );
   yield* Effect.gen(function* () {
-    // Ask first, so machines already on the network answer without waiting an interval.
-    if (yield* active) {
-      const query = encodeMeshDiscoveryPacket({ type: "query" });
-      if (query !== undefined) yield* transport.broadcast(query);
-    }
+    yield* reconcile;
     yield* announce.pipe(
       Effect.andThen(sweep),
       Effect.catchCause((cause) => Effect.logWarning("Mesh discovery announcement failed", cause)),
-      Effect.repeat(Schedule.spaced(MESH_ANNOUNCE_INTERVAL)),
     );
-  }).pipe(Effect.forkScoped);
+  }).pipe(Effect.delay(MESH_ANNOUNCE_INTERVAL), Effect.forever, Effect.forkScoped);
 
   const entries = Ref.get(heard).pipe(Effect.map((map) => [...map.values()]));
 
@@ -206,9 +283,12 @@ const make = Effect.gen(function* () {
       return listed.map(toDiscoveredEnvironment);
     }),
     trust: Effect.fn("MeshDiscovery.trust")(function* (input) {
-      return yield* trustDiscovered(links, yield* entries, input);
+      return yield* trustDiscovered(
+        links,
+        { active: yield* active, entries: yield* entries },
+        input,
+      );
     }),
-    subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
   });
 });
 
