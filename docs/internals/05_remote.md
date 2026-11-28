@@ -44,6 +44,8 @@ side lists and revokes it in Sharing & access like any other session, and owns i
 - **Clients read linked threads as standard thread streams.**
   [`PeerThreadRelay`](../../apps/server/src/peer/PeerThreadRelay.ts) proxies the same stream format
   read-only so there is no second transcript schema to maintain.
+- **Discovered machines are linked, never trusted by being heard.** Discovery, the trust step and
+  the mesh routes under links are in [18_mesh.md](18_mesh.md).
 
 ## Hosted web is a client
 
