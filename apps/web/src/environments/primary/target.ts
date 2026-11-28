@@ -1,4 +1,8 @@
-import { PRIMARY_LOCAL_ENVIRONMENT_ID, type DesktopEnvironmentBootstrap } from "@t3tools/contracts";
+import {
+  DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
+  PRIMARY_LOCAL_ENVIRONMENT_ID,
+  type DesktopEnvironmentBootstrap,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
@@ -69,6 +73,33 @@ export class PrimaryEnvironmentDisabledError extends Schema.TaggedError<PrimaryE
     return m(msg("The local environment is disabled."));
   }
 }
+
+export class DesktopPrimaryEnvironmentPendingError extends Schema.TaggedError<DesktopPrimaryEnvironmentPendingError>()(
+  "DesktopPrimaryEnvironmentPendingError",
+  {},
+) {
+  override get message(): string {
+    return "The desktop app has not published the local environment's address yet.";
+  }
+}
+
+export class DesktopPrimaryEnvironmentUnavailableError extends Schema.TaggedError<DesktopPrimaryEnvironmentUnavailableError>()(
+  "DesktopPrimaryEnvironmentUnavailableError",
+  {
+    timeoutMs: Schema.Number,
+  },
+) {
+  override get message(): string {
+    return m(
+      msg(
+        "The local server did not become ready in time. Try again, or restart the app if this keeps happening.",
+      ),
+    );
+  }
+}
+
+const isDesktopPrimaryEnvironmentPendingError = Schema.is(DesktopPrimaryEnvironmentPendingError);
+const DESKTOP_PRIMARY_ENVIRONMENT_POLL_MS = 250;
 
 export interface PrimaryEnvironmentTarget {
   readonly source: PrimaryEnvironmentTargetSource;
@@ -296,14 +327,41 @@ export function resolvePrimaryEnvironmentHttpUrl(
   return url.toString();
 }
 
-/** Null only for desktop with its local environment disabled; other hosts fall back to page origin. */
+/**
+ * Null only for desktop with its local environment disabled; other hosts fall back to page origin.
+ * Throws DesktopPrimaryEnvironmentPendingError while a desktop window has no address to use yet.
+ */
 export function readPrimaryEnvironmentTarget(): PrimaryEnvironmentTarget | null {
   if (isLocalEnvironmentDisabled()) {
     return null;
   }
-  return (
-    resolveDesktopPrimaryTarget() ??
-    resolveConfiguredPrimaryTarget() ??
-    resolveWindowOriginPrimaryTarget()
-  );
+  const target = resolveDesktopPrimaryTarget() ?? resolveConfiguredPrimaryTarget();
+  if (target) return target;
+  const protocol = window.location.protocol;
+  // A desktop window's custom-scheme origin never serves the app: its server is still starting.
+  if (window.desktopBridge !== undefined && protocol !== "http:" && protocol !== "https:") {
+    throw new DesktopPrimaryEnvironmentPendingError();
+  }
+  return resolveWindowOriginPrimaryTarget();
+}
+
+/**
+ * Reads the primary target, waiting while a desktop app has not yet published its address.
+ * Rejects with DesktopPrimaryEnvironmentUnavailableError once the desktop readiness timeout passes.
+ */
+export async function waitForPrimaryEnvironmentTarget(): Promise<PrimaryEnvironmentTarget | null> {
+  const startedAt = Date.now();
+  while (true) {
+    try {
+      return readPrimaryEnvironmentTarget();
+    } catch (error) {
+      if (!isDesktopPrimaryEnvironmentPendingError(error)) throw error;
+      if (Date.now() - startedAt >= DESKTOP_BACKEND_READINESS_TIMEOUT_MS) {
+        throw new DesktopPrimaryEnvironmentUnavailableError({
+          timeoutMs: DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, DESKTOP_PRIMARY_ENVIRONMENT_POLL_MS));
+    }
+  }
 }

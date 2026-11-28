@@ -4,6 +4,8 @@ import {
   type AuthCreatePairingCredentialInput,
   type AuthSessionState,
   type DesktopBridge,
+  type DesktopEnvironmentBootstrap,
+  DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
 } from "@t3tools/contracts";
 import { createBrowserHistory } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
@@ -20,7 +22,7 @@ type TestWindow = {
     state: unknown;
     replaceState: (_data: unknown, _unused: string, url?: string) => void;
   };
-  desktopBridge?: DesktopBridge;
+  desktopBridge?: Partial<DesktopBridge>;
 };
 
 const LOOPBACK_AUTH = {
@@ -77,6 +79,13 @@ function installTestBrowser(url: string) {
   return testWindow;
 }
 
+// Electron gives its registered app scheme a real origin; Node's URL reports "null" for it.
+function installDesktopSchemeBrowser() {
+  const testWindow = installTestBrowser("t3code://app/");
+  Object.defineProperty(testWindow.location, "origin", { value: "t3code://app" });
+  return testWindow;
+}
+
 function sequence<A>(...values: ReadonlyArray<A>) {
   let index = 0;
   return () => values[Math.min(index++, values.length - 1)]!;
@@ -117,6 +126,18 @@ async function installAuthApi(input: {
   return testApi;
 }
 
+// Like the live client, which resolves the primary URL whenever it builds a request.
+async function installTargetResolvingAuthApi() {
+  const testApi = await installAuthApi({ session: () => authenticatedSession(DESKTOP_AUTH) });
+  const { resolvePrimaryEnvironmentHttpUrl } = await import("./environments/primary");
+  const requestedUrls: string[] = [];
+  __setPrimaryHttpRunnerForTests((effect) => {
+    requestedUrls.push(resolvePrimaryEnvironmentHttpUrl("/"));
+    return testApi.run(effect);
+  });
+  return requestedUrls;
+}
+
 describe("resolveInitialServerAuthGateState", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -147,6 +168,7 @@ describe("resolveInitialServerAuthGateState", () => {
 
     const testWindow = installTestBrowser("http://localhost/");
     testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
       getLocalEnvironmentBootstraps: () => [
         {
           id: "primary",
@@ -156,7 +178,7 @@ describe("resolveInitialServerAuthGateState", () => {
           bootstrapToken: "desktop-bootstrap-token",
         },
       ],
-    } as unknown as DesktopBridge;
+    };
 
     const { resolveInitialServerAuthGateState } = await import("./environments/primary");
 
@@ -193,6 +215,7 @@ describe("resolveInitialServerAuthGateState", () => {
 
     const testWindow = installTestBrowser("http://localhost/");
     testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
       getLocalEnvironmentBootstraps: () => [
         {
           id: "primary",
@@ -202,7 +225,7 @@ describe("resolveInitialServerAuthGateState", () => {
           bootstrapToken: "desktop-bootstrap-token",
         },
       ],
-    } as unknown as DesktopBridge;
+    };
 
     const { resolveInitialServerAuthGateState } = await import("./environments/primary");
 
@@ -212,6 +235,75 @@ describe("resolveInitialServerAuthGateState", () => {
       vi.advanceTimersByTimeAsync(1_000),
     ]);
     expect(testApi.calls.browserSession).toEqual([{ credential: "desktop-bootstrap-token" }]);
+  });
+
+  it("waits for a desktop window's primary address instead of using its custom-scheme origin", async () => {
+    const requestedUrls = await installTargetResolvingAuthApi();
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+    // An attach run publishes the primary without an address until its first probe answers.
+    let bootstraps: DesktopEnvironmentBootstrap[] = [
+      { id: "primary", label: "Local", httpBaseUrl: null, wsBaseUrl: null, attached: true },
+    ];
+    const testWindow = installDesktopSchemeBrowser();
+    testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => bootstraps,
+    };
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const gateState = resolveInitialServerAuthGateState();
+    await vi.advanceTimersByTimeAsync(5_000);
+    bootstraps = [
+      {
+        id: "primary",
+        label: "Local",
+        httpBaseUrl: "http://127.0.0.1:3773/",
+        wsBaseUrl: "ws://127.0.0.1:3773/",
+        attached: true,
+      },
+    ];
+    await Promise.all([
+      expect(gateState).resolves.toEqual({ status: "authenticated" }),
+      vi.advanceTimersByTimeAsync(1_000),
+    ]);
+    expect(requestedUrls).toEqual(["http://127.0.0.1:3773/"]);
+  });
+
+  it("fails with what to do once a desktop window's primary never gets an address", async () => {
+    await installTargetResolvingAuthApi();
+    const testWindow = installDesktopSchemeBrowser();
+    testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+    };
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const gateState = resolveInitialServerAuthGateState();
+    const settled = gateState.then(
+      () => "resolved",
+      () => "rejected",
+    );
+    await vi.advanceTimersByTimeAsync(DESKTOP_BACKEND_READINESS_TIMEOUT_MS - 1_000);
+    expect(await Promise.race([settled, Promise.resolve("pending")])).toBe("pending");
+    await Promise.all([
+      expect(gateState).rejects.toMatchObject({
+        _tag: "DesktopPrimaryEnvironmentUnavailableError",
+        message: expect.stringContaining("restart"),
+      }),
+      vi.advanceTimersByTimeAsync(2_000),
+    ]);
+  });
+
+  it("does not wait for a primary address when the local environment is disabled", async () => {
+    const testWindow = installDesktopSchemeBrowser();
+    testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => false,
+      getLocalEnvironmentBootstraps: () => [],
+    };
+    const { waitForPrimaryEnvironmentTarget } = await import("./environments/primary");
+
+    await expect(waitForPrimaryEnvironmentTarget()).resolves.toBeNull();
   });
 
   it("takes a pairing token from the location hash and strips it immediately", async () => {
