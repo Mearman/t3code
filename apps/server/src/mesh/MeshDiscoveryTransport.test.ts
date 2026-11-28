@@ -10,17 +10,19 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { isVirtualInterface } from "../startupAccess.ts";
 import {
   acceptsDiscoverySource,
   type DatagramSocket,
   layerUdp,
   MESH_DISCOVERY_MULTICAST_TTL,
   MeshDiscoveryTransport,
+  realInterfaces,
+  scopedAddress,
   type MeshDiscoveryHandlers,
   type MeshDiscoverySession,
   onSameSubnet,
@@ -358,10 +360,17 @@ describe("IPv4-mapped IPv6 sources", () => {
   });
 });
 
-const entryOf = (address: string, family: "IPv4" | "IPv6", netmask: string, scopeid = 0) =>
+const HARDWARE = "aa:bb:cc:00:00:01";
+const entryOf = (
+  address: string,
+  family: "IPv4" | "IPv6",
+  netmask: string,
+  scopeid = 0,
+  mac = HARDWARE,
+) =>
   family === "IPv4"
-    ? { address, netmask, family, mac: "00:00:00:00:00:00", internal: false, cidr: null }
-    : { address, netmask, family, mac: "00:00:00:00:00:00", internal: false, cidr: null, scopeid };
+    ? { address, netmask, family, mac, internal: false, cidr: null }
+    : { address, netmask, family, mac, internal: false, cidr: null, scopeid };
 const EN0_ENTRIES: Interfaces = {
   en0: [
     entryOf("192.168.1.10", "IPv4", "255.255.255.0"),
@@ -387,6 +396,8 @@ class FakeHost {
   readonly sockets: Array<FakeSocket> = [];
   readonly joined = new Set<string>();
   readonly senderFailures = new Map<string, Array<string>>();
+  readonly joinFailures = new Map<string, Array<string>>();
+  readonly closed = new Set<FakeSocket>();
   readonly receiverFailures: Partial<Record<"udp4" | "udp6", string>>;
   readonly platform: NodeJS.Platform;
   readonly zones: ReadonlyMap<string, number>;
@@ -402,6 +413,14 @@ class FakeHost {
   /** The next bind of a sender at `address` fails with each of `codes`, in turn. */
   failSenderBind(address: string, ...codes: ReadonlyArray<string>) {
     this.senderFailures.set(address, [...codes]);
+  }
+  /** The next joins at `address` fail with each of `codes`, in turn. */
+  failJoin(address: string, ...codes: ReadonlyArray<string>) {
+    this.joinFailures.set(address, [...codes]);
+  }
+  /** Sockets created and not closed: each one holds a descriptor. */
+  openSockets() {
+    return this.sockets.filter((socket) => !this.closed.has(socket));
   }
   /** Throws as the kernel would for a scope it does not read or a link-local with none. */
   checkScope(scoped: string) {
@@ -456,10 +475,13 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
   }
   close() {
     this.host.log.push(`${this.role} close`);
+    this.host.closed.add(this);
   }
   addMembership(group: string, address: string) {
     this.host.log.push(`${this.role} join ${group} ${address}`);
     this.host.checkScope(address);
+    const failure = this.host.joinFailures.get(address)?.shift();
+    if (failure !== undefined) throw fakeSocketError(failure);
     const key = `${this.options.type} ${group} ${address}`;
     if (this.host.joined.has(key)) throw fakeSocketError("EADDRINUSE");
     this.host.joined.add(key);
@@ -559,7 +581,7 @@ describe("IPv6 discovery transport", () => {
         expect(v6).toContain("v6 sender via fe80::1%en0");
         expect(v6).toContain("v6 sender ttl 1");
         expect(v6).toContain(`v6 sender send ${GROUP6} 41763`);
-        expect(vias).toEqual(["192.168.1.10%undefined undefined", "fe80::1%en0 fd00:1::10"]);
+        expect(vias).toEqual(["192.168.1.10%undefined ", "fe80::1%en0 fd00:1::10"]);
         // Neither family's receiver takes the other's traffic, and both close with the session.
         const receivers = host.sockets.filter((socket) => socket.options.reuseAddr === true);
         expect(
@@ -839,50 +861,190 @@ describe("IPv6 discovery transport", () => {
         );
       }),
   );
+  it.effect.each(["linux", "darwin", "win32"] as const)(
+    "opens no IPv6 sender or join on a tunnel, whatever %s calls it",
+    (platform) =>
+      Effect.gen(function* () {
+        const host = new FakeHost(platform);
+        const none = "00:00:00:00:00:00";
+        yield* withSession(
+          fakeNetwork(host, () => ({
+            tailscale0: [
+              entryOf("fe80::5", "IPv6", SLASH_64, 5, none),
+              entryOf("fd7a:115c:a1e0::5", "IPv6", SLASH_64, 5, none),
+            ],
+            tun0: [entryOf("fe80::6", "IPv6", SLASH_64, 6)],
+            // A name no pattern lists: it has no hardware address, which a tunnel has not.
+            corp: [entryOf("fe80::7", "IPv6", SLASH_64, 7, none)],
+          })),
+          noHandlers,
+          () => Effect.void,
+        );
+        expect(host.log.filter((line) => line.startsWith("v6 sender"))).toEqual([]);
+        expect(host.log.filter((line) => line.includes(" join "))).toEqual([]);
+      }),
+  );
+
+  it.effect("keeps a tunnel's IPv4 address, which is one more set of addresses", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      const none = "00:00:00:00:00:00";
+      yield* withSession(
+        fakeNetwork(host, () => ({
+          tailscale0: [
+            entryOf("100.100.1.2", "IPv4", "255.192.0.0", 0, none),
+            entryOf("fe80::5", "IPv6", SLASH_64, 5, none),
+          ],
+        })),
+        noHandlers,
+        () => Effect.void,
+      );
+      expect(host.log.filter((line) => line.includes(" join "))).toEqual([
+        "v4 receiver join 239.255.84.51 100.100.1.2",
+      ]);
+      expect(host.log.filter((line) => line.startsWith("v6 sender"))).toEqual([]);
+    }),
+  );
+
+  it.effect("announces an address held beside the first on one IPv4 interface", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      const vias: Array<string> = [];
+      yield* withSession(
+        fakeNetwork(host, () => ({
+          en0: [
+            entryOf("192.168.1.10", "IPv4", "255.255.255.0"),
+            entryOf("192.168.1.11", "IPv4", "255.255.255.0"),
+          ],
+        })),
+        noHandlers,
+        (session) =>
+          session.broadcast((via) => {
+            vias.push(`${via.address} ${via.held}`);
+            return new Uint8Array([1]);
+          }),
+      );
+      // One sender and one join for the interface, and it carries the second address.
+      expect(vias).toEqual(["192.168.1.10 192.168.1.11"]);
+      expect(host.log.filter((line) => line.includes(" join "))).toHaveLength(1);
+    }),
+  );
+
+  it.effect("closes every sender socket whose bind fails, and warns once per episode", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      host.failSenderBind("fe80::1", ...Array.from({ length: 12 }, () => "EADDRNOTAVAIL"));
+      const warnings: Array<string> = [];
+      const logger = Logger.make<unknown, void>(({ message }) => {
+        if (`${message}`.includes("could not use")) warnings.push(`${message}`);
+      });
+      yield* withSession(
+        fakeNetwork(host, () => EN0_ENTRIES),
+        noHandlers,
+        () =>
+          Effect.gen(function* () {
+            for (let poll = 0; poll < 5; poll++) yield* TestClock.adjust("10 seconds");
+            // The IPv4 sender is open; every failed IPv6 sender socket was closed.
+            expect(
+              host.openSockets().filter((socket) => socket.options.reuseAddr !== true),
+            ).toHaveLength(1);
+            // Each poll tried again, so there were failures to close.
+            expect(
+              host.sockets.filter(
+                (socket) => socket.options.type === "udp6" && socket.options.reuseAddr !== true,
+              ).length,
+            ).toBeGreaterThan(3);
+          }),
+      ).pipe(Effect.provide(Logger.layer([logger])));
+      expect(warnings).toHaveLength(1);
+    }),
+  );
+
+  it.effect("retries a join that fails while the address is tentative, and closes the sender", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      host.failJoin("fe80::1%en0", "EADDRNOTAVAIL");
+      yield* withSession(
+        fakeNetwork(host, () => EN0_ENTRIES),
+        noHandlers,
+        () =>
+          Effect.gen(function* () {
+            // The sender opened and the join failed: the sender is closed, not left open.
+            expect(
+              host
+                .openSockets()
+                .filter(
+                  (socket) => socket.options.type === "udp6" && socket.options.reuseAddr !== true,
+                ),
+            ).toHaveLength(0);
+            yield* TestClock.adjust("10 seconds");
+            // Opened once for the failed join and once more by the retry, which kept it.
+            expect(host.log.filter((line) => line.startsWith("v6 sender via"))).toHaveLength(2);
+            expect(
+              host
+                .openSockets()
+                .filter(
+                  (socket) => socket.options.type === "udp6" && socket.options.reuseAddr !== true,
+                ),
+            ).toHaveLength(1);
+          }),
+      );
+    }),
+  );
+
+  it.effect("closes the sender of a join that failed for another reason, and does not retry", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      host.failJoin("fe80::1%en0", "ENOBUFS");
+      yield* withSession(
+        fakeNetwork(host, () => EN0_ENTRIES),
+        noHandlers,
+        () =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust("10 seconds");
+            const v6Senders = host.sockets.filter(
+              (socket) => socket.options.type === "udp6" && socket.options.reuseAddr !== true,
+            );
+            expect(v6Senders).toHaveLength(1);
+            expect(host.openSockets()).not.toContain(v6Senders[0]);
+          }),
+      );
+    }),
+  );
 });
 
-const ipv6Host = () => {
-  for (const [name, entries = []] of Object.entries(NodeOS.networkInterfaces())) {
-    // The strictest platform list: a candidate may be passed over, never a bridge taken.
-    if (isVirtualInterface(name, "linux")) continue;
-    const found = entries.find(
-      (entry) => entry.family === "IPv6" && !entry.internal && entry.address.startsWith("fe80:"),
-    );
-    if (found !== undefined) return { name, entry: found };
-  }
-  return undefined;
-};
+/** A link-local IPv6 interface of this host that the transport itself would use. */
+const ipv6Host = () =>
+  // The strictest platform list: a candidate may be passed over, never a bridge taken.
+  realInterfaces(NodeOS.networkInterfaces(), "linux").find(
+    (entry) => !entry.internal && entry.zone !== undefined && entry.address.startsWith("fe80:"),
+  );
 
 describe("UDP discovery transport over IPv6", () => {
   const host = ipv6Host();
+  // Skipped, visibly, where this host has no IPv6 link the transport would use.
   it.live.skipIf(host === undefined)(
     "hears a link-local datagram sent to the group, in the zone it arrived in",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          if (host === undefined) return;
+          if (host === undefined) return yield* Effect.die("unreachable: skipped without a host");
+          const platform = yield* HostProcess.Platform;
           const port = yield* freePort;
-          const only: Interfaces = { [host.name]: [host.entry] };
-          const { received } = yield* openWith({ port, networkInterfaces: () => only });
-          // A host whose link refuses multicast cannot show this; the join having been
-          // refused leaves no sender, which the send below would not survive.
-          const sent = yield* Effect.callback<boolean>((resume) => {
+          const scope = scopedAddress(host, platform);
+          const { received } = yield* openWith({ port });
+          yield* Effect.callback<void, Error>((resume) => {
             const socket = NodeDgram.createSocket({ type: "udp6", ipv6Only: true });
-            const scope = `${host.entry.address}%${host.name}`;
-            socket.once("error", () => resume(Effect.succeed(false)));
+            socket.once("error", (error) => resume(Effect.fail(error)));
             socket.bind({ address: scope, port: 0 }, () => {
               socket.setMulticastInterface(scope);
               socket.setMulticastLoopback(true);
               socket.send(Buffer.from("over v6"), port, "ff02::5433", (error) =>
-                socket.close(() => resume(Effect.succeed(error === null))),
+                socket.close(() => resume(error === null ? Effect.void : Effect.fail(error))),
               );
             });
           });
-          if (!sent) return;
-          expect(yield* Queue.take(received)).toEqual({
-            text: "over v6",
-            source: `${host.entry.address}%${host.name}`,
-          });
+          expect(yield* Queue.take(received)).toEqual({ text: "over v6", source: scope });
         }),
       ),
   );

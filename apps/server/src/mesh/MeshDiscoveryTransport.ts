@@ -182,33 +182,48 @@ export const acceptsDiscoverySource = (
 
 type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
 
-// A tunnel's link-local address has no link: nothing there shares a network with this machine, and
-// its IPv4 address (a tailnet, say) is one more set of addresses that discovery does cover.
-const TUNNEL_INTERFACE = /^utun/;
+// A tunnel has no link: nothing on it shares a network with this machine, so its IPv6 addresses
+// (a link-local one included) take no sender, join or source zone. Its IPv4 addresses stay, since
+// a tailnet is one more set of addresses that discovery covers. A tunnel is a device that has no
+// hardware address, or one named as such, whatever the platform calls it.
+const TUNNEL_NAME = /^(utun|tun|tap|tailscale|wg|ppp|ipsec|gif|stf|sit|ip6tnl|vti|wireguard)/i;
+const NO_HARDWARE_ADDRESS = "00:00:00:00:00:00";
+
+const isTunnel = (name: string, entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>) =>
+  TUNNEL_NAME.test(name) ||
+  (entries.length > 0 &&
+    entries.every((entry) => !entry.internal && entry.mac === NO_HARDWARE_ADDRESS));
+
+/** An address of an interface, with the name that groups the addresses of one interface. */
+export interface InterfaceAddress extends MeshInterface {
+  readonly name: string;
+  readonly internal: boolean;
+}
 
 /**
  * This machine's addresses on real networks, with no container or VPN-app bridge, no peer-to-peer
  * radio link (`awdl`, `llw`, which `isVirtualInterface` lists) and no tunnel's IPv6 addresses.
  */
-const realInterfaces = (
+export const realInterfaces = (
   interfaces: NetworkInterfacesMap,
   platform: NodeJS.Platform,
-): ReadonlyArray<MeshInterface & { readonly internal: boolean }> =>
+): ReadonlyArray<InterfaceAddress> =>
   Object.entries(interfaces).flatMap(([name, entries = []]) =>
     isVirtualInterface(name, platform)
       ? []
       : entries
-          .filter((entry) => entry.family !== "IPv6" || !TUNNEL_INTERFACE.test(name))
-          .map((entry) =>
+          .filter((entry) => entry.family !== "IPv6" || !isTunnel(name, entries))
+          .map((entry): InterfaceAddress =>
             entry.family === "IPv6"
               ? {
+                  name,
                   address: entry.address,
                   netmask: entry.netmask,
                   zone: name,
                   scopeId: entry.scopeid,
                   internal: entry.internal,
                 }
-              : { address: entry.address, netmask: entry.netmask, internal: entry.internal },
+              : { name, address: entry.address, netmask: entry.netmask, internal: entry.internal },
           ),
   );
 
@@ -224,55 +239,53 @@ interface Target {
  * `via`'s address with the scope the platform's socket layer reads: the interface index on
  * Windows, where libuv takes the zone with `atoi`, and the name elsewhere.
  */
-const scopedAddress = (via: MeshInterface, platform: NodeJS.Platform) => {
+export const scopedAddress = (via: MeshInterface, platform: NodeJS.Platform) => {
   if (via.zone === undefined) return via.address;
   return `${via.address}%${platform === "win32" ? via.scopeId : via.zone}`;
 };
 
 /**
- * What to join and send on: every IPv4 address, one each, and one IPv6 sender per interface at
- * its link-local address, since a group is joined once per interface and several senders on one
- * link would each replace the last announcement heard. The IPv6 sender carries the addresses the
- * interface holds, which are the only ones announced on it.
+ * What to join and send on: one sender per interface and family, since a group is joined once per
+ * interface and several senders on one link would each replace the last announcement heard. IPv4
+ * sends from the interface's first address and IPv6 from its link-local one. The sender carries
+ * the other addresses the interface holds, which are the only ones announced on it.
  */
-const targetsOf = (entries: ReadonlyArray<MeshInterface & { readonly internal: boolean }>) => {
+const targetsOf = (entries: ReadonlyArray<InterfaceAddress>) => {
   const external = entries.filter((entry) => !entry.internal);
-  const ipv4 = external
-    .filter((entry) => !NodeNet.isIPv6(entry.address))
-    .map(({ address, netmask }): Target => ({
-      key: `${address}/${netmask}`,
-      family: "udp4",
-      via: { address, netmask },
-    }));
-  const ipv6 = external.filter((entry) => NodeNet.isIPv6(entry.address));
-  const zones = [
-    ...new Set(ipv6.flatMap((entry) => (entry.zone === undefined ? [] : [entry.zone]))),
-  ];
-  return [
-    ...ipv4,
-    ...zones.flatMap((zone): ReadonlyArray<Target> => {
-      const onLink = ipv6.filter((entry) => entry.zone === zone);
-      const sender = onLink.find((entry) => isIpv6LinkLocal(entry.address));
-      if (sender === undefined) return [];
-      const held = onLink
+  const names = [...new Set(external.map((entry) => entry.name))];
+  return names.flatMap((name): ReadonlyArray<Target> => {
+    const onLink = external.filter((entry) => entry.name === name);
+    const v4 = onLink.filter((entry) => !NodeNet.isIPv6(entry.address));
+    const v6 = onLink.filter((entry) => NodeNet.isIPv6(entry.address));
+    const targets: Array<Target> = [];
+    const primary4 = v4[0];
+    if (primary4 !== undefined) {
+      const held = v4.slice(1).map((entry) => entry.address);
+      targets.push({
+        key: `${name}/${primary4.address}/${primary4.netmask}/${held.toSorted().join()}`,
+        family: "udp4",
+        via: { address: primary4.address, netmask: primary4.netmask, held },
+      });
+    }
+    const sender = v6.find((entry) => isIpv6LinkLocal(entry.address));
+    if (sender !== undefined) {
+      const held = v6
         .filter((entry) => !isIpv6LinkLocal(entry.address))
         .map((entry) => entry.address);
-      const key = `${zone}/${sender.address}/${held.toSorted().join()}`;
-      return [
-        {
-          key,
-          family: "udp6",
-          via: {
-            address: sender.address,
-            netmask: sender.netmask,
-            zone,
-            scopeId: sender.scopeId,
-            held,
-          },
+      targets.push({
+        key: `${name}/${sender.address}/${held.toSorted().join()}`,
+        family: "udp6",
+        via: {
+          address: sender.address,
+          netmask: sender.netmask,
+          zone: name,
+          scopeId: sender.scopeId,
+          held,
         },
-      ];
-    }),
-  ];
+      });
+    }
+    return targets;
+  });
 };
 
 /** The part of a datagram socket the transport uses, so a test can stand in for the network. */
@@ -376,8 +389,15 @@ export const layerUdp = (options: UdpOptions = {}) =>
       const openSender = (family: Family, via: MeshInterface) =>
         Effect.callback<DatagramSocket, MeshDiscoveryBindError>((resume) => {
           const socket = createSocket({ type: family });
-          const failed = (cause: Error) =>
+          // A failed bind leaves its socket open, and the retry would leak one per poll.
+          const failed = (cause: Error) => {
+            try {
+              socket.close();
+            } catch {
+              // Already closed.
+            }
             resume(Effect.fail(new MeshDiscoveryBindError({ port: 0, cause })));
+          };
           socket.once("error", failed);
           socket.bind({ address: scoped(via), port: 0 }, () => {
             socket.off("error", failed);
@@ -398,6 +418,8 @@ export const layerUdp = (options: UdpOptions = {}) =>
         // Every interface address, internal ones included. Read in the socket callback, so a
         // datagram from elsewhere is dropped before it can take a slot in the inbox.
         let known: ReadonlyArray<MeshInterface> = [];
+        // Targets already reported unusable, so a failure that persists is logged once.
+        const reported = new Set<string>();
         const accept = (bytes: Uint8Array, source: string) => {
           if (acceptsDiscoverySource(source, known)) Queue.offerUnsafe(inbox, { bytes, source });
         };
@@ -454,6 +476,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
             });
             yield* closeQuietly(sender.socket);
           }
+          for (const key of reported) if (!wantedKeys.has(key)) reported.delete(key);
           let tentative = false;
           for (const target of wanted.filter((candidate) => !current.has(candidate.key))) {
             const joined = yield* Effect.try({
@@ -463,9 +486,12 @@ export const layerUdp = (options: UdpOptions = {}) =>
             }).pipe(Effect.result);
             const sender = yield* openSender(target.family, target.via).pipe(Effect.result);
             if (Result.isFailure(joined) || Result.isFailure(sender)) {
-              yield* Effect.logWarning("Mesh discovery could not use an interface", {
-                address: scoped(target.via),
-              });
+              if (!reported.has(target.key)) {
+                reported.add(target.key);
+                yield* Effect.logWarning("Mesh discovery could not use an interface", {
+                  address: scoped(target.via),
+                });
+              }
               const failure = Result.isFailure(sender) ? sender.failure : undefined;
               const joinFailure = Result.isFailure(joined) ? joined.failure : undefined;
               if (
@@ -490,6 +516,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
               }
               continue;
             }
+            reported.delete(target.key);
             next.set(target.key, { socket: sender.success, target });
           }
           if (tentative) yield* Ref.set(attempted, "");
