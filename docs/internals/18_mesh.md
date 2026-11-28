@@ -159,8 +159,8 @@ Linking and link traffic travel inside the channel to the identity stored on the
 target serves its normal HTTP routes, so every scope and fence applies unchanged. A link through the
 channel keeps the addresses that last reached its machine, refreshed whenever discovery hears it, so
 it works with discovery off, with the machine unheard and after a restart, and unlinking still ends
-its session there. A router choosing among those addresses, https origins and relays, moving streams
-when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
+its session there. A router choosing among those addresses, https origins and [relays](#relay), moving
+streams when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
 
 ### The channel
 
@@ -262,13 +262,48 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
 
 ## Relay
 
-With no direct path, the initiator picks a source route through at most two trusted machines that
-report reaching the target. Each hop checks the caller's session, that the target is pinned there,
-the path rules and per-caller limits, and forwards nothing before its own handshake with the target
-succeeds, so a relay cannot be pointed at arbitrary hosts. The inner channel is end to end, so a
-relay sees only ciphertext and metadata. Machines behind NAT hold outbound channels to their best
-peers so relayed traffic can reach them. Under `privateNetworkOnly` relayed connections are refused
-unless the owner enables them ([#67](https://github.com/Mearman/t3code/issues/67)).
+When none of a pinned machine's addresses opens a channel, this machine asks another machine it
+pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/mesh/MeshRelay.ts)
+and [`MeshRelayRoute.ts`](../../apps/server/src/mesh/MeshRelayRoute.ts); the route kind and limits
+are in [`relay.ts`](../../packages/shared/src/mesh/relay.ts).
+
+- **Two channels, one end to end.** The caller A opens its own channel to the relay B and, inside
+  it, sends an upgrade to `/.well-known/t3/mesh-relay` naming the target C's fingerprint, with A's
+  link token at B. B checks it and asks onward the same way through its own channel to C, with
+  B's link token at C. When both upgrades are through, A runs a second Noise NK handshake to C's
+  pinned identity over the joined streams, exactly as it would over TCP, and links or calls C
+  through that inner channel. B carries opaque bytes: it cannot read the pairing code, the token
+  or the requests, a changed byte fails C's or A's authentication and ends the channel, and B
+  cannot finish the handshake as C because it holds no static key C's identity certified.
+- **No open proxy.** B never dials an address or host from the request. The only target it goes
+  to is an identity it pinned on a link of its own, reached through that link's channel, and it
+  asks only for a linked machine's own session (not a browser, guest or tool). An identity B has
+  only heard is refused before anything is sent to it. Nothing from A is read before C has
+  answered B's upgrade.
+- **Loops and depth.** A relayed channel passes through one relay. The hop count travels with the
+  request and B refuses one that has already passed a relay; a machine also refuses to relay from
+  inside a channel that was itself relayed, so relays cannot be chained however the header is
+  set. A dialler never uses a machine as a relay while that machine's own channel is opening.
+  Paths through two relays, which [#67](https://github.com/Mearman/t3code/issues/67) allows,
+  need a source route and are not built.
+- **Limits.** B caps relayed channels in total and per source session, and meters each source's
+  bytes both ways with an allowance that refills slowly and that reopening a channel does not
+  reset. A target counts the relayed channel against the same source.
+- **Control.** Relaying is off until the owner turns on relayed connections
+  (`meshRelayEnabled`). Being reached through a relay needs no setting, except on a
+  private-network-only listener: a relayed caller may be on no private network, so such a machine
+  takes relayed channels only with the same setting on.
+- **What a relay can still do.** Refuse, drop or delay the channels it carries, so denial of
+  service through it is always possible; see who talks to whom, when and how much (sizes and
+  timing); and spend the caller's and target's limits. It sees the caller's and target's
+  fingerprints, since it routes by them.
+- **Route choice.** A relay is a route kind (`relay`, keyed by the fingerprint it goes through) so
+  the router of [#66](https://github.com/Mearman/t3code/issues/66) can rank it beside direct
+  addresses, with a cost of its own so a direct route wins a near tie. Until then a relay is tried
+  only after every direct address failed, each pinned machine in turn.
+- **Not yet.** A relay can carry a channel only to a machine it can itself open a channel to.
+  Machines behind NAT holding outbound channels to their peers, so a relay can reach them, need
+  streams opened by the responder ([#85](https://github.com/Mearman/t3code/issues/85)).
 
 ## Migration from tunnel links
 
