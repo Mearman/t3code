@@ -9,6 +9,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
+  type MeshIdentityKeyPair,
 } from "@t3tools/shared/mesh/identity";
 import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
@@ -39,10 +40,15 @@ const reports = TestConsole.logLines.pipe(
 );
 
 /** A machine of the fleet, on a socket of its own. */
-const serveMachine = (descriptor: ExecutionEnvironmentDescriptor) =>
+const serveMachine = (
+  descriptor: ExecutionEnvironmentDescriptor,
+  meshIdentity?: MeshIdentityKeyPair,
+) =>
   Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
     Effect.flatMap((server) =>
-      servePeer(descriptor, Layer.empty).pipe(Effect.provideContext(server)),
+      servePeer(descriptor, Layer.empty, Layer.empty, meshIdentity).pipe(
+        Effect.provideContext(server),
+      ),
     ),
   );
 
@@ -158,17 +164,23 @@ it.effect("lists discovered machines as untrusted and trusts one at its approved
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-cli-" });
       const { settingsPath, stateDir } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
       yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
-      yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({ linkedEnvironmentsEnabled: true, meshDiscoveryEnabled: true }),
+      );
 
       const identity = generateMeshIdentityKeyPair();
       const descriptor = descriptorOf("environment-studio", "Studio");
-      const studio = yield* serveMachine({
-        ...descriptor,
-        capabilities: {
-          ...descriptor.capabilities,
-          meshIdentityKey: Base64Url.encode(identity.publicKey),
+      const studio = yield* serveMachine(
+        {
+          ...descriptor,
+          capabilities: {
+            ...descriptor.capabilities,
+            meshIdentityKey: Base64Url.encode(identity.publicKey),
+          },
         },
-      });
+        identity,
+      );
       const fingerprint = meshIdentityFingerprint(identity.publicKey);
       const now = yield* DateTime.now;
       // As the running server saves what it hears.
@@ -238,6 +250,38 @@ it.effect("lists discovered machines as untrusted and trusts one at its approved
         (line): line is string => typeof line === "string" && line.startsWith("["),
       );
       expect(JSON.parse(after.at(-1) ?? "")).toEqual([]);
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect("lists the links when the discovery file is damaged, and says discovery is off", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-cli-" });
+      const { settingsPath, stateDir } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+      yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+      const settings = (meshDiscoveryEnabled: boolean) =>
+        fs.writeFileString(
+          settingsPath,
+          JSON.stringify({ linkedEnvironmentsEnabled: true, meshDiscoveryEnabled }),
+        );
+      yield* settings(true);
+      yield* fs.writeFileString(NodePath.join(stateDir, "mesh-discovered.json"), "not json");
+      const printed = TestConsole.logLines.pipe(
+        Effect.map((lines) => lines.filter((line): line is string => typeof line === "string")),
+      );
+
+      yield* runCli(["environment", "list", "--base-dir", baseDir]);
+      const listing = (yield* printed).at(-1) ?? "";
+      expect(listing).toContain("No linked environments.");
+      expect(listing).toContain("Discovered environments could not be listed");
+
+      yield* settings(false);
+      yield* runCli(["environment", "discovered", "--base-dir", baseDir]);
+      const off = (yield* printed).at(-1) ?? "";
+      expect(off).toMatch(/^This machine's fingerprint: [A-Z2-7]{4}(-[A-Z2-7]{4}){7}\n/);
+      expect(off).toContain("Discovery is off here.");
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );

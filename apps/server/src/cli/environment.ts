@@ -23,13 +23,18 @@ import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { getOrCreateMeshIdentity } from "../mesh/MeshIdentity.ts";
 import {
   type DiscoveredEntry,
+  DISCOVERY_OFF_MESSAGE,
+  discoveryActive,
+  formatDiscovered,
   listedDiscovered,
   readDiscoveredFile,
   toDiscoveredEnvironment,
@@ -45,33 +50,59 @@ import { authLocationFlags, type CliAuthLocationFlags, resolveCliAuthConfig } fr
  * Links live in this environment's database and secret store, so these
  * commands work whether or not its server is running.
  */
-type DiscoveredRead = Effect.Effect<
-  ReadonlyArray<DiscoveredEntry>,
-  PeerLinkError,
-  FileSystem.FileSystem | Path.Path
->;
+interface DiscoveredRead {
+  /** Whether discovery is on in this environment's settings and policy. */
+  readonly active: boolean;
+  /** This environment's own mesh fingerprint, for the user to compare on the other machine. */
+  readonly ownFingerprint: Effect.Effect<string, PeerLinkError>;
+  /** What its server last heard on its networks, as it saved it. */
+  readonly entries: Effect.Effect<
+    ReadonlyArray<DiscoveredEntry>,
+    PeerLinkError,
+    FileSystem.FileSystem | Path.Path
+  >;
+}
 
 const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A, E>(
   flags: CliAuthLocationFlags,
   run: (
     links: PeerLinks.PeerLinks["Service"],
-    /** What this environment's server last heard on its networks, as it saved it. */
     discovered: DiscoveredRead,
   ) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
   options?: { readonly quietLogs?: boolean },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
-  const discovered: DiscoveredRead = readDiscoveredFile(config.stateDir);
-  return yield* PeerLinks.PeerLinks.pipe(
-    Effect.flatMap((links) => run(links, discovered)),
+  return yield* Effect.gen(function* () {
+    const links = yield* PeerLinks.PeerLinks;
+    const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
+    const active = discoveryActive(settings, yield* ManagedPolicy.ManagedPolicy);
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const ownFingerprint = getOrCreateMeshIdentity(secrets).pipe(
+      Effect.map((identity) => meshIdentityFingerprint(identity.publicKey)),
+      Effect.mapError(
+        (cause) =>
+          new PeerLinkError({
+            reason: "storage",
+            message: "This environment's mesh identity could not be read.",
+            cause,
+          }),
+      ),
+    );
+    return yield* run(links, {
+      active,
+      ownFingerprint,
+      entries: readDiscoveredFile(config.stateDir),
+    });
+  }).pipe(
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
     Effect.catchIf(Schema.is(PeerLinkError), (error) =>
       Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),
     ),
     Effect.provide(
       PeerLinks.layer.pipe(
-        Layer.provide(
+        Layer.provideMerge(ManagedPolicy.layer),
+        Layer.provideMerge(
           Layer.mergeAll(
             ServerSecretStore.layer,
             SqlitePersistence.layerCliConfig,
@@ -79,7 +110,7 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
           ),
         ),
         Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
-        Layer.provide(
+        Layer.provideMerge(
           ServerSettings.layer.pipe(
             Layer.provide(
               Layer.mergeAll(
@@ -108,24 +139,18 @@ const encodeLinks = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.toEncoded(Schema.Unknown))),
 );
 
-const formatDiscovered = (environments: ReadonlyArray<DiscoveredEnvironment>) =>
-  environments.length === 0
-    ? ""
-    : `\nDiscovered on a network this machine is on, not trusted (no access either way):\n\n${environments
-        .map(
-          (environment) =>
-            `${environment.label} (${environment.environmentId})\n  fingerprint ${environment.fingerprint}, last heard ${DateTime.formatIso(environment.lastSeenAt)}\n  ${environment.urls.length === 0 ? "announced no address" : environment.urls.join(", ")}\n  Compare the fingerprint with \`t3 pair\` there, then: t3 environment trust ${environment.environmentId} --fingerprint ${environment.fingerprint} --pairing-code <code from there>`,
-        )
-        .join("\n\n")}\n`;
+const DISCOVERED_HEADING =
+  "Discovered on a network this machine is on, not trusted (no access either way):";
 
-const currentDiscovered = (
+/** What is listed as discovered: nothing while discovery is off here. */
+const currentDiscovered = Effect.fn("environment.currentDiscovered")(function* (
   links: PeerLinks.PeerLinks["Service"],
-  entries: ReadonlyArray<DiscoveredEntry>,
-) =>
-  DateTime.now.pipe(
-    Effect.flatMap((now) => listedDiscovered(links, entries, now)),
-    Effect.map((listed) => listed.map(toDiscoveredEnvironment)),
-  );
+  discovered: DiscoveredRead,
+) {
+  if (!discovered.active) return [];
+  const listed = yield* listedDiscovered(links, yield* discovered.entries, yield* DateTime.now);
+  return listed.map(toDiscoveredEnvironment);
+});
 
 const formatLinks = (links: ReadonlyArray<PeerLinkSummary>) =>
   links.length === 0
@@ -330,8 +355,18 @@ const environmentListCommand = Command.make("list", { ...authLocationFlags, json
             // rest.
             return yield* Console.log(`${yield* encodeLinks(listed)}\n`);
           }
-          const heard = yield* currentDiscovered(links, yield* discovered);
-          yield* Console.log(`${formatLinks(listed)}${formatDiscovered(heard)}`);
+          // A damaged discovery file must not hide the links, which are what this lists first.
+          const heard = yield* currentDiscovered(links, discovered).pipe(
+            Effect.map((environments) =>
+              environments.length === 0
+                ? ""
+                : `\n${DISCOVERED_HEADING}\n\n${formatDiscovered(environments)}\n`,
+            ),
+            Effect.catch((error) =>
+              Effect.succeed(`\nDiscovered environments could not be listed: ${error.message}\n`),
+            ),
+          );
+          yield* Console.log(`${formatLinks(listed)}${heard}`);
         }),
       { quietLogs: flags.json },
     ),
@@ -354,13 +389,15 @@ const environmentDiscoveredCommand = Command.make("discovered", {
       flags,
       (links, discovered) =>
         Effect.gen(function* () {
-          const heard = yield* currentDiscovered(links, yield* discovered);
+          const heard = yield* currentDiscovered(links, discovered);
+          if (flags.json) return yield* Console.log(`${yield* encodeDiscovered(heard)}\n`);
+          const own = `This machine's fingerprint: ${yield* discovered.ownFingerprint}\n`;
           yield* Console.log(
-            flags.json
-              ? `${yield* encodeDiscovered(heard)}\n`
+            !discovered.active
+              ? `${own}\n${DISCOVERY_OFF_MESSAGE}\n`
               : heard.length === 0
-                ? "No untrusted environments heard on this machine's networks.\n"
-                : formatDiscovered(heard).trimStart(),
+                ? `${own}\nNo untrusted environments heard on this machine's networks.\n`
+                : `${own}\n${DISCOVERED_HEADING}\n\n${formatDiscovered(heard)}\n`,
           );
         }),
       { quietLogs: flags.json },
@@ -375,7 +412,7 @@ const environmentTrustCommand = Command.make("trust", {
   ),
   fingerprint: Flag.String("fingerprint").pipe(
     Flag.withDescription(
-      "The fingerprint you compared with the one that environment shows (`t3 pair` there). Linking refuses an environment that answers with another.",
+      "The fingerprint you compared with the one that environment shows (`t3 environment discovered` there). Nothing is sent to a server that cannot prove it holds that identity.",
     ),
   ),
   pairingCode: Flag.String("pairing-code").pipe(
@@ -394,12 +431,16 @@ const environmentTrustCommand = Command.make("trust", {
   Command.withHandler((flags) =>
     runWithPeerLinks(flags, (links, discovered) =>
       Effect.gen(function* () {
-        const linked = yield* trustDiscovered(links, yield* discovered, {
-          environmentId: EnvironmentId.make(flags.environmentId),
-          fingerprint: flags.fingerprint,
-          pairingCode: flags.pairingCode,
-          access: flags.access,
-        });
+        const linked = yield* trustDiscovered(
+          links,
+          { active: discovered.active, entries: yield* discovered.entries },
+          {
+            environmentId: EnvironmentId.make(flags.environmentId),
+            fingerprint: flags.fingerprint,
+            pairingCode: flags.pairingCode,
+            access: flags.access,
+          },
+        );
         yield* Console.log(
           `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
         );
