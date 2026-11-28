@@ -168,8 +168,41 @@ Linking and link traffic travel inside the channel to the identity stored on the
 target serves its normal HTTP routes, so every scope and fence applies unchanged. A link through the
 channel keeps the addresses that last reached its machine, refreshed whenever discovery hears it, so
 it works with discovery off, with the machine unheard and after a restart, and unlinking still ends
-its session there. A router choosing among those addresses, https origins and relays, moving streams
-when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
+its session there.
+
+### Choosing a route
+
+[`routes.ts`](../../packages/shared/src/mesh/routes.ts) ranks the ways known to reach one identity,
+with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChannels.ts) dials them.
+
+- **Candidates.** The addresses the machine announces, the addresses its link keeps, and the
+  addresses that last completed a handshake here. An https origin, a loopback tunnel and a tailnet
+  address are each only an address. The open channel is the active route: requests reuse it and cost
+  nothing to measure.
+- **Measured by the handshake.** A route is measured by opening the channel over it, certificate
+  check and Noise handshake included, then closing it. A ping or an open port says nothing about
+  whether the pinned identity answers there; a completed handshake says exactly that. A machine that
+  answers busy is reached, so its route is not counted down. The round trip is smoothed as TCP's is,
+  and each kind of route can add a standing cost, which is how a relay route
+  ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
+- **No flapping.** A working route replaces the active one only when it is clearly cheaper, by a
+  ratio and by an absolute margin, and not soon after the last switch. A channel replaced by a
+  cheaper route carries its requests to the end before it closes.
+- **A dead route.** Consecutive failed handshakes mark a route down. The best other working route
+  takes new requests at once, and a channel over the down route is closed, so requests stuck on it
+  fail rather than hang.
+- **Channels end.** The machine closes every channel at its lifetime or idle limit. Measuring never
+  reopens one, so an idle machine is not kept open; the next request opens a new channel at the best
+  route.
+- **Network changes.** When discovery sees the interfaces change, each in-use machine is measured
+  again at once, the switch delay is lifted, and one failed handshake marks a route down. With
+  discovery off, a dead route is found by the periodic measurement, later.
+- **Cost.** Only machines with an open channel or recent use are measured, one handshake at a time,
+  so measuring holds at most one of the machine's per-source slots. Each machine's handshakes come
+  from a small budget that refills slowly, over a capped number of routes.
+- **Known limits.** The channel has no keepalive frame, so a request already riding a route that
+  went dark waits until measurement finds it down. Addresses that completed a handshake are kept in
+  memory only. Only the server routes so far; browsers and the mobile app cannot open the channel.
 
 ### The channel
 
