@@ -13,10 +13,13 @@ export {
 
 export {
   DesktopEnvironmentBootstrapIncompleteError,
+  DesktopPrimaryEnvironmentPendingError,
+  DesktopPrimaryEnvironmentUnavailableError,
   PrimaryEnvironmentProtocolUnsupportedError,
   PrimaryEnvironmentUrlInvalidError,
   readPrimaryEnvironmentTarget,
   resolvePrimaryEnvironmentHttpUrl,
+  waitForPrimaryEnvironmentTarget,
   isLoopbackHostname,
   type PrimaryEnvironmentTarget,
 } from "./target";

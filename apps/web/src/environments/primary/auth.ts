@@ -20,6 +20,7 @@ import {
 } from "@t3tools/shared/remote";
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { waitForPrimaryEnvironmentTarget } from "./target";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
@@ -317,6 +318,7 @@ function isTransportError(error: unknown): boolean {
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
+  await waitForPrimaryEnvironmentTarget();
   const currentSession = await fetchSessionState();
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };
@@ -368,6 +370,7 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
     explicitPairingRequested = true;
   }
   if (explicitPairingRequested) {
+    await waitForPrimaryEnvironmentTarget();
     const currentSession = await fetchSessionState();
     return { status: "requires-auth", auth: currentSession.auth };
   }
