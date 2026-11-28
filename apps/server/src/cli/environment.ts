@@ -1,5 +1,6 @@
 import {
   AuthMcpClientAccess,
+  DiscoveredEnvironment,
   EnvironmentId,
   PeerLinkError,
   peerLinkFailureKind,
@@ -26,6 +27,13 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import {
+  type DiscoveredEntry,
+  listedDiscovered,
+  readDiscoveredFile,
+  toDiscoveredEnvironment,
+  trustDiscovered,
+} from "../mesh/discoveredEnvironments.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -36,15 +44,20 @@ import { authLocationFlags, type CliAuthLocationFlags, resolveCliAuthConfig } fr
  * Links live in this environment's database and secret store, so these
  * commands work whether or not its server is running.
  */
-const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A, E>(
+const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A, E, R>(
   flags: CliAuthLocationFlags,
-  run: (links: PeerLinks.PeerLinks["Service"]) => Effect.Effect<A, E>,
+  run: (
+    links: PeerLinks.PeerLinks["Service"],
+    /** What this environment's server last heard on its networks, as it saved it. */
+    discovered: Effect.Effect<ReadonlyArray<DiscoveredEntry>, PeerLinkError, R>,
+  ) => Effect.Effect<A, E, R>,
   options?: { readonly quietLogs?: boolean },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
+  const discovered = readDiscoveredFile(config.stateDir);
   return yield* PeerLinks.PeerLinks.pipe(
-    Effect.flatMap(run),
+    Effect.flatMap((links) => run(links, discovered)),
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
     Effect.catchIf(Schema.is(PeerLinkError), (error) =>
       Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),
@@ -87,6 +100,25 @@ const jsonFlag = Flag.Boolean("json").pipe(
 const encodeLinks = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.toEncoded(Schema.Unknown))),
 );
+
+const formatDiscovered = (environments: ReadonlyArray<DiscoveredEnvironment>) =>
+  environments.length === 0
+    ? ""
+    : `\nDiscovered on a network this machine is on, not trusted (no access either way):\n\n${environments
+        .map(
+          (environment) =>
+            `${environment.label} (${environment.environmentId})\n  fingerprint ${environment.fingerprint}, last heard ${DateTime.formatIso(environment.lastSeenAt)}\n  ${environment.urls.length === 0 ? "announced no address" : environment.urls.join(", ")}\n  Compare the fingerprint with \`t3 pair\` there, then: t3 environment trust ${environment.environmentId} --fingerprint ${environment.fingerprint} --pairing-code <code from there>`,
+        )
+        .join("\n\n")}\n`;
+
+const currentDiscovered = (
+  links: PeerLinks.PeerLinks["Service"],
+  entries: ReadonlyArray<DiscoveredEntry>,
+) =>
+  DateTime.now.pipe(
+    Effect.flatMap((now) => listedDiscovered(links, entries, now)),
+    Effect.map((listed) => listed.map(toDiscoveredEnvironment)),
+  );
 
 const formatLinks = (links: ReadonlyArray<PeerLinkSummary>) =>
   links.length === 0
@@ -277,16 +309,94 @@ const environmentLinkCommand = Command.make("link", {
 );
 
 const environmentListCommand = Command.make("list", { ...authLocationFlags, json: jsonFlag }).pipe(
-  Command.withDescription("List linked environments and whether each answers now."),
+  Command.withDescription(
+    "List linked environments and whether each answers now, then the untrusted ones heard on this machine's networks.",
+  ),
   Command.withHandler((flags) =>
     runWithPeerLinks(
       flags,
-      (links) =>
+      (links, discovered) =>
         Effect.gen(function* () {
           const listed = yield* links.list;
-          yield* Console.log(flags.json ? `${yield* encodeLinks(listed)}\n` : formatLinks(listed));
+          if (flags.json) {
+            // The JSON stays a list of links: scripts read it, and `discovered --json` has the
+            // rest.
+            return yield* Console.log(`${yield* encodeLinks(listed)}\n`);
+          }
+          const heard = yield* currentDiscovered(links, yield* discovered);
+          yield* Console.log(`${formatLinks(listed)}${formatDiscovered(heard)}`);
         }),
       { quietLogs: flags.json },
+    ),
+  ),
+);
+
+const encodeDiscovered = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(DiscoveredEnvironment)),
+);
+
+const environmentDiscoveredCommand = Command.make("discovered", {
+  ...authLocationFlags,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "List environments heard on this machine's networks that are not linked. None has any access here, nor this one there, until it is trusted.",
+  ),
+  Command.withHandler((flags) =>
+    runWithPeerLinks(
+      flags,
+      (links, discovered) =>
+        Effect.gen(function* () {
+          const heard = yield* currentDiscovered(links, yield* discovered);
+          yield* Console.log(
+            flags.json
+              ? `${yield* encodeDiscovered(heard)}\n`
+              : heard.length === 0
+                ? "No untrusted environments heard on this machine's networks.\n"
+                : formatDiscovered(heard).trimStart(),
+          );
+        }),
+      { quietLogs: flags.json },
+    ),
+  ),
+);
+
+const environmentTrustCommand = Command.make("trust", {
+  ...authLocationFlags,
+  environmentId: Argument.String("environment-id").pipe(
+    Argument.withDescription("The discovered environment's id, from `t3 environment discovered`."),
+  ),
+  fingerprint: Flag.String("fingerprint").pipe(
+    Flag.withDescription(
+      "The fingerprint you compared with the one that environment shows (`t3 pair` there). Linking refuses an environment that answers with another.",
+    ),
+  ),
+  pairingCode: Flag.String("pairing-code").pipe(
+    Flag.withDescription("A pairing code from that environment (`t3 pair` there)."),
+  ),
+  access: Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
+    Flag.withDescription(
+      "What this environment's agents may do there: read-only, or the broadest runtime mode.",
+    ),
+    Flag.withDefault("approval-required" as const),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Trust a discovered environment: link it through the addresses it announced, as `t3 environment link` does.",
+  ),
+  Command.withHandler((flags) =>
+    runWithPeerLinks(flags, (links, discovered) =>
+      Effect.gen(function* () {
+        const linked = yield* trustDiscovered(links, yield* discovered, {
+          environmentId: EnvironmentId.make(flags.environmentId),
+          fingerprint: flags.fingerprint,
+          pairingCode: flags.pairingCode,
+          access: flags.access,
+        });
+        yield* Console.log(
+          `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
+        );
+      }),
     ),
   ),
 );
@@ -323,6 +433,8 @@ export const environmentCommand = Command.make("environment").pipe(
   Command.withSubcommands([
     environmentLinkCommand,
     environmentListCommand,
+    environmentDiscoveredCommand,
+    environmentTrustCommand,
     environmentUnlinkCommand,
   ]),
 );

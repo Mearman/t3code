@@ -239,6 +239,14 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
   /** Honors the `agentFeedback` setting; older servers drop it, so hide its switch where absent. */
   agentFeedback: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The environment's mesh identity key (raw Ed25519, base64url), whose fingerprint it announces.
+   */
+  meshIdentityKey: ForwardCompatibleOptional(TrimmedNonEmptyString),
+  /**
+   * Announces itself on shared networks and serves `peerLinks.discovered` and `trustDiscovered`.
+   */
+  meshDiscovery: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
   issueLinkedThreads: Schema.optionalKey(Schema.Boolean),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */

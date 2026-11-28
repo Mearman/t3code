@@ -16,6 +16,7 @@ import {
   McpAppToolInfoInput,
   McpAppUpdateModelContextInput,
 } from "./mcpApps.ts";
+import { DiscoveredEnvironment, PeerLinkTrustDiscoveredInput } from "./meshDiscovery.ts";
 import {
   PeerLink,
   PeerLinkClientPairingInput,
@@ -626,6 +627,8 @@ export const WS_METHODS = {
   peerLinksThreadItem: "peerLinks.threadItem",
   peerLinksPairClient: "peerLinks.pairClient",
   peerLinksPairLink: "peerLinks.pairLink",
+  peerLinksDiscovered: "peerLinks.discovered",
+  peerLinksTrustDiscovered: "peerLinks.trustDiscovered",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1062,6 +1065,19 @@ const WsPeerLinksPairClientRpc = Rpc.make(WS_METHODS.peerLinksPairClient, {
 const WsPeerLinksPairLinkRpc = Rpc.make(WS_METHODS.peerLinksPairLink, {
   payload: PeerLinkLinkPairingInput,
   success: PeerLinkClientPairingResult,
+  error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+/** Environments heard on a shared network and not linked: listed, never trusted by being heard. */
+const WsPeerLinksDiscoveredRpc = Rpc.make(WS_METHODS.peerLinksDiscovered, {
+  payload: Schema.Struct({}),
+  success: Schema.Struct({ environments: Schema.Array(DiscoveredEnvironment) }),
+  error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerLinksTrustDiscoveredRpc = Rpc.make(WS_METHODS.peerLinksTrustDiscovered, {
+  payload: PeerLinkTrustDiscoveredInput,
+  success: PeerLink,
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
 });
 
@@ -2593,6 +2609,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksThreadItemRpc,
   WsPeerLinksPairClientRpc,
   WsPeerLinksPairLinkRpc,
+  WsPeerLinksDiscoveredRpc,
+  WsPeerLinksTrustDiscoveredRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
   WsServerSearchAcpRegistryRpc,
