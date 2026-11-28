@@ -73,9 +73,7 @@ const machine = (
     const descriptor = withIdentity(descriptorOf(`environment-${name}`, name), identity);
     const heard: Array<DiscoveredEntry> = [];
     const context = yield* Layer.build(
-      Layer.fresh(
-        MeshRelay.layer.pipe(Layer.provideMerge(layerLinkingEnvironment(descriptor))),
-      ),
+      Layer.fresh(MeshRelay.layer.pipe(Layer.provideMerge(layerLinkingEnvironment(descriptor)))),
     );
     const links = Context.get(context, PeerLinks.PeerLinks);
     const channels = Context.get(context, MeshChannels.MeshChannels);
@@ -315,9 +313,9 @@ it.live("a machine with no route to another reaches it through a machine both tr
       });
       expect(yield* linkedLabels(c)).toBe(2);
 
-      const resolved = yield* a.links.resolve(c.descriptor.environmentId).pipe(
-        Effect.provide(a.context),
-      );
+      const resolved = yield* a.links
+        .resolve(c.descriptor.environmentId)
+        .pipe(Effect.provide(a.context));
       const client = yield* HttpClient.HttpClient.pipe(Effect.provide(a.context));
       yield* client
         .execute(
@@ -341,9 +339,9 @@ it.live("a relay sees no pairing code, token or request, only ciphertext", () =>
       yield* trust(b, c);
       yield* trust(a, b);
       const { code } = yield* trust(a, c, NO_ROUTE);
-      const resolved = yield* a.links.resolve(c.descriptor.environmentId).pipe(
-        Effect.provide(a.context),
-      );
+      const resolved = yield* a.links
+        .resolve(c.descriptor.environmentId)
+        .pipe(Effect.provide(a.context));
       const wire = text(seen);
       expect(wire.length).toBeGreaterThan(0);
       for (const secret of [code, resolved.token, "Bearer", "/.well-known/t3", "/oauth"]) {
@@ -521,13 +519,19 @@ it.live("a relay serves only a linked machine's own session", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.live("a machine on a private-network listener takes no relayed channel", () =>
+it.live("a private-network machine takes relayed channels only once its owner allows them", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const c = yield* machine("c", { privateNetworkOnly: true });
       const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
       yield* trust(b, c);
+      yield* trust(a, b);
       expect(yield* refusal(b, c, c, 1)).toBe("private_network_only");
+      yield* trust(a, c, NO_ROUTE).pipe(Effect.flip);
+      yield* c.served.settings.updateSettings({ meshRelayEnabled: true });
+      yield* trust(a, c, NO_ROUTE);
+      expect(yield* linkedLabels(c)).toBe(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

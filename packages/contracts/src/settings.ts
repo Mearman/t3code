@@ -1578,8 +1578,9 @@ export const ServerSettings = Schema.Struct({
    */
   meshDiscoveryEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
-   * Beta: carry encrypted channels between linked machines that cannot reach each other, to
-   * identities this machine pinned. It sees only ciphertext and sizes. Needs linked environments.
+   * Beta: relayed connections. Carry encrypted channels between linked machines that cannot reach
+   * each other, to identities pinned here, seeing only ciphertext and sizes; on a private-network
+   * listener, also accept channels relayed to this machine. Needs linked environments.
    */
   meshRelayEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: durable workflows from the workflows folder of the T3 home. Off runs none of them. */

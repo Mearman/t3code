@@ -106,11 +106,7 @@ const relayOnward = Effect.fn("MeshRelay.relayOnward")(function* (
       carry(nearReader, farWriter, lease),
       carry(farReader, nearWriter, lease),
     );
-  }).pipe(
-    Effect.scoped,
-    Effect.ignoreCause,
-    Effect.ensuring(Effect.sync(() => far.destroy())),
-  );
+  }).pipe(Effect.scoped, Effect.ignoreCause, Effect.ensuring(Effect.sync(() => far.destroy())));
   return HttpServerResponse.empty();
 });
 
@@ -149,8 +145,10 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
   if (origin?.relayed === true) return refuse("nested");
   const isTarget = target === deps.ownFingerprint;
   if (!isTarget && current.meshRelayEnabled !== true) return refuse("relay_off");
-  // Its streams would arrive from a private address on behalf of a caller who may not be on one.
-  if (isTarget && deps.config.privateNetworkOnly === true) return refuse("private_network_only");
+  // A relayed caller may be on no private network at all, so such a listener takes one only by
+  // its owner's choice.
+  const privateOnly = deps.config.privateNetworkOnly === true && current.meshRelayEnabled !== true;
+  if (isTarget && privateOnly) return refuse("private_network_only");
   const lease = deps.admissions.acquire(session.value.sessionId);
   if (lease === undefined) return refuse("limit");
   return yield* Effect.gen(function* () {
@@ -168,10 +166,7 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
       release: () => {},
       authenticated: true,
       ticket: undefined,
-    }).pipe(
-      Effect.scoped,
-      Effect.ignoreCause,
-    );
+    }).pipe(Effect.scoped, Effect.ignoreCause);
     return HttpServerResponse.empty();
   }).pipe(Effect.ensuring(Effect.sync(() => lease.release())));
 });
