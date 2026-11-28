@@ -12,14 +12,11 @@ const decodeRequest = Schema.decodeUnknownResult(MeshIdentityProofRequest);
 const nonce = "A".repeat(43);
 
 describe("mesh identity proof request", () => {
-  it("takes an origin up to its bound and refuses a longer one", () => {
+  it("takes an origin of up to 256 characters and refuses a longer one", () => {
     const origin = (length: number) => `https://${"a".repeat(length - "https://".length)}`;
-    expect(
-      decodeRequest({ nonce, origin: origin(MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH) })._tag,
-    ).toBe("Success");
-    expect(
-      decodeRequest({ nonce, origin: origin(MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH + 1) })._tag,
-    ).toBe("Failure");
+    expect(MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH).toBe(256);
+    expect(decodeRequest({ nonce, origin: origin(256) })._tag).toBe("Success");
+    expect(decodeRequest({ nonce, origin: origin(257) })._tag).toBe("Failure");
     expect(decodeRequest({ nonce: "short", origin: "https://a.test" })._tag).toBe("Failure");
   });
 });

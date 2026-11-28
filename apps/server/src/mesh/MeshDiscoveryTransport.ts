@@ -111,6 +111,8 @@ export interface UdpOptions {
   readonly pollInterval?: Duration.Input;
   readonly networkInterfaces?: () => NetworkInterfacesMap;
   readonly createSocket?: (options: NodeDgram.SocketOptions) => NodeDgram.Socket;
+  /** Datagrams held while the handler is busy; the oldest is dropped past it. */
+  readonly receiveBuffer?: number;
 }
 
 const closeQuietly = (socket: NodeDgram.Socket) =>
@@ -171,7 +173,9 @@ export const layerUdp = (options: UdpOptions = {}) =>
       const open = Effect.fn("MeshDiscoveryTransport.open")(function* (
         handlers: MeshDiscoveryHandlers,
       ) {
-        const inbox = yield* Queue.sliding<{ bytes: Uint8Array; source: string }>(RECEIVE_BUFFER);
+        const inbox = yield* Queue.sliding<{ bytes: Uint8Array; source: string }>(
+          options.receiveBuffer ?? RECEIVE_BUFFER,
+        );
         // Every interface address, internal ones included. Read in the socket callback, so a
         // datagram from elsewhere is dropped before it can take a slot in the inbox.
         let known: ReadonlyArray<MeshInterface> = [];

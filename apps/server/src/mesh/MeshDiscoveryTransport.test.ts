@@ -182,12 +182,18 @@ describe("UDP discovery transport", () => {
       Effect.gen(function* () {
         const host = hostInterface();
         const port = yield* freePort;
+        const holding = yield* Deferred.make<void>();
         const gate = yield* Deferred.make<void>();
-        const received: Array<string> = [];
         const done = yield* Deferred.make<void>();
+        const received: Array<string> = [];
+        const receiveBuffer = 4;
         const transport = yield* MeshDiscoveryTransport.pipe(
           Effect.provide(
-            layerUdp({ port, networkInterfaces: () => ({ [host.name]: [host.entry] }) }),
+            layerUdp({
+              port,
+              receiveBuffer,
+              networkInterfaces: () => ({ [host.name]: [host.entry] }),
+            }),
           ),
         );
         yield* transport.open({
@@ -195,16 +201,20 @@ describe("UDP discovery transport", () => {
             Effect.gen(function* () {
               const text = new TextDecoder().decode(bytes);
               received.push(text);
-              // The first datagram holds the consumer, so everything after it waits in the inbox.
-              if (text === "hold") yield* Deferred.await(gate);
+              if (text === "hold") {
+                yield* Deferred.succeed(holding, undefined);
+                yield* Deferred.await(gate);
+              }
               if (text === "last") yield* Deferred.succeed(done, undefined);
             }),
           onNetworkChange: Effect.void,
         });
         yield* sendFrom(host.entry.address, host.entry.address, port, "hold");
+        // The handler is busy now, so what follows waits in the inbox of four.
+        yield* Deferred.await(holding);
         yield* sendFrom(host.entry.address, host.entry.address, port, "genuine");
         // More than the inbox holds, from a source on no listed network.
-        for (let index = 0; index < 300; index++) {
+        for (let index = 0; index < receiveBuffer * 10; index++) {
           yield* sendFrom("127.0.0.1", "127.0.0.1", port, "flood");
         }
         yield* sendFrom(host.entry.address, host.entry.address, port, "last");
