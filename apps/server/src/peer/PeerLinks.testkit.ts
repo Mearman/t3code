@@ -6,6 +6,11 @@ import {
   type AuthMcpClientAccess,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
+import {
+  generateMeshIdentityKeyPair,
+  meshIdentityFingerprint,
+  type MeshIdentityKeyPair,
+} from "@t3tools/shared/mesh/identity";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -32,6 +37,8 @@ import * as ServerHttp from "../http.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as MeshHttp from "../mesh/http.ts";
+import * as MeshIdentity from "../mesh/MeshIdentity.ts";
 import * as PeerHttp from "./http.ts";
 import * as PeerClientPairing from "./PeerClientPairing.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -41,6 +48,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 class PeerTestApi extends HttpApi.make("environment")
   .add(EnvironmentHttpApi.groups.metadata)
+  .add(EnvironmentHttpApi.groups.meshIdentity)
   .add(EnvironmentHttpApi.groups.mcpOAuth)
   .add(EnvironmentHttpApi.groups.peerLink) {}
 
@@ -85,6 +93,8 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
   tools: Layer.Layer<never, E, R>,
   /** More of its HTTP routes, whose handlers get the same auth and settings. */
   routes: Layer.Layer<never, E2, R2> = Layer.empty,
+  /** The mesh identity it holds; one of its own otherwise, whatever its descriptor names. */
+  meshIdentity: MeshIdentityKeyPair = generateMeshIdentityKeyPair(),
 ) =>
   Effect.gen(function* () {
     const descriptor = yield* Ref.make(initial);
@@ -139,6 +149,16 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
         ),
         Layer.provide(PeerHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
+        Layer.provide(
+          MeshHttp.layer.pipe(
+            Layer.provide(
+              Layer.succeed(MeshIdentity.MeshIdentity, {
+                ...meshIdentity,
+                fingerprint: meshIdentityFingerprint(meshIdentity.publicKey),
+              }),
+            ),
+          ),
+        ),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
       McpHttpServer.layerMcpTransport(tools).pipe(
@@ -205,10 +225,11 @@ export const layerLinkingEnvironment = <E = never>(
     SqlClient.SqlClient,
     E | Layer.Error<typeof Sqlite.layerMemory>
   > = Sqlite.layerMemory,
+  settings: Parameters<typeof ServerSettings.layerTest>[0] = {},
 ) =>
   PeerMcpClient.layer.pipe(
     Layer.provideMerge(PeerLinks.layer),
-    Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
+    Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true, ...settings })),
     Layer.provideMerge(database),
     Layer.provide(Layer.mergeAll(secrets, FetchHttpClient.layer)),
     // Peers here are served on 127.0.0.1, so only `localhost` stands for this machine.

@@ -19,6 +19,11 @@ export const PeerLink = Schema.Struct({
   expiresAt: Schema.DateTimeUtc,
   lastReachedAt: Schema.NullOr(Schema.DateTimeUtc),
   lastError: Schema.NullOr(Schema.String),
+  /**
+   * The peer's mesh identity key (raw Ed25519, base64url) that the user approved and the peer
+   * proved it holds, for a link made from a discovered environment.
+   */
+  meshIdentityKey: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type PeerLink = typeof PeerLink.Type;
 
@@ -58,8 +63,8 @@ export const PeerLinkCreateInput = Schema.Struct({
   /** What the user calls that environment, to name it when it cannot be reached. */
   expectedLabel: Schema.optionalKey(TrimmedNonEmptyString),
   /**
-   * The mesh identity fingerprint the user approved. Addresses that answer without that identity
-   * are skipped, as are those whose server does not name one.
+   * The mesh identity fingerprint the user approved. An address is used only once its server
+   * signs a fresh nonce with the key of that fingerprint; no pairing code goes anywhere else.
    */
   expectedFingerprint: Schema.optionalKey(TrimmedNonEmptyString),
 });
