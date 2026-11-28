@@ -699,7 +699,8 @@ const make = Effect.gen(function* () {
     yield* secrets
       .set(secretName, new TextEncoder().encode(issued.access_token))
       .pipe(Effect.catch(failStorage));
-    // A token no row names could never be removed.
+    // A token no row names could never be removed. The link row and its approved key commit
+    // together, so a failure leaves neither; the token is then removed and its session ended.
     const previous = yield* Effect.gen(function* () {
       const urlsJson = yield* encodeUrls(origins).pipe(Effect.catch(failStorage));
       const previous = yield* readRow(peer.environmentId);
@@ -732,7 +733,23 @@ const make = Effect.gen(function* () {
         `.pipe(Effect.catch(failStorage));
       }
       return previous;
-    }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
+    }).pipe(
+      sql.withTransaction,
+      Effect.catchTags({ SqlError: failStorage }),
+      Effect.onError(() =>
+        secrets.remove(secretName).pipe(
+          Effect.ignore,
+          Effect.andThen(
+            encodeUrls(origins).pipe(
+              Effect.flatMap((urlsJson) =>
+                revokeAtPeer(peer.environmentId, urlsJson, issued.access_token),
+              ),
+              Effect.ignore,
+            ),
+          ),
+        ),
+      ),
+    );
     // Linking again replaces the old token. A racing link may leave its own
     // behind; it is unused either way.
     if (Option.isSome(previous) && previous.value.secret_name !== secretName) {
@@ -830,13 +847,17 @@ const make = Effect.gen(function* () {
 
   const unlink: PeerLinks["Service"]["unlink"] = Effect.fn("PeerLinks.unlink")(
     function* (environmentId) {
-      const deleted = yield* sql<{ secret_name: string; urls_json: string }>`
-        DELETE FROM peer_environment_links WHERE environment_id = ${environmentId}
-        RETURNING secret_name, urls_json
-      `.pipe(Effect.catch(failStorage));
-      yield* sql`
-        DELETE FROM fork_peer_link_mesh_identity WHERE environment_id = ${environmentId}
-      `.pipe(Effect.catch(failStorage));
+      // The row and its approved key go together, so a failure keeps the link whole.
+      const deleted = yield* Effect.gen(function* () {
+        const rows = yield* sql<{ secret_name: string; urls_json: string }>`
+          DELETE FROM peer_environment_links WHERE environment_id = ${environmentId}
+          RETURNING secret_name, urls_json
+        `;
+        yield* sql`
+          DELETE FROM fork_peer_link_mesh_identity WHERE environment_id = ${environmentId}
+        `;
+        return rows;
+      }).pipe(sql.withTransaction, Effect.catch(failStorage));
       let endedThere = false;
       for (const row of deleted) {
         // Unreadable only skips the revocation; the secret is still removed below.
