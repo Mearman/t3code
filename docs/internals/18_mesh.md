@@ -42,10 +42,13 @@ so a signature for one never verifies as another.
   machine's subnets are read, and the filter runs before a datagram takes a slot in the receive
   queue, so a flood from anywhere else is dropped unread and cannot push genuine ones out. What is
   heard is capped in total and per source address; a full list refuses newcomers rather than
-  evicting live entries, so one sender cannot push real machines out. A sender that forges many
-  source addresses can still fill the list until its entries lapse. The list is saved to the
-  state directory at most once per spacing plus at each sweep, so `t3 environment` lists it
-  without a running server and a flood costs bounded memory and writes.
+  evicting live entries, so one sender cannot push real machines out. The per-source cap counts
+  environments, so a host running more of them than the cap has the rest refused
+  ([#75](https://github.com/Mearman/t3code/issues/75)). A sender that forges many source
+  addresses on the subnet can fill the list, and by re-announcing within the time-to-live keep it
+  full and refuse real newcomers for as long as it keeps sending; machines already listed stay.
+  The list is saved to the state directory at most once per spacing plus at each sweep, so
+  `t3 environment` lists it without a running server and a flood costs bounded memory and writes.
 - **Where it runs.** The socket is bound only while discovery is on. Turning it off closes the
   socket and forgets what was heard; a port another program holds leaves discovery off, logged,
   and retried at the next interval, never the server down. The `meshDiscovery` capability says the
