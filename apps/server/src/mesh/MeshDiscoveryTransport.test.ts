@@ -341,12 +341,18 @@ describe("IPv6 discovery source filter", () => {
 
 /** A datagram socket that records what the transport does to it and fails binds on request. */
 class FakeSocket extends EventEmitter implements DatagramSocket {
+  readonly options: NodeDgram.SocketOptions;
+  private readonly log: Array<string>;
+  private readonly bindFailure: string | undefined;
   constructor(
-    readonly options: NodeDgram.SocketOptions,
-    private readonly log: Array<string>,
-    private readonly bindFailure: string | undefined,
+    options: NodeDgram.SocketOptions,
+    log: Array<string>,
+    bindFailure: string | undefined,
   ) {
     super();
+    this.options = options;
+    this.log = log;
+    this.bindFailure = bindFailure;
   }
   private get role() {
     return `${this.options.type === "udp6" ? "v6" : "v4"} ${this.options.reuseAddr === true ? "receiver" : "sender"}`;
