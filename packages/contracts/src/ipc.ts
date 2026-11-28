@@ -382,6 +382,9 @@ export const DesktopUpdateCheckResultSchema = Schema.Struct({
 
 export const PRIMARY_LOCAL_ENVIRONMENT_ID = "primary";
 
+/** How long the desktop app waits for its local server to answer before calling startup failed. */
+export const DESKTOP_BACKEND_READINESS_TIMEOUT_MS = 180_000;
+
 export interface DesktopEnvironmentBootstrap {
   // Stable backend identity used to reopen routed projects.
   id: string;
