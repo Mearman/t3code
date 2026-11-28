@@ -126,7 +126,7 @@ const ipv6Prefix = (address: string) => {
 };
 
 /** An IPv6 address in fe80::/10. */
-export const isIpv6LinkLocal = (address: string) => {
+const isIpv6LinkLocal = (address: string) => {
   const prefix = ipv6Prefix(address);
   return prefix !== undefined && (prefix & 0xffc0) === 0xfe80;
 };
@@ -143,13 +143,14 @@ const inZone = (candidate: MeshInterface, zone: string) =>
   candidate.zone === zone || (candidate.scopeId !== undefined && `${candidate.scopeId}` === zone);
 
 /**
- * Whether a datagram from `source` may be read: from a private, link-local or loopback address on
- * the subnet of one of this machine's interfaces. Anything else, such as a unicast datagram to a
- * public interface of a cloud host, is dropped unread. An IPv6 source must be link-local or
- * unique-local, on a prefix of this machine's, and a link-local one must also arrive in the zone
- * of an interface that holds that prefix, since fe80::/64 is the same on every link.
+ * Whether a datagram from `source` may be read: from a private, link-local or loopback IPv4 address,
+ * or a link-local or unique-local IPv6 one, on a subnet of this machine's. A link-local IPv6 source
+ * must also arrive in the zone of an interface holding that prefix: fe80::/64 is on every link.
  */
-export const acceptsDiscoverySource = (source: string, interfaces: ReadonlyArray<MeshInterface>) => {
+export const acceptsDiscoverySource = (
+  source: string,
+  interfaces: ReadonlyArray<MeshInterface>,
+) => {
   const [address = "", zone] = source.split("%");
   if (NodeNet.isIPv6(address)) {
     const linkLocal = isIpv6LinkLocal(address);
@@ -217,7 +218,9 @@ const targetsOf = (entries: ReadonlyArray<MeshInterface & { readonly internal: b
       via: { address, netmask },
     }));
   const ipv6 = external.filter((entry) => NodeNet.isIPv6(entry.address));
-  const zones = [...new Set(ipv6.flatMap((entry) => (entry.zone === undefined ? [] : [entry.zone])))];
+  const zones = [
+    ...new Set(ipv6.flatMap((entry) => (entry.zone === undefined ? [] : [entry.zone]))),
+  ];
   return [
     ...ipv4,
     ...zones.flatMap((zone): ReadonlyArray<Target> => {
@@ -314,11 +317,18 @@ export const layerUdp = (options: UdpOptions = {}) =>
       const createSocket: NonNullable<UdpOptions["createSocket"]> =
         options.createSocket ?? NodeDgram.createSocket;
 
-      const bindReceiver = (family: Family, onMessage: (bytes: Uint8Array, source: string) => void) =>
+      const bindReceiver = (
+        family: Family,
+        onMessage: (bytes: Uint8Array, source: string) => void,
+      ) =>
         Effect.callback<DatagramSocket, MeshDiscoveryBindError>((resume) => {
           // Shared, so two environments on one machine both hear the group. An IPv6 socket takes
           // no IPv4 traffic, so the two families keep their own sockets and filters.
-          const socket = createSocket({ type: family, reuseAddr: true, ipv6Only: family === "udp6" });
+          const socket = createSocket({
+            type: family,
+            reuseAddr: true,
+            ipv6Only: family === "udp6",
+          });
           const failed = (cause: Error) =>
             resume(Effect.fail(new MeshDiscoveryBindError({ port, cause })));
           socket.once("error", failed);
@@ -415,7 +425,8 @@ export const layerUdp = (options: UdpOptions = {}) =>
           }
           for (const target of wanted.filter((candidate) => !current.has(candidate.key))) {
             const joined = yield* Effect.try({
-              try: () => receivers[target.family]?.addMembership(groups[target.family], scoped(target.via)),
+              try: () =>
+                receivers[target.family]?.addMembership(groups[target.family], scoped(target.via)),
               catch: (cause) => new MeshDiscoveryBindError({ port, cause }),
             }).pipe(Effect.result);
             const sender = yield* openSender(target.family, target.via).pipe(Effect.option);
