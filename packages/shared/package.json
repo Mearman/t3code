@@ -771,6 +771,10 @@
       "types": "./src/mesh/httpClient.ts",
       "import": "./src/mesh/httpClient.ts"
     },
+    "./mesh/routes": {
+      "types": "./src/mesh/routes.ts",
+      "import": "./src/mesh/routes.ts"
+    },
     "./mesh/webSocket": {
       "types": "./src/mesh/webSocket.ts",
       "import": "./src/mesh/webSocket.ts"
