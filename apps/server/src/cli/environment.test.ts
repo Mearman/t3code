@@ -4,12 +4,11 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
-  type MeshIdentityKeyPair,
 } from "@t3tools/shared/mesh/identity";
 import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
@@ -18,14 +17,12 @@ import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Ref from "effect/Ref";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 
 import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
 import { writeDiscoveredFile } from "../mesh/discoveredEnvironments.ts";
-import * as PeerLinks from "../peer/PeerLinks.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
@@ -40,15 +37,10 @@ const reports = TestConsole.logLines.pipe(
 );
 
 /** A machine of the fleet, on a socket of its own. */
-const serveMachine = (
-  descriptor: ExecutionEnvironmentDescriptor,
-  meshIdentity?: MeshIdentityKeyPair,
-) =>
+const serveMachine = (descriptor: ExecutionEnvironmentDescriptor) =>
   Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
     Effect.flatMap((server) =>
-      servePeer(descriptor, Layer.empty, Layer.empty, meshIdentity).pipe(
-        Effect.provideContext(server),
-      ),
+      servePeer(descriptor, Layer.empty).pipe(Effect.provideContext(server)),
     ),
   );
 
@@ -157,7 +149,7 @@ it.effect("links a file of environments, reports each line, and fails when one d
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
 
-it.effect("lists discovered machines as untrusted and trusts one at its approved identity", () =>
+it.effect("lists discovered machines as untrusted and refuses to trust one yet", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -168,88 +160,105 @@ it.effect("lists discovered machines as untrusted and trusts one at its approved
         settingsPath,
         JSON.stringify({ linkedEnvironmentsEnabled: true, meshDiscoveryEnabled: true }),
       );
-
       const identity = generateMeshIdentityKeyPair();
-      const descriptor = descriptorOf("environment-studio", "Studio");
-      const studio = yield* serveMachine(
-        {
-          ...descriptor,
-          capabilities: {
-            ...descriptor.capabilities,
-            meshIdentityKey: Base64Url.encode(identity.publicKey),
-          },
-        },
-        identity,
-      );
       const fingerprint = meshIdentityFingerprint(identity.publicKey);
       const now = yield* DateTime.now;
-      // As the running server saves what it hears.
+      // As the running server saves what it hears: a plain-http address on the shared subnet.
+      const announced = "http://192.168.1.20:3773/";
       yield* writeDiscoveredFile(stateDir, [
         {
-          environmentId: descriptor.environmentId,
+          environmentId: EnvironmentId.make("environment-studio"),
           label: "Studio",
           fingerprint,
-          urls: [studio.url],
+          urls: [announced],
           firstSeenAt: now,
           lastSeenAt: now,
           identityKey: Base64Url.encode(identity.publicKey),
+          source: "192.168.1.20",
         },
       ]);
-      // Machines here are served on 127.0.0.1, so only `localhost` stands for this one.
-      const cli = (args: ReadonlyArray<string>) =>
-        runCli([...args, "--base-dir", baseDir]).pipe(
-          Effect.provideService(PeerLinks.LoopbackHost, (host) => host === "localhost"),
-        );
+      const cli = (args: ReadonlyArray<string>) => runCli([...args, "--base-dir", baseDir]);
+      const printed = TestConsole.logLines.pipe(
+        Effect.map((lines) => lines.filter((line): line is string => typeof line === "string")),
+      );
 
       yield* cli(["environment", "discovered", "--json"]);
-      const printed = (yield* TestConsole.logLines).filter(
-        (line): line is string => typeof line === "string" && line.startsWith("["),
-      );
-      expect(JSON.parse(printed.at(-1) ?? "[]")).toMatchObject([
-        { environmentId: "environment-studio", fingerprint, urls: [studio.url] },
+      const json = (yield* printed).filter((line) => line.startsWith("["));
+      expect(JSON.parse(json.at(-1) ?? "[]")).toMatchObject([
+        { environmentId: "environment-studio", fingerprint, urls: [announced] },
       ]);
       yield* cli(["environment", "list"]);
-      const listing = (yield* TestConsole.logLines).filter(
-        (line): line is string => typeof line === "string" && line.includes("not trusted"),
-      );
-      expect(listing.at(-1)).toContain(`fingerprint ${fingerprint}`);
+      const listing = (yield* printed).filter((line) => line.includes("not trusted")).at(-1) ?? "";
+      expect(listing).toContain(`fingerprint ${fingerprint}`);
+      expect(listing).toContain("trusting it waits for the encrypted mesh channel");
+      // No command is printed that cannot work yet.
+      expect(listing).not.toContain("t3 environment trust");
 
-      const wrong = meshIdentityFingerprint(generateMeshIdentityKeyPair().publicKey);
       const refused = yield* cli([
-        "environment",
-        "trust",
-        "environment-studio",
-        "--fingerprint",
-        wrong,
-        "--pairing-code",
-        "unused",
-      ]).pipe(Effect.flip);
-      expect(refused).toMatchObject({
-        userMessage: expect.stringContaining("has been discovered here"),
-      });
-      expect(yield* Ref.get(studio.bearers)).toEqual([]);
-
-      const pairing = yield* studio.auth.issuePairingCredential({
-        access: "auto",
-        purpose: "peer-link",
-      });
-      yield* cli([
         "environment",
         "trust",
         "environment-studio",
         "--fingerprint",
         fingerprint,
         "--pairing-code",
+        "a-code",
+      ]).pipe(Effect.flip);
+      expect(refused).toMatchObject({
+        userMessage: expect.stringContaining("needs the encrypted mesh channel"),
+      });
+      // A fingerprint the user typed is printed back without anything a terminal acts on.
+      const hostile = yield* cli([
+        "environment",
+        "trust",
+        "environment-studio",
+        "--fingerprint",
+        "ABCD\u001b]52;c;eA==\u0007\nforged line",
+        "--pairing-code",
+        "a-code",
+      ]).pipe(Effect.flip);
+      expect(hostile).toMatchObject({
+        userMessage: expect.stringContaining("has been discovered"),
+      });
+      expect(hostile).toMatchObject({
+        userMessage: expect.not.stringMatching(/[\u0000-\u001f\u007f-\u009f]/u),
+      });
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect("refuses a machine whose name holds control characters, printing nothing unsafe", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-cli-" });
+      const { settingsPath } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+      yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+      yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
+      const hostile = yield* serveMachine(
+        descriptorOf("environment-hostile", "Box\u001b]52;c;eA==\u0007\nLinked Other"),
+      );
+      const pairing = yield* hostile.auth.issuePairingCredential({
+        access: "auto",
+        purpose: "peer-link",
+      });
+      const refused = yield* runCli([
+        "environment",
+        "link",
+        hostile.url,
+        "--pairing-code",
         pairing.credential,
         "--access",
         "auto",
-      ]);
-      expect((yield* studio.linkedSessions).length).toBe(1);
-      yield* cli(["environment", "discovered", "--json"]);
-      const after = (yield* TestConsole.logLines).filter(
-        (line): line is string => typeof line === "string" && line.startsWith("["),
-      );
-      expect(JSON.parse(after.at(-1) ?? "")).toEqual([]);
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.flip);
+      expect(refused).toMatchObject({
+        userMessage: expect.stringContaining("control characters"),
+      });
+      expect(refused).toMatchObject({
+        userMessage: expect.not.stringMatching(/[\u0000-\u001f\u007f-\u009f]/u),
+      });
+      expect(yield* hostile.linkedSessions).toEqual([]);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );

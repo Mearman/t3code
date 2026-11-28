@@ -70,7 +70,8 @@ const entryKey = (entry: Pick<DiscoveredEntry, "environmentId" | "fingerprint">)
   `${entry.environmentId}\u0000${entry.fingerprint}`;
 
 /**
- * The addresses announced on `via`: those on its own subnet. A host name or an address on another network (a tailnet address, say) never goes out on a network it does not belong to.
+ * The addresses announced on `via`: those on its own subnet. A host name or an address on another
+ * network (a tailnet address, say) never goes out on a network it does not belong to.
  */
 const urlsFor = (urls: ReadonlyArray<string>, via: MeshDiscoveryTransport.MeshInterface) =>
   urls
@@ -174,7 +175,7 @@ const make = Effect.gen(function* () {
     if (kept.size !== before.size || (yield* Ref.get(unsaved))) yield* persist;
   });
 
-  const receive = Effect.fn("MeshDiscovery.receive")(function* (bytes: Uint8Array) {
+  const receive = Effect.fn("MeshDiscovery.receive")(function* (bytes: Uint8Array, source: string) {
     // A datagram that arrives between turning discovery off and the session closing is ignored.
     if (!(yield* active)) return;
     const packet = decodeMeshDiscoveryPacket(bytes);
@@ -199,8 +200,12 @@ const make = Effect.gen(function* () {
       firstSeenAt: previous?.firstSeenAt ?? now,
       lastSeenAt: now,
       identityKey: Base64Url.encode(verified.identityPublicKey),
+      source,
     };
-    yield* Ref.update(heard, (entries) => admitEntry(entries, key, entry));
+    const before = yield* Ref.get(heard);
+    const after = admitEntry(before, key, entry, now);
+    if (after === before) return;
+    yield* Ref.set(heard, after);
     // A newcomer is saved at once unless the file was just written; the sweep saves the rest.
     const spaced =
       nowMillis - (yield* Ref.get(lastWrite)) >= Duration.toMillis(MESH_DISCOVERED_SAVE_SPACING);
@@ -208,8 +213,8 @@ const make = Effect.gen(function* () {
   });
 
   const handlers: MeshDiscoveryTransport.MeshDiscoveryHandlers = {
-    onDatagram: (bytes) =>
-      receive(bytes).pipe(
+    onDatagram: (bytes, source) =>
+      receive(bytes, source).pipe(
         Effect.catchCause((cause) => Effect.logWarning("Mesh discovery dropped a datagram", cause)),
       ),
     onNetworkChange: announce.pipe(
@@ -283,11 +288,7 @@ const make = Effect.gen(function* () {
       return listed.map(toDiscoveredEnvironment);
     }),
     trust: Effect.fn("MeshDiscovery.trust")(function* (input) {
-      return yield* trustDiscovered(
-        links,
-        { active: yield* active, entries: yield* entries },
-        input,
-      );
+      return yield* trustDiscovered({ active: yield* active, entries: yield* entries }, input);
     }),
   });
 });

@@ -2,6 +2,7 @@ import {
   DiscoveredEnvironment,
   PeerLinkError,
   type PeerLinkTrustDiscoveredInput,
+  printableText,
   type ServerSettings,
 } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -25,10 +26,12 @@ export const MESH_ANNOUNCE_INTERVAL = Duration.seconds(30);
 /** Three missed announcements and an environment is no longer listed as present. */
 export const MESH_DISCOVERED_TTL = Duration.times(MESH_ANNOUNCE_INTERVAL, 3);
 /**
- * The most environments kept at once; a newcomer past it evicts the one heard longest ago. It
- * bounds memory, each saved file and each listing, whatever the network sends.
+ * The most environments kept at once. Once full, newcomers are refused until an entry lapses:
+ * evicting live entries would let a flood push every real machine out.
  */
 export const MESH_DISCOVERED_MAX_ENTRIES = 64;
+/** The most entries one source address may hold, so one sender cannot fill the list. */
+export const MESH_DISCOVERED_MAX_PER_SOURCE = 4;
 /** A newcomer is saved at once unless the file was written this recently; the sweep saves it. */
 export const MESH_DISCOVERED_SAVE_SPACING = Duration.seconds(5);
 
@@ -51,6 +54,8 @@ export const DISCOVERY_OFF_MESSAGE =
 export const DiscoveredEntry = Schema.Struct({
   ...DiscoveredEnvironment.fields,
   identityKey: Schema.String,
+  /** The address the announcement came from, for the per-source cap. */
+  source: Schema.String,
 });
 export type DiscoveredEntry = typeof DiscoveredEntry.Type;
 
@@ -59,7 +64,7 @@ export type DiscoveredEntry = typeof DiscoveredEntry.Type;
  * server. Only presence is stored here; nothing in it is trusted or used to authorise anything.
  */
 const DiscoveredFile = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(2),
   environments: Schema.Array(DiscoveredEntry),
 });
 // Through the JSON codec, so times are stored as ISO strings.
@@ -82,7 +87,7 @@ export const writeDiscoveredFile = Effect.fn("MeshDiscovery.writeFile")(function
   entries: ReadonlyArray<DiscoveredEntry>,
 ) {
   const filePath = yield* discoveredFilePath(stateDir);
-  const contents = yield* encodeFile({ version: 1, environments: entries });
+  const contents = yield* encodeFile({ version: 2, environments: entries });
   yield* writeFileStringAtomically({ filePath, contents: `${contents}\n` });
 });
 
@@ -125,35 +130,32 @@ const presentAt = (entries: ReadonlyArray<DiscoveredEntry>, now: DateTime.Utc) =
   );
 
 /**
- * `entries` with `entry` added or refreshed, holding at most `MESH_DISCOVERED_MAX_ENTRIES`: a
- * newcomer past the cap evicts the entry heard longest ago.
+ * `entries` with `entry` added or refreshed. A known entry is always refreshed. A newcomer is
+ * admitted only while the list and its source have room among entries still present at `now`;
+ * lapsed entries make room, live ones are never evicted.
  */
 export const admitEntry = (
   entries: ReadonlyMap<string, DiscoveredEntry>,
   key: string,
   entry: DiscoveredEntry,
-) => {
-  const next = new Map(entries);
-  next.set(key, entry);
-  while (next.size > MESH_DISCOVERED_MAX_ENTRIES) {
-    let oldest: [string, DiscoveredEntry] | undefined;
-    for (const candidate of next) {
-      if (
-        oldest === undefined ||
-        DateTime.isLessThan(candidate[1].lastSeenAt, oldest[1].lastSeenAt)
-      ) {
-        oldest = candidate;
-      }
-    }
-    next.delete(oldest![0]);
+  now: DateTime.Utc,
+): ReadonlyMap<string, DiscoveredEntry> => {
+  if (entries.has(key)) return new Map(entries).set(key, entry);
+  const live = new Map(
+    [...entries].filter(([, candidate]) => presentAt([candidate], now).length > 0),
+  );
+  const fromSource = [...live.values()].filter((candidate) => candidate.source === entry.source);
+  if (
+    live.size >= MESH_DISCOVERED_MAX_ENTRIES ||
+    fromSource.length >= MESH_DISCOVERED_MAX_PER_SOURCE
+  ) {
+    return entries;
   }
-  return next;
+  return live.set(key, entry);
 };
 
-// C0, DEL and C1. The schema refuses them; printing guards anything that reached the file else.
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/gu;
 /** Text from the network as a terminal may print it: control characters become U+FFFD. */
-export const printable = (text: string) => text.replace(CONTROL_CHARACTERS, "\ufffd");
+export const printable = printableText;
 
 /** The untrusted list as `t3 environment` prints it, every network-supplied string printable. */
 export const formatDiscovered = (environments: ReadonlyArray<DiscoveredEnvironment>) =>
@@ -165,7 +167,7 @@ export const formatDiscovered = (environments: ReadonlyArray<DiscoveredEnvironme
         `${printable(environment.label)} (${id})`,
         `  fingerprint ${printable(environment.fingerprint)}, last heard ${DateTime.formatIso(environment.lastSeenAt)}`,
         `  ${environment.urls.length === 0 ? "announced no address" : urls}`,
-        `  Compare with \`t3 environment discovered\` there, then: t3 environment trust ${id} --fingerprint ${printable(environment.fingerprint)} --pairing-code <code from there>`,
+        "  Listed only: trusting it waits for the encrypted mesh channel.",
       ].join("\n");
     })
     .join("\n\n");
@@ -180,12 +182,11 @@ export const toDiscoveredEnvironment = (entry: DiscoveredEntry): DiscoveredEnvir
 });
 
 /**
- * Trusts a discovered environment by linking it with a pairing code from it, through the addresses
- * it announced. The code goes only to an address whose server signs a fresh nonce with the
- * approved key, so one that copied another's announcement or descriptor never gets it.
+ * Trusting a discovered environment: refused while discovery is off, for an entry not present at
+ * that fingerprint, and otherwise with `needs_encrypted_channel` until the mesh channel lands.
+ * Linking with `expectedFingerprint` is what it will use, proof of the identity first.
  */
 export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
-  links: PeerLinks.PeerLinks["Service"],
   discovery: { readonly active: boolean; readonly entries: ReadonlyArray<DiscoveredEntry> },
   input: PeerLinkTrustDiscoveredInput,
 ) {
@@ -208,20 +209,10 @@ export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
       message: `No environment ${input.environmentId} with fingerprint ${input.fingerprint} has been discovered here.`,
     });
   }
-  const [url, ...alternateUrls] = entry.urls;
-  if (url === undefined) {
-    return yield* new PeerLinkError({
-      reason: "unreachable",
-      message: `${entry.label} announced no address this environment can link at.`,
-    });
-  }
-  return yield* links.link({
-    url,
-    alternateUrls,
-    pairingCode: input.pairingCode,
-    access: input.access,
-    expectedEnvironmentId: entry.environmentId,
-    expectedLabel: entry.label.trim().length > 0 ? entry.label.trim() : entry.environmentId,
-    expectedFingerprint: entry.fingerprint,
+  // Discovery announces plain-http addresses on the local network, and no pairing code is sent
+  // over plain http there. Trust opens once the encrypted mesh channel carries the link.
+  return yield* new PeerLinkError({
+    reason: "needs_encrypted_channel",
+    message: `${printable(entry.label)} is listed, but trusting a discovered machine needs the encrypted mesh channel, which this version does not have yet. Link it with \`t3 environment link\` at an https address meanwhile.`,
   });
 });

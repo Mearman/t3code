@@ -37,7 +37,8 @@ export interface MeshDiscoveryHandlers {
 
 export interface MeshDiscoverySession {
   /**
-   * Sends on every interface the datagram `build` makes for it, so each network hears only what belongs on it. An interface it returns undefined for gets nothing.
+   * Sends on every interface the datagram `build` makes for it, so each network hears only what
+   * belongs on it. An interface it returns undefined for gets nothing.
    */
   readonly broadcast: (
     build: (via: MeshInterface) => Uint8Array | undefined,
@@ -45,7 +46,9 @@ export interface MeshDiscoverySession {
 }
 
 /**
- * Datagrams between machines on the networks this one is on, bound only while a session's scope is open. Nothing received is trusted: the discovery service verifies every statement and grants nothing on one.
+ * Datagrams between machines on the networks this one is on, bound only while a session's scope is
+ * open. Nothing received is trusted: the discovery service verifies every statement and grants
+ * nothing on one.
  */
 export class MeshDiscoveryTransport extends Context.Service<
   MeshDiscoveryTransport,
@@ -85,7 +88,9 @@ export const onSameSubnet = (a: string, b: string, netmask: string) => {
 const isLinkLocal = (address: string) => address.startsWith("169.254.");
 
 /**
- * Whether a datagram from `source` may be read: from a private, link-local or loopback address on the subnet of one of this machine's interfaces. Anything else, such as a unicast datagram to a public interface of a cloud host, is dropped unread.
+ * Whether a datagram from `source` may be read: from a private, link-local or loopback address on
+ * the subnet of one of this machine's interfaces. Anything else, such as a unicast datagram to a
+ * public interface of a cloud host, is dropped unread.
  */
 export const acceptsDiscoverySource = (source: string, interfaces: ReadonlyArray<MeshInterface>) =>
   (isPrivateNetworkAddress(source) || isLinkLocal(source)) &&
@@ -167,44 +172,48 @@ export const layerUdp = (options: UdpOptions = {}) =>
         handlers: MeshDiscoveryHandlers,
       ) {
         const inbox = yield* Queue.sliding<{ bytes: Uint8Array; source: string }>(RECEIVE_BUFFER);
-        // Every interface address, the internal ones included: the source filter reads them.
-        const known = yield* Ref.make<ReadonlyArray<MeshInterface>>([]);
+        // Every interface address, internal ones included. Read in the socket callback, so a
+        // datagram from elsewhere is dropped before it can take a slot in the inbox.
+        let known: ReadonlyArray<MeshInterface> = [];
         const receiver = yield* Effect.acquireRelease(
-          bindReceiver((bytes, source) => Queue.offerUnsafe(inbox, { bytes, source })),
+          bindReceiver((bytes, source) => {
+            if (acceptsDiscoverySource(source, known)) Queue.offerUnsafe(inbox, { bytes, source });
+          }),
           closeQuietly,
         );
+        // Keyed on address and netmask, so a changed netmask replaces the sender and its subnet.
         const senders = yield* Ref.make(
           new Map<string, { readonly socket: NodeDgram.Socket; readonly via: MeshInterface }>(),
         );
-        // What the last sync was asked to join, failures included, so a join that failed is retried when the interfaces change and not on every poll.
+        // What the last sync was asked to join, failures included, so a failed join is retried
+        // when the interfaces change and not on every poll.
         const attempted = yield* Ref.make("");
+        const keyOf = (entry: MeshInterface) => `${entry.address}/${entry.netmask}`;
 
         const sync = Effect.gen(function* () {
           const all = realInterfaces(readInterfaces(), platform);
-          yield* Ref.set(known, all);
+          known = all;
           const wanted = all.filter((entry) => !entry.internal);
-          const signature = wanted
-            .map((entry) => `${entry.address}/${entry.netmask}`)
-            .toSorted()
-            .join();
+          const signature = wanted.map(keyOf).toSorted().join();
           if (signature === (yield* Ref.getAndSet(attempted, signature))) return;
           const current = yield* Ref.get(senders);
+          const wantedKeys = new Set(wanted.map(keyOf));
           const next = new Map<string, { socket: NodeDgram.Socket; via: MeshInterface }>();
-          for (const [address, sender] of current) {
-            if (wanted.some((entry) => entry.address === address)) {
-              next.set(address, sender);
+          for (const [key, sender] of current) {
+            if (wantedKeys.has(key)) {
+              next.set(key, sender);
               continue;
             }
             yield* Effect.sync(() => {
               try {
-                receiver.dropMembership(group, address);
+                receiver.dropMembership(group, sender.via.address);
               } catch {
                 // The interface is already gone, and its membership with it.
               }
             });
             yield* closeQuietly(sender.socket);
           }
-          for (const entry of wanted.filter((candidate) => !current.has(candidate.address))) {
+          for (const entry of wanted.filter((candidate) => !current.has(keyOf(candidate)))) {
             const joined = yield* Effect.try({
               try: () => receiver.addMembership(group, entry.address),
               catch: (cause) => new MeshDiscoveryBindError({ port, cause }),
@@ -217,14 +226,14 @@ export const layerUdp = (options: UdpOptions = {}) =>
               if (Option.isSome(sender)) yield* closeQuietly(sender.value);
               continue;
             }
-            next.set(entry.address, {
+            next.set(keyOf(entry), {
               socket: sender.value,
               via: { address: entry.address, netmask: entry.netmask },
             });
           }
           yield* Ref.set(senders, next);
           const changed =
-            next.size !== current.size || [...next.keys()].some((address) => !current.has(address));
+            next.size !== current.size || [...next.keys()].some((key) => !current.has(key));
           if (changed) yield* handlers.onNetworkChange;
         });
 
@@ -238,15 +247,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
           ),
         );
         yield* Stream.fromQueue(inbox).pipe(
-          Stream.runForEach(({ bytes, source }) =>
-            Ref.get(known).pipe(
-              Effect.flatMap((interfaces) =>
-                acceptsDiscoverySource(source, interfaces)
-                  ? handlers.onDatagram(bytes, source)
-                  : Effect.void,
-              ),
-            ),
-          ),
+          Stream.runForEach(({ bytes, source }) => handlers.onDatagram(bytes, source)),
           Effect.forkScoped,
         );
 
