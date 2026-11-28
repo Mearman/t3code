@@ -8,9 +8,12 @@ import {
   generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
   meshIdentityFingerprintMatches,
+  MESH_PRESENCE_MAX_LIFETIME_SECONDS,
   signMeshInitiatorHello,
+  signMeshPresence,
   signMeshStaticKeyCertificate,
   verifyMeshInitiatorHello,
+  verifyMeshPresence,
   verifyMeshStaticKeyCertificate,
 } from "./identity.ts";
 import { failureOf } from "./errors.testkit.ts";
@@ -293,5 +296,105 @@ describe("mesh identity fingerprint", () => {
         (candidate) => meshIdentityFingerprintMatches(key, candidate),
       ),
     ).toEqual([false, false, false]);
+  });
+});
+
+describe("mesh presence", () => {
+  const issuedAt = 1_900_000_000;
+  const present = () => {
+    const identity = generateMeshIdentityKeyPair();
+    const presence = signMeshPresence({
+      identityPrivateKey: identity.privateKey,
+      environmentId,
+      label: "Studio Mac",
+      urls: ["https://studio.example.test"],
+      issuedAt,
+      notAfter: issuedAt + 90,
+    });
+    return { identity, presence };
+  };
+
+  it("verifies after a JSON round trip and names the signer's fingerprint", () => {
+    const { identity, presence } = present();
+    const received: unknown = JSON.parse(JSON.stringify(presence));
+    expect(verifyMeshPresence(received, issuedAt + 1)).toEqual({
+      ok: true,
+      environmentId,
+      label: "Studio Mac",
+      identityPublicKey: identity.publicKey,
+      fingerprint: meshIdentityFingerprint(identity.publicKey),
+      urls: ["https://studio.example.test"],
+      notAfter: issuedAt + 90,
+    });
+  });
+
+  it("rejects a statement whose name, addresses or environment were changed after signing", () => {
+    const { presence } = present();
+    for (const tampered of [
+      { ...presence, label: "Someone Else" },
+      { ...presence, urls: ["https://attacker.example.test"] },
+      { ...presence, environmentId: otherEnvironmentId },
+      { ...presence, notAfter: presence.notAfter + 1 },
+    ]) {
+      expect(verifyMeshPresence(tampered, issuedAt + 1)).toEqual({
+        ok: false,
+        reason: "invalid_signature",
+      });
+    }
+  });
+
+  it("rejects another key claiming a statement, so no machine can wear another's fingerprint", () => {
+    const { presence } = present();
+    const imposter = generateMeshIdentityKeyPair();
+    expect(
+      verifyMeshPresence(
+        { ...presence, identityKey: Base64Url.encode(imposter.publicKey) },
+        issuedAt + 1,
+      ),
+    ).toEqual({ ok: false, reason: "invalid_signature" });
+  });
+
+  it("refuses a statement once it expires, before it is issued, or with a long lifetime", () => {
+    const { presence } = present();
+    expect(verifyMeshPresence(presence, presence.notAfter)).toEqual({
+      ok: false,
+      reason: "expired",
+    });
+    expect(verifyMeshPresence(presence, issuedAt - 61)).toEqual({
+      ok: false,
+      reason: "not_yet_valid",
+    });
+    const identity = generateMeshIdentityKeyPair();
+    expect(() =>
+      signMeshPresence({
+        identityPrivateKey: identity.privateKey,
+        environmentId,
+        label: "Long",
+        urls: [],
+        issuedAt,
+        notAfter: issuedAt + MESH_PRESENCE_MAX_LIFETIME_SECONDS + 1,
+      }),
+    ).toThrow();
+    expect(
+      verifyMeshPresence(
+        { ...presence, notAfter: issuedAt + MESH_PRESENCE_MAX_LIFETIME_SECONDS + 1 },
+        issuedAt + 1,
+      ),
+    ).toEqual({ ok: false, reason: "malformed" });
+  });
+
+  it("rejects a non-canonical key spelling and a malformed statement", () => {
+    const { presence } = present();
+    expect(
+      verifyMeshPresence({ ...presence, identityKey: respell(presence.identityKey) }, issuedAt + 1),
+    ).toEqual({ ok: false, reason: "malformed" });
+    expect(verifyMeshPresence({ environmentId }, issuedAt + 1)).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(verifyMeshPresence(presence, Number.NaN)).toEqual({
+      ok: false,
+      reason: "invalid_input",
+    });
   });
 });
