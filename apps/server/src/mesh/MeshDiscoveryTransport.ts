@@ -122,7 +122,9 @@ export const layerUdp = Layer.effect(
     if (Result.isFailure(bound)) {
       yield* Effect.logError("Mesh discovery is off on this machine", bound.failure);
       return MeshDiscoveryTransport.of({
-        broadcast: () => Effect.void,
+        broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* () {
+          yield* Effect.logDebug("Mesh discovery is off; nothing was sent");
+        }),
         received: Stream.empty,
         networkChanged: Stream.empty,
       });
@@ -150,9 +152,10 @@ export const layerUdp = Layer.effect(
         yield* closeQuietly(socket);
       }
       for (const address of addresses.filter((candidate) => !current.has(candidate))) {
-        const joined = yield* Effect.try(() =>
-          receiver.addMembership(MESH_DISCOVERY_MULTICAST_GROUP, address),
-        ).pipe(Effect.result);
+        const joined = yield* Effect.try({
+          try: () => receiver.addMembership(MESH_DISCOVERY_MULTICAST_GROUP, address),
+          catch: (cause) => new MeshDiscoveryBindError({ port: MESH_DISCOVERY_PORT, cause }),
+        }).pipe(Effect.result);
         const sender = yield* openSender(address).pipe(Effect.option);
         if (Result.isFailure(joined) || Option.isNone(sender)) {
           yield* Effect.logWarning("Mesh discovery could not use an interface", { address });
@@ -183,15 +186,13 @@ export const layerUdp = Layer.effect(
       });
 
     return MeshDiscoveryTransport.of({
-      broadcast: (bytes) =>
-        Ref.get(senders).pipe(
-          Effect.flatMap((open) =>
-            Effect.forEach(open.values(), (socket) => sendOn(socket, bytes), {
-              concurrency: "unbounded",
-              discard: true,
-            }),
-          ),
-        ),
+      broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* (bytes) {
+        const open = yield* Ref.get(senders);
+        yield* Effect.forEach(open.values(), (socket) => sendOn(socket, bytes), {
+          concurrency: "unbounded",
+          discard: true,
+        });
+      }),
       received: Stream.fromQueue(inbox),
       networkChanged: Stream.fromPubSub(changes),
     });
@@ -210,7 +211,9 @@ export const makeMemoryBus = Effect.gen(function* () {
     Effect.gen(function* () {
       const subscription = yield* PubSub.subscribe(datagrams);
       return MeshDiscoveryTransport.of({
-        broadcast: (bytes) => PubSub.publish(datagrams, bytes).pipe(Effect.asVoid),
+        broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* (bytes) {
+          yield* PubSub.publish(datagrams, bytes);
+        }),
         received: Stream.fromSubscription(subscription),
         networkChanged: Stream.fromPubSub(changes),
       });

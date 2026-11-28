@@ -67,7 +67,7 @@ export const readDiscoveredFile = Effect.fn("MeshDiscovery.readFile")(function* 
   const fs = yield* FileSystem.FileSystem;
   const filePath = yield* discoveredFilePath(stateDir);
   const text = yield* fs.readFileString(filePath).pipe(
-    Effect.map(Option.some),
+    Effect.asSome,
     Effect.catchIf(
       (error) => error.reason._tag === "NotFound",
       () => Effect.succeed(Option.none<string>()),
