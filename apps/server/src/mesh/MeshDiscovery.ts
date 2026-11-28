@@ -205,8 +205,9 @@ const make = Effect.gen(function* () {
       const listed = yield* listedDiscovered(links, yield* entries, yield* DateTime.now);
       return listed.map(toDiscoveredEnvironment);
     }),
-    trust: (input) =>
-      entries.pipe(Effect.flatMap((current) => trustDiscovered(links, current, input))),
+    trust: Effect.fn("MeshDiscovery.trust")(function* (input) {
+      return yield* trustDiscovered(links, yield* entries, input);
+    }),
     subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
   });
 });
