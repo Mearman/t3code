@@ -4,11 +4,12 @@ import * as Schema from "effect/Schema";
 import type { MeshPresence } from "./identity.ts";
 
 /**
- * Where machines on one network announce themselves: an IPv4 Local Scope group (RFC 2365), so
- * routers keep it on the site, and a port of its own, so it never contends with a system mDNS
- * responder on 5353.
+ * Where machines on one network announce themselves: an IPv4 Local Scope group (RFC 2365) and an
+ * IPv6 link-local group (ff02, so no router forwards it), both on a port of its own that never
+ * contends with a system mDNS responder on 5353.
  */
 export const MESH_DISCOVERY_MULTICAST_GROUP = "239.255.84.51";
+export const MESH_DISCOVERY_MULTICAST_GROUP_IPV6 = "ff02::5433";
 export const MESH_DISCOVERY_PORT = 41763;
 /** One datagram that fits an Ethernet frame unfragmented, with room for IP and UDP headers. */
 export const MESH_DISCOVERY_MAX_PACKET_BYTES = 1400;
