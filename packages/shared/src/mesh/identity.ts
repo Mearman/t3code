@@ -1,11 +1,21 @@
 import { ed25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha2";
-import { EnvironmentId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MeshAnnouncedLabel,
+  MeshAnnouncedUrls,
+  MESH_PRESENCE_MAX_LABEL_LENGTH,
+  MESH_PRESENCE_MAX_URL_LENGTH,
+  MESH_PRESENCE_MAX_URLS,
+} from "@t3tools/contracts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { MeshProtocolError } from "./errors.ts";
+import { presenceMessage, signedMessage, uint64 } from "./signedMessage.ts";
+
+export { MESH_PRESENCE_MAX_LABEL_LENGTH, MESH_PRESENCE_MAX_URL_LENGTH, MESH_PRESENCE_MAX_URLS };
 
 const PUBLIC_KEY_BYTES = 32;
 const SIGNATURE_BYTES = 64;
@@ -16,14 +26,12 @@ const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 // Each signed statement has its own context, so a signature for one never verifies as another.
 const CERTIFICATE_CONTEXT = "t3code-mesh/v1 static-key-certificate\u0000";
 const INITIATOR_HELLO_CONTEXT = "t3code-mesh/v1 initiator-hello\u0000";
-const PRESENCE_CONTEXT = "t3code-mesh/v1 presence\u0000";
+const IDENTITY_PROOF_CONTEXT = "t3code-mesh/v1 identity-proof\u0000";
+export const MESH_IDENTITY_PROOF_NONCE_BYTES = 32;
 /** A presence statement lives at most this long, so a replayed one goes stale quickly. */
 export const MESH_PRESENCE_MAX_LIFETIME_SECONDS = 300;
 // Clocks on one network disagree a little; a statement from slightly ahead still counts.
 const PRESENCE_CLOCK_SKEW_SECONDS = 60;
-export const MESH_PRESENCE_MAX_LABEL_LENGTH = 128;
-export const MESH_PRESENCE_MAX_URLS = 8;
-export const MESH_PRESENCE_MAX_URL_LENGTH = 256;
 
 export interface MeshIdentityKeyPair {
   readonly publicKey: Uint8Array;
@@ -68,33 +76,8 @@ const decodeInitiatorHello = Schema.decodeUnknownResult(MeshInitiatorHello);
 
 const utf8 = new TextEncoder();
 
-function message(context: string, environmentId: EnvironmentId, ...parts: Array<Uint8Array>) {
-  const id = utf8.encode(environmentId);
-  const head = utf8.encode(context);
-  const out = new Uint8Array(
-    head.length + 2 + id.length + parts.reduce((total, part) => total + part.length, 0),
-  );
-  out.set(head);
-  new DataView(out.buffer).setUint16(head.length, id.length);
-  out.set(id, head.length + 2);
-  let offset = head.length + 2 + id.length;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-}
-
-function uint64(value: number) {
-  const out = new Uint8Array(8);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, Math.floor(value / 2 ** 32));
-  view.setUint32(4, value % 2 ** 32);
-  return out;
-}
-
 function certificateMessage(environmentId: EnvironmentId, staticKey: Uint8Array, notAfter: number) {
-  return message(CERTIFICATE_CONTEXT, environmentId, staticKey, uint64(notAfter));
+  return signedMessage(CERTIFICATE_CONTEXT, environmentId, staticKey, uint64(notAfter));
 }
 
 function checkLength(bytes: Uint8Array, length: number, what: string) {
@@ -207,7 +190,7 @@ export function signMeshInitiatorHello(input: {
 }): MeshInitiatorHello {
   checkLength(input.handshakeHash, HANDSHAKE_HASH_BYTES, "A handshake hash");
   const signature = ed25519.sign(
-    message(INITIATOR_HELLO_CONTEXT, input.environmentId, input.handshakeHash),
+    signedMessage(INITIATOR_HELLO_CONTEXT, input.environmentId, input.handshakeHash),
     input.identityPrivateKey,
   );
   return { environmentId: input.environmentId, signature: Base64Url.encode(signature) };
@@ -245,7 +228,7 @@ export function verifyMeshInitiatorHello(
   if (identityPublicKey.length !== PUBLIC_KEY_BYTES) return { ok: false, reason: "invalid_input" };
   const valid = ed25519.verify(
     signature,
-    message(INITIATOR_HELLO_CONTEXT, environmentId, channel.handshakeHash),
+    signedMessage(INITIATOR_HELLO_CONTEXT, environmentId, channel.handshakeHash),
     identityPublicKey,
     { zip215: false },
   );
@@ -258,11 +241,10 @@ export function verifyMeshInitiatorHello(
  */
 const MeshPresence = Schema.Struct({
   environmentId: EnvironmentId,
-  label: Schema.String.check(Schema.isMaxLength(MESH_PRESENCE_MAX_LABEL_LENGTH)),
+  // The schemas the listing stores and serves, so a statement that verifies can be listed.
+  label: MeshAnnouncedLabel,
   identityKey: base64UrlOf(PUBLIC_KEY_BYTES),
-  urls: Schema.Array(
-    Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(MESH_PRESENCE_MAX_URL_LENGTH)),
-  ).check(Schema.isMaxLength(MESH_PRESENCE_MAX_URLS)),
+  urls: MeshAnnouncedUrls,
   /** Unix seconds when it was signed, and after which it is no longer valid. */
   issuedAt: Schema.Int.check(Schema.isGreaterThan(0)),
   notAfter: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -270,20 +252,6 @@ const MeshPresence = Schema.Struct({
 });
 export type MeshPresence = typeof MeshPresence.Type;
 const decodePresence = Schema.decodeUnknownResult(MeshPresence);
-
-function presenceMessage(
-  presence: Omit<MeshPresence, "identityKey" | "signature">,
-  identityPublicKey: Uint8Array,
-) {
-  return message(
-    PRESENCE_CONTEXT,
-    presence.environmentId,
-    identityPublicKey,
-    uint64(presence.issuedAt),
-    uint64(presence.notAfter),
-    utf8.encode(JSON.stringify([presence.label, presence.urls])),
-  );
-}
 
 export function signMeshPresence(input: {
   readonly identityPrivateKey: Uint8Array;
@@ -326,7 +294,7 @@ export function signMeshPresence(input: {
   if (Result.isFailure(decodePresence(presence))) {
     throw new MeshProtocolError({
       reason: "invalid_input",
-      detail: "A presence statement's label or addresses are over their limits.",
+      detail: "A presence statement's label or addresses are over their limits or not printable.",
     });
   }
   return presence;
@@ -397,6 +365,60 @@ export function verifyMeshPresence(
     urls: body.urls,
     notAfter: body.notAfter,
   };
+}
+
+/**
+ * A server's answer to a fresh nonce: its signature, with its mesh identity key, over the nonce,
+ * its environment and the address the caller reached it at. It shows the answering server holds
+ * the private key, which a copied public key in a descriptor does not.
+ */
+export function signMeshIdentityProof(input: {
+  readonly identityPrivateKey: Uint8Array;
+  readonly environmentId: EnvironmentId;
+  readonly nonce: Uint8Array;
+  readonly origin: string;
+}): string {
+  checkLength(input.nonce, MESH_IDENTITY_PROOF_NONCE_BYTES, "A nonce");
+  return Base64Url.encode(
+    ed25519.sign(
+      signedMessage(
+        IDENTITY_PROOF_CONTEXT,
+        input.environmentId,
+        input.nonce,
+        utf8.encode(input.origin),
+      ),
+      input.identityPrivateKey,
+    ),
+  );
+}
+
+/** Whether `signature` is the proof for this nonce, environment and address. Never throws. */
+export function verifyMeshIdentityProof(input: {
+  readonly identityPublicKey: Uint8Array;
+  readonly environmentId: EnvironmentId;
+  readonly nonce: Uint8Array;
+  readonly origin: string;
+  readonly signature: string;
+}): boolean {
+  const signature = canonicalBytes(input.signature, SIGNATURE_BYTES);
+  if (
+    signature === undefined ||
+    input.nonce.length !== MESH_IDENTITY_PROOF_NONCE_BYTES ||
+    input.identityPublicKey.length !== PUBLIC_KEY_BYTES
+  ) {
+    return false;
+  }
+  return ed25519.verify(
+    signature,
+    signedMessage(
+      IDENTITY_PROOF_CONTEXT,
+      input.environmentId,
+      input.nonce,
+      utf8.encode(input.origin),
+    ),
+    input.identityPublicKey,
+    { zip215: false },
+  );
 }
 
 function base32(bytes: Uint8Array) {

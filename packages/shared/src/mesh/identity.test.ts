@@ -9,15 +9,20 @@ import {
   meshIdentityFingerprint,
   meshIdentityFingerprintMatches,
   MESH_PRESENCE_MAX_LIFETIME_SECONDS,
+  MESH_IDENTITY_PROOF_NONCE_BYTES,
+  signMeshIdentityProof,
   signMeshInitiatorHello,
   signMeshPresence,
   signMeshStaticKeyCertificate,
+  verifyMeshIdentityProof,
   verifyMeshInitiatorHello,
   verifyMeshPresence,
   verifyMeshStaticKeyCertificate,
 } from "./identity.ts";
 import { failureOf } from "./errors.testkit.ts";
 import { generateNoiseKeyPair } from "./noise.ts";
+import { presenceMessage } from "./signedMessage.ts";
+import { ed25519 } from "@noble/curves/ed25519";
 
 const environmentId = EnvironmentId.make("env-mesh");
 const otherEnvironmentId = EnvironmentId.make("env-other");
@@ -396,5 +401,97 @@ describe("mesh presence", () => {
       ok: false,
       reason: "invalid_input",
     });
+  });
+});
+
+describe("mesh presence limits", () => {
+  const issuedAt = 1_900_000_000;
+  const identity = generateMeshIdentityKeyPair();
+  const presence = signMeshPresence({
+    identityPrivateKey: identity.privateKey,
+    environmentId,
+    label: "A",
+    urls: [],
+    issuedAt,
+    notAfter: issuedAt + 90,
+  });
+
+  it("accepts a statement from up to the clock skew ahead, and until its last second", () => {
+    expect(verifyMeshPresence(presence, issuedAt - 60).ok).toBe(true);
+    expect(verifyMeshPresence(presence, issuedAt + 89).ok).toBe(true);
+    expect(verifyMeshPresence(presence, issuedAt - 61)).toEqual({
+      ok: false,
+      reason: "not_yet_valid",
+    });
+  });
+
+  // Signed directly, as an attacker would: a correct signer refuses to make these.
+  const signedAnyway = (label: string, urls: ReadonlyArray<string>) => {
+    const body = { environmentId, label, urls, issuedAt, notAfter: issuedAt + 90 };
+    return {
+      ...body,
+      identityKey: Base64Url.encode(identity.publicKey),
+      signature: Base64Url.encode(
+        ed25519.sign(presenceMessage(body, identity.publicKey), identity.privateKey),
+      ),
+    };
+  };
+
+  it("rejects, though signed, a blank or padded address the listing could not store", () => {
+    for (const urls of [["   "], [" https://a.example.test"], ["https://a.example.test\n"]]) {
+      expect(verifyMeshPresence(signedAnyway("A", urls), issuedAt + 1)).toEqual({
+        ok: false,
+        reason: "malformed",
+      });
+    }
+    expect(verifyMeshPresence(signedAnyway("A", ["https://a.example.test"]), issuedAt + 1).ok).toBe(
+      true,
+    );
+  });
+
+  it("rejects, though signed, a name with control characters a terminal would act on", () => {
+    for (const label of ["A\u001b]52;c;eA==\u0007", "A\nfake entry", "A\u009b2J", "A\u007f"]) {
+      expect(verifyMeshPresence(signedAnyway(label, []), issuedAt + 1)).toEqual({
+        ok: false,
+        reason: "malformed",
+      });
+    }
+    expect(() =>
+      signMeshPresence({
+        identityPrivateKey: identity.privateKey,
+        environmentId,
+        label: "A\u001b[2J",
+        urls: [],
+        issuedAt,
+        notAfter: issuedAt + 90,
+      }),
+    ).toThrow();
+  });
+});
+
+describe("mesh identity proof", () => {
+  const identity = generateMeshIdentityKeyPair();
+  const nonce = new Uint8Array(MESH_IDENTITY_PROOF_NONCE_BYTES).fill(7);
+  const origin = "http://192.168.1.20:3773";
+  const signature = signMeshIdentityProof({
+    identityPrivateKey: identity.privateKey,
+    environmentId,
+    nonce,
+    origin,
+  });
+  const expected = { identityPublicKey: identity.publicKey, environmentId, nonce, origin };
+
+  it("verifies only for the key, environment, nonce and address it was made for", () => {
+    expect(verifyMeshIdentityProof({ ...expected, signature })).toBe(true);
+    for (const changed of [
+      { identityPublicKey: generateMeshIdentityKeyPair().publicKey },
+      { environmentId: otherEnvironmentId },
+      { nonce: new Uint8Array(MESH_IDENTITY_PROOF_NONCE_BYTES).fill(8) },
+      { origin: "http://192.168.1.21:3773" },
+      { signature: respell(signature) },
+      { signature: "" },
+    ]) {
+      expect(verifyMeshIdentityProof({ ...expected, signature, ...changed })).toBe(false);
+    }
   });
 });

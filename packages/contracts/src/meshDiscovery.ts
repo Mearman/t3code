@@ -3,6 +3,37 @@ import * as Schema from "effect/Schema";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
+export const MESH_PRESENCE_MAX_LABEL_LENGTH = 128;
+export const MESH_PRESENCE_MAX_URLS = 8;
+export const MESH_PRESENCE_MAX_URL_LENGTH = 256;
+
+// C0, DEL and C1: a terminal or log reading them could be made to show or do something else.
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
+const hasNoControlCharacters = Schema.makeFilter((text: string) =>
+  CONTROL_CHARACTERS.test(text) ? "must not contain control characters" : undefined,
+);
+
+/**
+ * A name a machine announced, as signed and as stored: the one schema both use, so whatever
+ * verifies can be stored and listed.
+ */
+export const MeshAnnouncedLabel = Schema.String.check(
+  Schema.isMaxLength(MESH_PRESENCE_MAX_LABEL_LENGTH),
+  hasNoControlCharacters,
+);
+
+/** An address a machine announced: non-blank, already trimmed, so decoding never changes it. */
+export const MeshAnnouncedUrl = Schema.String.check(
+  Schema.isNonEmpty(),
+  Schema.isMaxLength(MESH_PRESENCE_MAX_URL_LENGTH),
+  Schema.isPattern(/^\S(?:.*\S)?$/su),
+  hasNoControlCharacters,
+);
+
+export const MeshAnnouncedUrls = Schema.Array(MeshAnnouncedUrl).check(
+  Schema.isMaxLength(MESH_PRESENCE_MAX_URLS),
+);
+
 /**
  * Another environment this one heard announce itself on a network they share. It is not trusted:
  * nothing here reaches it, and it reaches nothing here, until the user links it with a pairing code
@@ -11,10 +42,10 @@ import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
  */
 export const DiscoveredEnvironment = Schema.Struct({
   environmentId: EnvironmentId,
-  label: Schema.String,
+  label: MeshAnnouncedLabel,
   fingerprint: TrimmedNonEmptyString,
   /** Addresses it says it serves at, as it announced them. */
-  urls: Schema.Array(TrimmedNonEmptyString),
+  urls: MeshAnnouncedUrls,
   firstSeenAt: Schema.DateTimeUtc,
   lastSeenAt: Schema.DateTimeUtc,
 });
@@ -24,8 +55,8 @@ export type DiscoveredEnvironment = typeof DiscoveredEnvironment.Type;
 export const PeerLinkTrustDiscoveredInput = Schema.Struct({
   environmentId: EnvironmentId,
   /**
-   * The fingerprint the user approved. Linking refuses an environment that answers with another
-   * identity, so what the user compared is what gets linked.
+   * The fingerprint the user approved. No pairing code is sent until the answering server proves
+   * it holds the private half of the announced key with that fingerprint.
    */
   fingerprint: TrimmedNonEmptyString,
   /** A pairing code from that environment (`t3 pair` there, or its Connections settings). */
@@ -33,3 +64,26 @@ export const PeerLinkTrustDiscoveredInput = Schema.Struct({
   access: AuthMcpClientAccess,
 });
 export type PeerLinkTrustDiscoveredInput = typeof PeerLinkTrustDiscoveredInput.Type;
+
+/**
+ * A linking environment asks the one it is about to send a pairing code to for proof that it
+ * holds the private half of its announced mesh identity key.
+ */
+export const MESH_IDENTITY_PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
+
+export const MeshIdentityProofRequest = Schema.Struct({
+  /** 32 fresh random bytes, base64url. */
+  nonce: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u)),
+  /** The address the caller reached this server at, which the signature covers. */
+  origin: Schema.String.check(
+    Schema.isNonEmpty(),
+    Schema.isMaxLength(MESH_PRESENCE_MAX_URL_LENGTH),
+  ),
+});
+export type MeshIdentityProofRequest = typeof MeshIdentityProofRequest.Type;
+
+export const MeshIdentityProof = Schema.Struct({
+  environmentId: EnvironmentId,
+  signature: TrimmedNonEmptyString,
+});
+export type MeshIdentityProof = typeof MeshIdentityProof.Type;
