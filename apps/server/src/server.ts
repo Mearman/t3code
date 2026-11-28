@@ -1053,7 +1053,7 @@ const layerMakeRoutes = Layer.mergeAll(
       PeerThreadRelay.layer,
       PeerClientPairing.layer,
       // Announces this environment and lists the ones it hears, untrusted until linked.
-      MeshDiscovery.layer.pipe(Layer.provide(MeshDiscoveryTransport.layerUdp)),
+      MeshDiscovery.layer.pipe(Layer.provide(MeshDiscoveryTransport.layerUdp())),
     ).pipe(Layer.provideMerge(PeerMcpClient.layer), Layer.provideMerge(PeerLinks.layer)),
   ),
   Layer.provide(

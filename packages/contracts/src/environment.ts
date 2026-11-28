@@ -244,7 +244,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   meshIdentityKey: ForwardCompatibleOptional(TrimmedNonEmptyString),
   /**
-   * Announces itself on shared networks and serves `peerLinks.discovered` and `trustDiscovered`.
+   * Can discover: honours `meshDiscoveryEnabled` and serves `peerLinks.discovered` and
+   * `trustDiscovered`. Whether it is on is that setting, so a client can offer the switch.
    */
   meshDiscovery: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
