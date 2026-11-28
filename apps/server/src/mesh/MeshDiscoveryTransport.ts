@@ -34,7 +34,7 @@ export interface MeshInterface extends MeshNetwork {
   /** IPv6: the interface name that scopes its link-local addresses (the zone). */
   readonly zone?: string;
   /** IPv6: the interface index, which is the zone on Windows. */
-  readonly scopeId?: number;
+  readonly scopeId?: number | undefined;
   /**
    * Every network the interface is on, when that is more than `address` and `netmask`: an IPv6
    * interface has one link-local address and any number of unique-local and global ones.
@@ -311,7 +311,8 @@ export const layerUdp = (options: UdpOptions = {}) =>
       };
       const pollInterval = options.pollInterval ?? Duration.seconds(10);
       const readInterfaces = options.networkInterfaces ?? NodeOS.networkInterfaces;
-      const createSocket = options.createSocket ?? NodeDgram.createSocket;
+      const createSocket: NonNullable<UdpOptions["createSocket"]> =
+        options.createSocket ?? NodeDgram.createSocket;
 
       const bindReceiver = (family: Family, onMessage: (bytes: Uint8Array, source: string) => void) =>
         Effect.callback<DatagramSocket, MeshDiscoveryBindError>((resume) => {
@@ -365,13 +366,13 @@ export const layerUdp = (options: UdpOptions = {}) =>
         };
         const ipv6 = yield* Effect.acquireRelease(
           bindReceiver("udp6", accept).pipe(
-            Effect.map(Option.some),
-            Effect.catch((error) =>
-              IPV6_UNAVAILABLE.has(`${errorCode(error.cause)}`)
-                ? Effect.logInfo("Mesh discovery found no IPv6 on this host").pipe(
-                    Effect.as(Option.none<DatagramSocket>()),
-                  )
-                : Effect.fail(error),
+            Effect.asSome,
+            Effect.catchIf(
+              (error) => IPV6_UNAVAILABLE.has(`${errorCode(error.cause)}`),
+              () =>
+                Effect.logInfo("Mesh discovery found no IPv6 on this host").pipe(
+                  Effect.as(Option.none<DatagramSocket>()),
+                ),
             ),
           ),
           (socket) => (Option.isSome(socket) ? closeQuietly(socket.value) : Effect.void),
