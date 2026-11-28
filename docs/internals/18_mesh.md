@@ -21,13 +21,17 @@ so a signature for one never verifies as another.
 - **LAN multicast, no external service.** Each server sends a signed presence statement to an IPv4
   Local Scope group (RFC 2365) and to an IPv6 link-local group (`ff02`) on its own UDP port, with
   TTL and hop limit 1, on every real interface (no container bridge, no peer-to-peer radio link such
-  as `awdl`, and for IPv6 no tunnel), at a fixed interval and at once when its interfaces change.
-  The two families have their own sockets, so a network with no IPv4 is discovered over IPv6 and the
-  reverse. IPv6 is joined once per interface by scope (the interface name, or its index on Windows,
-  where the socket layer reads a name as scope zero) and sent from that interface's link-local
-  address, never one per address, since several senders on one link would each replace the last
-  announcement heard. On start it first sends a query, which others answer (at most once per
-  spacing) so it fills its list without waiting an interval.
+  as `awdl`, and no tunnel's IPv6 addresses), at a fixed interval and at once when its interfaces
+  change. The two families have their own sockets, so a network with no IPv4 is discovered over IPv6
+  and the reverse. IPv6 is joined once per interface by scope (the interface name, or its index on
+  Windows, where the socket layer reads a name as scope zero) and sent from that interface's
+  link-local address, never one per address, since several senders on one link would each replace
+  the last announcement heard; IPv4 likewise has one sender per interface, from its first address. A
+  tunnel is any interface with no hardware address or a tunnel name (`utun`, `tun`, `tailscale`,
+  `wg` and the like), on every platform: it has no link, so IPv6 on it takes no sender, join or
+  source zone. Its IPv4 addresses are kept, as before: a tailnet is one more set of addresses, and
+  discovery announces on it only what it holds. On start it first sends a query, which others answer
+  (at most once per spacing) so it fills its list without waiting an interval.
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
