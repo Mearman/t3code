@@ -16,6 +16,14 @@ const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 // Each signed statement has its own context, so a signature for one never verifies as another.
 const CERTIFICATE_CONTEXT = "t3code-mesh/v1 static-key-certificate\u0000";
 const INITIATOR_HELLO_CONTEXT = "t3code-mesh/v1 initiator-hello\u0000";
+const PRESENCE_CONTEXT = "t3code-mesh/v1 presence\u0000";
+/** A presence statement lives at most this long, so a replayed one goes stale quickly. */
+export const MESH_PRESENCE_MAX_LIFETIME_SECONDS = 300;
+// Clocks on one network disagree a little; a statement from slightly ahead still counts.
+const PRESENCE_CLOCK_SKEW_SECONDS = 60;
+export const MESH_PRESENCE_MAX_LABEL_LENGTH = 128;
+export const MESH_PRESENCE_MAX_URLS = 8;
+export const MESH_PRESENCE_MAX_URL_LENGTH = 256;
 
 export interface MeshIdentityKeyPair {
   readonly publicKey: Uint8Array;
@@ -25,6 +33,12 @@ export interface MeshIdentityKeyPair {
 /** An Ed25519 key that names one environment on the mesh, separate from its relay key. */
 export function generateMeshIdentityKeyPair(): MeshIdentityKeyPair {
   const privateKey = ed25519.utils.randomPrivateKey();
+  return { publicKey: ed25519.getPublicKey(privateKey), privateKey };
+}
+
+/** The key pair for a stored identity private key, which must be 32 bytes. */
+export function meshIdentityKeyPairFromPrivateKey(privateKey: Uint8Array): MeshIdentityKeyPair {
+  checkLength(privateKey, PUBLIC_KEY_BYTES, "An Ed25519 private key");
   return { publicKey: ed25519.getPublicKey(privateKey), privateKey };
 }
 
@@ -98,6 +112,11 @@ function canonicalBytes(text: string, length: number): Uint8Array | undefined {
   if (Result.isFailure(decoded)) return undefined;
   const bytes = decoded.success;
   return bytes.length === length && Base64Url.encode(bytes) === text ? bytes : undefined;
+}
+
+/** An identity key as a descriptor or presence statement spells it, if it is one. */
+export function decodeMeshIdentityKey(text: string): Uint8Array | undefined {
+  return canonicalBytes(text, PUBLIC_KEY_BYTES);
 }
 
 export function signMeshStaticKeyCertificate(input: {
@@ -231,6 +250,140 @@ export function verifyMeshInitiatorHello(
     { zip215: false },
   );
   return valid ? { ok: true, environmentId } : { ok: false, reason: "invalid_signature" };
+}
+
+/**
+ * An environment's signed statement that it is present: its name, identity key and the
+ * addresses it serves at. It proves only that the sender holds that key; it grants nothing.
+ */
+const MeshPresence = Schema.Struct({
+  environmentId: EnvironmentId,
+  label: Schema.String.check(Schema.isMaxLength(MESH_PRESENCE_MAX_LABEL_LENGTH)),
+  identityKey: base64UrlOf(PUBLIC_KEY_BYTES),
+  urls: Schema.Array(
+    Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(MESH_PRESENCE_MAX_URL_LENGTH)),
+  ).check(Schema.isMaxLength(MESH_PRESENCE_MAX_URLS)),
+  /** Unix seconds when it was signed, and after which it is no longer valid. */
+  issuedAt: Schema.Int.check(Schema.isGreaterThan(0)),
+  notAfter: Schema.Int.check(Schema.isGreaterThan(0)),
+  signature: base64UrlOf(SIGNATURE_BYTES),
+});
+export type MeshPresence = typeof MeshPresence.Type;
+const decodePresence = Schema.decodeUnknownResult(MeshPresence);
+
+function presenceMessage(
+  presence: Omit<MeshPresence, "identityKey" | "signature">,
+  identityPublicKey: Uint8Array,
+) {
+  return message(
+    PRESENCE_CONTEXT,
+    presence.environmentId,
+    identityPublicKey,
+    uint64(presence.issuedAt),
+    uint64(presence.notAfter),
+    utf8.encode(JSON.stringify([presence.label, presence.urls])),
+  );
+}
+
+export function signMeshPresence(input: {
+  readonly identityPrivateKey: Uint8Array;
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly urls: ReadonlyArray<string>;
+  readonly issuedAt: number;
+  readonly notAfter: number;
+}): MeshPresence {
+  const { issuedAt, notAfter } = input;
+  if (
+    !Number.isSafeInteger(issuedAt) ||
+    !Number.isSafeInteger(notAfter) ||
+    issuedAt <= 0 ||
+    notAfter <= issuedAt ||
+    notAfter - issuedAt > MESH_PRESENCE_MAX_LIFETIME_SECONDS
+  ) {
+    throw new MeshProtocolError({
+      reason: "invalid_input",
+      detail: `A presence statement must expire after it is issued, within ${MESH_PRESENCE_MAX_LIFETIME_SECONDS} seconds.`,
+    });
+  }
+  const identityPublicKey = ed25519.getPublicKey(input.identityPrivateKey);
+  const body = {
+    environmentId: input.environmentId,
+    label: input.label,
+    urls: [...input.urls],
+    issuedAt,
+    notAfter,
+  };
+  const signature = ed25519.sign(presenceMessage(body, identityPublicKey), input.identityPrivateKey);
+  const presence = {
+    ...body,
+    identityKey: Base64Url.encode(identityPublicKey),
+    signature: Base64Url.encode(signature),
+  };
+  if (Result.isFailure(decodePresence(presence))) {
+    throw new MeshProtocolError({
+      reason: "invalid_input",
+      detail: "A presence statement's label or addresses are over their limits.",
+    });
+  }
+  return presence;
+}
+
+export type MeshPresenceVerification =
+  | {
+      readonly ok: true;
+      readonly environmentId: EnvironmentId;
+      readonly label: string;
+      readonly identityPublicKey: Uint8Array;
+      readonly fingerprint: string;
+      readonly urls: ReadonlyArray<string>;
+      readonly notAfter: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "invalid_input" | "malformed" | "not_yet_valid" | "expired" | "invalid_signature";
+    };
+
+/**
+ * Checks a presence statement from the wire against the key it carries. A valid one says who
+ * holds that key, not that the holder is trusted: the caller pins nothing on it. Never throws.
+ */
+export function verifyMeshPresence(
+  presence: unknown,
+  nowSeconds: number,
+): MeshPresenceVerification {
+  if (!Number.isSafeInteger(nowSeconds)) return { ok: false, reason: "invalid_input" };
+  const decoded = decodePresence(presence);
+  if (Result.isFailure(decoded)) return { ok: false, reason: "malformed" };
+  const { identityKey, signature: signatureText, ...body } = decoded.success;
+  const identityPublicKey = canonicalBytes(identityKey, PUBLIC_KEY_BYTES);
+  const signature = canonicalBytes(signatureText, SIGNATURE_BYTES);
+  if (identityPublicKey === undefined || signature === undefined) {
+    return { ok: false, reason: "malformed" };
+  }
+  if (
+    body.notAfter <= body.issuedAt ||
+    body.notAfter - body.issuedAt > MESH_PRESENCE_MAX_LIFETIME_SECONDS
+  ) {
+    return { ok: false, reason: "malformed" };
+  }
+  if (body.issuedAt > nowSeconds + PRESENCE_CLOCK_SKEW_SECONDS) {
+    return { ok: false, reason: "not_yet_valid" };
+  }
+  if (body.notAfter <= nowSeconds) return { ok: false, reason: "expired" };
+  const valid = ed25519.verify(signature, presenceMessage(body, identityPublicKey), identityPublicKey, {
+    zip215: false,
+  });
+  if (!valid) return { ok: false, reason: "invalid_signature" };
+  return {
+    ok: true,
+    environmentId: body.environmentId,
+    label: body.label,
+    identityPublicKey,
+    fingerprint: meshIdentityFingerprint(identityPublicKey),
+    urls: body.urls,
+    notAfter: body.notAfter,
+  };
 }
 
 function base32(bytes: Uint8Array) {
