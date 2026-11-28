@@ -143,35 +143,34 @@ const make = Effect.gen(function* () {
     if (kept.size !== before.size || (yield* Ref.get(unsaved))) yield* persist;
   });
 
-  const receive = (bytes: Uint8Array) =>
-    Effect.gen(function* () {
-      if (!(yield* active)) return;
-      const packet = decodeMeshDiscoveryPacket(bytes);
-      if (packet === undefined) return;
-      const nowMillis = yield* Clock.currentTimeMillis;
-      if (packet.type === "query") {
-        const previous = yield* Ref.getAndSet(lastAnswer, nowMillis);
-        if (nowMillis - previous >= Duration.toMillis(QUERY_ANSWER_SPACING)) yield* announce;
-        return;
-      }
-      const verified = verifyMeshPresence(packet.presence, Math.floor(nowMillis / 1000));
-      if (!verified.ok || verified.environmentId === self) return;
-      const now = DateTime.makeUnsafe(nowMillis);
-      const key = entryKey(verified);
-      const previous = (yield* Ref.get(heard)).get(key);
-      const entry: DiscoveredEntry = {
-        environmentId: verified.environmentId,
-        label: verified.label,
-        fingerprint: verified.fingerprint,
-        urls: verified.urls,
-        firstSeenAt: previous?.firstSeenAt ?? now,
-        lastSeenAt: now,
-        identityKey: Base64Url.encode(verified.identityPublicKey),
-      };
-      yield* Ref.update(heard, (entries) => new Map(entries).set(key, entry));
-      // A newcomer is saved at once; one already known is saved at the next sweep.
-      yield* previous === undefined ? persist : Ref.set(unsaved, true);
-    });
+  const receive = Effect.fn("MeshDiscovery.receive")(function* (bytes: Uint8Array) {
+    if (!(yield* active)) return;
+    const packet = decodeMeshDiscoveryPacket(bytes);
+    if (packet === undefined) return;
+    const nowMillis = yield* Clock.currentTimeMillis;
+    if (packet.type === "query") {
+      const previous = yield* Ref.getAndSet(lastAnswer, nowMillis);
+      if (nowMillis - previous >= Duration.toMillis(QUERY_ANSWER_SPACING)) yield* announce;
+      return;
+    }
+    const verified = verifyMeshPresence(packet.presence, Math.floor(nowMillis / 1000));
+    if (!verified.ok || verified.environmentId === self) return;
+    const now = DateTime.makeUnsafe(nowMillis);
+    const key = entryKey(verified);
+    const previous = (yield* Ref.get(heard)).get(key);
+    const entry: DiscoveredEntry = {
+      environmentId: verified.environmentId,
+      label: verified.label,
+      fingerprint: verified.fingerprint,
+      urls: verified.urls,
+      firstSeenAt: previous?.firstSeenAt ?? now,
+      lastSeenAt: now,
+      identityKey: Base64Url.encode(verified.identityPublicKey),
+    };
+    yield* Ref.update(heard, (entries) => new Map(entries).set(key, entry));
+    // A newcomer is saved at once; one already known is saved at the next sweep.
+    yield* previous === undefined ? persist : Ref.set(unsaved, true);
+  });
 
   yield* transport.received.pipe(
     Stream.runForEach((bytes) =>
