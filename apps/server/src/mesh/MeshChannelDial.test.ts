@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - A raw listener stands in for a machine that stalls or quits mid-handshake.
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeTimers from "node:timers";
 
@@ -20,11 +21,26 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
+import { MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
+import { vi } from "vite-plus/test";
 
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import { certified, entryFor, linking, serveMachine, withIdentity } from "./MeshChannel.testkit.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import { darkeningProxy } from "./MeshProxy.testkit.ts";
+
+// The real `request`, watched, so a test can see whether the dial gave up the requests it made.
+vi.mock("node:http", { spy: true });
+
+/** Every upgrade request the dial has made, and whether each was destroyed. */
+const dialRequestsDestroyed = () =>
+  vi
+    .mocked(NodeHttp.request)
+    .mock.results.flatMap((result) =>
+      result.type === "return" && result.value.path === MESH_CHANNEL_ROUTE
+        ? [result.value.destroyed]
+        : [],
+    );
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
@@ -138,6 +154,7 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        vi.mocked(NodeHttp.request).mockClear();
         const silent = yield* neverAnswers;
         const { open } = yield* openAt(silent.url);
         const opening = yield* Effect.forkScoped(Effect.flip(open));
@@ -148,6 +165,8 @@ it.effect(
         expect(opening.pollUnsafe()).toBeDefined();
         const refused = yield* Fiber.join(opening);
         expect(refused.message).toMatch(/did not answer at any address/u);
+        // The dial destroyed its request, so the machine sees the connection end.
+        expect(dialRequestsDestroyed()).toEqual([true]);
         yield* Effect.promise(() => silent.closed);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
