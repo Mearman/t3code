@@ -474,13 +474,21 @@ const environmentMigrateCommand = Command.make("migrate", {
     Flag.withDefault(false),
   ),
   dryRun: Flag.Boolean("dry-run").pipe(
-    Flag.withDescription("Print what would move, sending no credential and changing nothing."),
+    Flag.withDescription(
+      "Print what would move and each machine's fingerprint, sending no credential and changing nothing.",
+    ),
     Flag.withDefault(false),
+  ),
+  fingerprint: Flag.String("fingerprint").pipe(
+    Flag.withDescription(
+      "The fingerprint the named environment shows (`t3 environment discovered` there); the link moves only to that identity.",
+    ),
+    Flag.optional,
   ),
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Move links made over an ssh tunnel onto the encrypted mesh channel. A link moves only once its machine is heard with the identity the link proves and a thread read through the channel works; its token and history are kept, and on any failure the tunnel link stays. The ssh tunnel itself is left running.",
+    "Move links made over a loopback tunnel (such as an ssh port forward) onto the encrypted mesh channel. A link moves only once its machine is heard with the identity the link proves, or the one --fingerprint names, and a thread read through the channel works; its token and history are kept, and on any failure it stays as it was. Links with no loopback address are left alone, and the tunnel itself is left running.",
   ),
   Command.withHandler((flags) =>
     runWithPeerLinks(
@@ -493,6 +501,13 @@ const environmentMigrateCommand = Command.make("migrate", {
               userMessage: "Name one linked environment, or pass --all.",
             });
           }
+          if (flags.all && Option.isSome(flags.fingerprint)) {
+            return yield* new CliError.UserError({
+              cause: undefined,
+              userMessage:
+                "--fingerprint names one machine's identity, so it needs one environment id.",
+            });
+          }
           const entries = yield* discovered.entries;
           yield* channels.setRoutes(() => entries);
           const { results } = yield* migrateToMesh(
@@ -500,7 +515,15 @@ const environmentMigrateCommand = Command.make("migrate", {
             {
               scope: Option.match(flags.environmentId, {
                 onNone: () => ({ _tag: "all" }) as const,
-                onSome: (id) => ({ _tag: "one", environmentId: EnvironmentId.make(id) }) as const,
+                onSome: (id) =>
+                  ({
+                    _tag: "one",
+                    environmentId: EnvironmentId.make(id),
+                    ...Option.match(flags.fingerprint, {
+                      onNone: () => ({}),
+                      onSome: (fingerprint) => ({ fingerprint }),
+                    }),
+                  }) as const,
               }),
               dryRun: flags.dryRun,
             },

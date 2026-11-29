@@ -6,8 +6,8 @@ import {
   type PeerLinkMigrateToMeshInput,
   printableText,
 } from "@t3tools/contracts";
-import { decodeMeshIdentityKey, meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
-import { meshOriginFor } from "@t3tools/shared/mesh/origin";
+import { meshIdentityFingerprintMatches } from "@t3tools/shared/mesh/identity";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -30,7 +30,7 @@ const STAYS = "Its tunnel link stays as it was.";
 export const MESH_MIGRATION_CHECK_TIMEOUT = Duration.seconds(30);
 
 /** A thread-level read through the link, bounded to one row so the check costs one small reply. */
-const threadCheck = {
+export const MESH_MIGRATION_THREAD_CHECK = {
   tool: "t3_thread_list",
   arguments: { allProjects: true, limit: 1 },
   limits: { runtimeMode: "approval-required", interactionMode: "plan" },
@@ -44,9 +44,7 @@ interface MigrationServices {
 }
 
 /**
- * Moves links made over a tunnel onto the mesh channel. A link moves only when its machine is heard
- * with the identity the link proves, and a real thread read with the link's own token has succeeded
- * through the channel; only then are its tunnel addresses dropped, in one write.
+ * Moves links made over a loopback tunnel onto the mesh channel. A link moves only when its machine is heard with the identity the link proves (or the one the user approved), and a real thread read with the link's own token has succeeded through the channel; only then are its tunnel addresses dropped, in one write. Each link's failure, expected or not, is that link's own result.
  */
 export const migrateToMesh = Effect.fn("MeshDiscovery.migrate")(function* (
   discovery: { readonly active: boolean; readonly entries: ReadonlyArray<DiscoveredEntry> },
@@ -58,7 +56,7 @@ export const migrateToMesh = Effect.fn("MeshDiscovery.migrate")(function* (
   }
   const entries = presentAt(discovery.entries, yield* DateTime.now);
   if (input.scope._tag === "one") {
-    const environmentId = input.scope.environmentId;
+    const { environmentId, fingerprint } = input.scope;
     const link = yield* mesh.links.get(environmentId);
     if (Option.isNone(link)) {
       return yield* new PeerLinkError({
@@ -66,57 +64,57 @@ export const migrateToMesh = Effect.fn("MeshDiscovery.migrate")(function* (
         message: `This environment is not linked to ${environmentId}.`,
       });
     }
-    return { results: [yield* settled(link.value, migrateOne(link.value, entries, input, mesh))] };
+    const approved = { dryRun: input.dryRun, fingerprint };
+    return {
+      results: [yield* settled(link.value, migrateOne(link.value, entries, approved, mesh))],
+    };
   }
-  // One machine's failure is its own outcome: the rest are still moved and every one is reported.
-  const results = yield* Effect.forEach(yield* mesh.links.names, (name) =>
-    settled(
-      name,
-      mesh.links.get(name.environmentId).pipe(
-        Effect.flatMap(
-          Option.match({
-            onNone: () =>
-              Effect.fail(
-                new PeerLinkError({
-                  reason: "unknown_link",
-                  message: `${printableText(name.label)} was unlinked while links were being moved.`,
-                }),
-              ),
-            onSome: (link) => migrateOne(link, entries, input, mesh),
-          }),
-        ),
-      ),
-    ),
+  // Expired links are listed too, so every stored link gets a result.
+  const results = yield* Effect.forEach(yield* mesh.links.stored, (link) =>
+    settled(link, migrateOne(link, entries, { dryRun: input.dryRun }, mesh)),
   );
   return { results };
 });
 
-/** A failure after the checks: the link was not moved, and the reason is reported for it. */
+/** Ends any failure of one link, a defect included, as that link's result; an interrupt stops. */
 const settled = <E extends PeerLinkError>(
   link: Pick<PeerLink, "environmentId" | "label">,
   migration: Effect.Effect<PeerLinkMeshMigration, E>,
 ) =>
   migration.pipe(
-    Effect.catch((error) =>
-      Effect.succeed<PeerLinkMeshMigration>({
-        environmentId: link.environmentId,
-        label: link.label,
-        outcome: error.reason === "storage" ? "write_failed" : "changed",
-        message: `${printableText(error.message)} ${STAYS}`,
-        droppedUrls: [],
-      }),
-    ),
+    Effect.catchCause((cause) => {
+      if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+      const typed = Cause.findErrorOption(cause);
+      const result = (outcome: PeerLinkMeshMigration["outcome"], message: string) =>
+        Effect.succeed<PeerLinkMeshMigration>({
+          environmentId: link.environmentId,
+          label: link.label,
+          outcome,
+          message: printableText(message),
+          droppedUrls: [],
+        });
+      if (Option.isSome(typed)) {
+        const error = typed.value;
+        // The write is one transaction, so a failed one changed nothing.
+        return error.reason === "storage"
+          ? result("write_failed", `${error.message} ${STAYS}`)
+          : result("changed", error.message);
+      }
+      return Effect.logError("Moving a link onto the mesh failed", cause).pipe(
+        Effect.andThen(
+          result(
+            "failed",
+            `Moving ${link.label} failed unexpectedly; the server log has details. \`t3 environment list\` shows its link as it now is.`,
+          ),
+        ),
+      );
+    }),
   );
-
-const fingerprintOf = (identityKey: string) => {
-  const key = decodeMeshIdentityKey(identityKey);
-  return key === undefined ? undefined : meshIdentityFingerprint(key);
-};
 
 const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
   link: PeerLink,
   entries: ReadonlyArray<DiscoveredEntry>,
-  input: Pick<PeerLinkMigrateToMeshInput, "dryRun">,
+  input: { readonly dryRun: boolean; readonly fingerprint?: string | undefined },
   mesh: MigrationServices,
 ) {
   const name = printableText(link.label);
@@ -134,13 +132,32 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
     ...extra,
   });
 
-  if (link.meshIdentityKey !== undefined) {
-    const route = meshRouteOf(link, link.meshIdentityKey);
-    if (route.dropped.length === 0 && link.urls.some((url) => url === route.meshOrigin)) {
-      return report("already_on_mesh", `${name} is already linked through the mesh channel.`, {
-        ...route.fingerprint,
-      });
-    }
+  const addresses = PeerLinks.linkAddresses(link.urls);
+  if (addresses === undefined) {
+    return report("unreadable", `${name} has a stored address that cannot be read. ${STAYS}`);
+  }
+  const stored = link.meshIdentityKey;
+  const storedIdentity = stored === undefined ? undefined : PeerLinks.meshIdentityOf(stored);
+  if (stored !== undefined && storedIdentity === undefined) {
+    return report(
+      "unreadable",
+      `${name} has a stored mesh identity key that cannot be read. ${STAYS}`,
+    );
+  }
+  if (
+    storedIdentity !== undefined &&
+    addresses.tunnels.length === 0 &&
+    addresses.others.includes(storedIdentity.origin)
+  ) {
+    return report("already_on_mesh", `${name} is already linked through the mesh channel.`, {
+      fingerprint: storedIdentity.fingerprint,
+    });
+  }
+  if (addresses.tunnels.length === 0) {
+    return report(
+      "not_a_tunnel_link",
+      `${name} is linked at ${link.urls.join(", ")}, with no loopback tunnel to move, so it was left as it is.`,
+    );
   }
   const heard = entries.filter((entry) => entry.environmentId === link.environmentId);
   if (heard.length === 0) {
@@ -148,27 +165,35 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
   }
   const proven = yield* mesh.links.linkIdentity(link.environmentId).pipe(Effect.result);
   if (Result.isFailure(proven)) {
-    return report("verification_failed", `${proven.failure.message} ${STAYS}`);
+    const outcome = proven.failure.reason === "unknown_link" ? "changed" : "verification_failed";
+    return report(outcome, `${proven.failure.message} ${STAYS}`);
   }
-  const identityKey = proven.success;
-  const fingerprint = fingerprintOf(identityKey);
+  const identity = PeerLinks.meshIdentityOf(proven.success);
+  if (identity === undefined) {
+    return report("unreadable", `${name} has a mesh identity key that cannot be read. ${STAYS}`);
+  }
+  const { fingerprint } = identity;
   if (
-    fingerprint === undefined ||
-    heardWith(heard, link.environmentId, fingerprint) === undefined
+    input.fingerprint !== undefined &&
+    !meshIdentityFingerprintMatches(identity.key, input.fingerprint)
   ) {
+    return report(
+      "identity_mismatch",
+      `${name} proves the identity ${fingerprint}, not the ${input.fingerprint} you approved, so nothing was sent. ${STAYS}`,
+    );
+  }
+  if (heardWith(heard, link.environmentId, fingerprint) === undefined) {
     const announced = heard.map((entry) => printableText(entry.fingerprint)).join(", ");
     return report(
       "identity_mismatch",
-      `${name} is heard with the identity ${announced}, not the ${fingerprint ?? "unreadable"} its link proves, so nothing was sent. ${STAYS}`,
+      `${name} is heard with the identity ${announced}, not the ${fingerprint} its link proves, so nothing was sent. ${STAYS}`,
     );
   }
-  const route = meshRouteOf(link, identityKey);
-  const planned = { fingerprint, droppedUrls: route.dropped };
-  const dropping = route.dropped.length === 0 ? "" : ` and drop ${route.dropped.join(", ")}`;
+  const planned = { fingerprint, droppedUrls: addresses.tunnels };
   if (input.dryRun) {
     return report(
       "would_migrate",
-      `Would check a thread read through the mesh channel to ${fingerprint}, then move ${name} there${dropping}.`,
+      `Would check a thread read through the mesh channel to ${fingerprint}, then move ${name} there and drop ${addresses.tunnels.join(", ")}.`,
       planned,
     );
   }
@@ -180,8 +205,8 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
   // A channel may end at its lifetime under a request: the check is tried once more on a new one.
   const verified = yield* Effect.gen(function* () {
     yield* mesh.channels.open(fingerprint, name);
-    const resolved = yield* mesh.links.resolveAtMesh(link.environmentId, identityKey);
-    yield* mesh.mcp.callAt(resolved, threadCheck).pipe(
+    const resolved = yield* mesh.links.resolveAtMesh(link.environmentId, identity);
+    yield* mesh.mcp.callAt(resolved, MESH_MIGRATION_THREAD_CHECK).pipe(
       Effect.timeoutOrElse({
         duration: MESH_MIGRATION_CHECK_TIMEOUT,
         orElse: () => Effect.fail(stalled),
@@ -196,24 +221,14 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
     return report("verification_failed", `${verified.failure.message} ${STAYS}`, planned);
   }
   // What is written is the link as read for the check, so report what that drops.
-  const moved = meshRouteOf(verified.success.link, identityKey).dropped;
+  const moved = PeerLinks.linkAddresses(verified.success.link.urls)?.tunnels ?? [];
   yield* mesh.links.adoptMeshRoute(verified.success);
   return report(
     "migrated",
-    `Moved ${name} to the mesh channel at ${fingerprint}, keeping its credentials${moved.length === 0 ? "" : `, and dropped ${moved.join(", ")}`}. Its ssh tunnel is left running for whatever started it to stop.`,
+    `Moved ${name} to the mesh channel at ${fingerprint}, keeping its credentials, and dropped ${moved.join(", ")}. The tunnel itself is left running for whatever started it to stop.`,
     { fingerprint, droppedUrls: moved },
   );
 });
-
-const meshRouteOf = (link: PeerLink, identityKey: string) => {
-  const route = PeerLinks.meshRouteUrls(link.urls, identityKey);
-  const fingerprint = fingerprintOf(identityKey);
-  return {
-    ...route,
-    meshOrigin: fingerprint === undefined ? undefined : meshOriginFor(fingerprint),
-    fingerprint: fingerprint === undefined ? {} : { fingerprint },
-  };
-};
 
 /** The results as `t3 environment migrate` prints them, one line per linked machine. */
 export const formatMigrations = (results: ReadonlyArray<PeerLinkMeshMigration>) =>

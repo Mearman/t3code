@@ -8,6 +8,7 @@ import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@t3tools/con
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
+import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -28,6 +29,7 @@ import {
   serveMachine as serveMeshMachine,
   withIdentity,
 } from "../mesh/MeshChannel.testkit.ts";
+import { noThreads, serveThreadMachine } from "../mesh/meshMigration.testkit.ts";
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
 
@@ -420,6 +422,68 @@ it.effect("reports a move onto the mesh per machine, and keeps a link that fails
       expect(JSON.parse(links)).toMatchObject([
         { environmentId: "environment-studio", urls: [b.url] },
       ]);
+    }),
+  ).pipe(
+    Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer, NodeHttpServer.layerTest)),
+  ),
+);
+
+it.effect("moves a heard machine that reads threads, and refuses a scope it cannot honour", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-cli-" });
+      const { settingsPath, stateDir } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+      yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({ linkedEnvironmentsEnabled: true, meshDiscoveryEnabled: true }),
+      );
+      const identity = generateMeshIdentityKeyPair();
+      const fingerprint = meshIdentityFingerprint(identity.publicKey);
+      const studio = descriptorOf("environment-studio", "Studio");
+      const b = yield* serveThreadMachine({
+        descriptor: studio,
+        identity,
+        list: () => Effect.succeed(noThreads),
+      });
+      yield* writeDiscoveredFile(stateDir, [
+        { ...(yield* entryFor(studio, identity, b.url)), source: "192.168.1.20" },
+      ]);
+      const cli = (args: ReadonlyArray<string>) => runCli([...args, "--base-dir", baseDir]);
+      const printed = TestConsole.logLines.pipe(
+        Effect.map((lines) => lines.filter((line): line is string => typeof line === "string")),
+      );
+      const pairing = yield* b.auth.issuePairingCredential({
+        access: "auto",
+        purpose: "peer-link",
+      });
+      const code = pairing.credential;
+      yield* cli(["environment", "link", b.url, "--pairing-code", code, "--access", "auto"]);
+
+      const both = yield* cli(["environment", "migrate", "environment-studio", "--all"]).pipe(
+        Effect.flip,
+      );
+      expect(both).toMatchObject({ userMessage: "Name one linked environment, or pass --all." });
+      const approvedAll = yield* cli([
+        "environment",
+        "migrate",
+        "--all",
+        "--fingerprint",
+        fingerprint,
+      ]).pipe(Effect.flip);
+      expect(approvedAll).toMatchObject({
+        userMessage: expect.stringContaining("one environment id"),
+      });
+
+      const other = meshIdentityFingerprint(generateMeshIdentityKeyPair().publicKey);
+      yield* cli(["environment", "migrate", "environment-studio", "--fingerprint", other]);
+      expect((yield* printed).at(-1)).toContain("Studio (environment-studio): identity mismatch.");
+      yield* cli(["environment", "migrate", "environment-studio", "--fingerprint", fingerprint]);
+      expect((yield* printed).at(-1)).toContain("Studio (environment-studio): migrated.");
+      yield* cli(["environment", "list", "--json"]);
+      const links = (yield* printed).filter((line) => line.startsWith("[")).at(-1) ?? "[]";
+      expect(JSON.parse(links)).toMatchObject([{ urls: [meshOriginFor(fingerprint)] }]);
     }),
   ).pipe(
     Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer, NodeHttpServer.layerTest)),

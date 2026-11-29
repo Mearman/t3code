@@ -75,7 +75,11 @@ export type PeerLinkTrustDiscoveredInput = typeof PeerLinkTrustDiscoveredInput.T
 
 /** Which links a move onto the mesh covers: one linked machine, or every one. */
 export const PeerLinkMeshMigrationScope = Schema.Union([
-  Schema.TaggedStruct("one", { environmentId: EnvironmentId }),
+  Schema.TaggedStruct("one", {
+    environmentId: EnvironmentId,
+    /** The fingerprint the user approved; without it the key the tunnel proves is pinned. */
+    fingerprint: Schema.optionalKey(TrimmedNonEmptyString),
+  }),
   Schema.TaggedStruct("all", {}),
 ]);
 export type PeerLinkMeshMigrationScope = typeof PeerLinkMeshMigrationScope.Type;
@@ -91,6 +95,8 @@ export const PeerLinkMeshMigrationOutcome = Schema.Literals([
   "migrated",
   "would_migrate",
   "already_on_mesh",
+  /** It has no loopback tunnel address, so there is nothing to move. */
+  "not_a_tunnel_link",
   "not_heard",
   "identity_mismatch",
   "verification_failed",
@@ -98,10 +104,14 @@ export const PeerLinkMeshMigrationOutcome = Schema.Literals([
   "changed",
   /** Checked, but saving the move failed. */
   "write_failed",
+  /** Its stored address or key cannot be read. */
+  "unreadable",
+  /** Something unexpected went wrong; the server log has the details. */
+  "failed",
 ]);
 export type PeerLinkMeshMigrationOutcome = typeof PeerLinkMeshMigrationOutcome.Type;
 
-/** What happened to one link. Every outcome but `migrated` leaves the link as it was. */
+/** What happened to one link. Only `migrated` is a change this run made to it. */
 export const PeerLinkMeshMigration = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
