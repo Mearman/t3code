@@ -820,6 +820,16 @@ function isBrowserOriginAllowed(
   );
 }
 
+/** The browser origins this server trusts as its own app: the desktop renderer, and development's. */
+export const trustedBrowserOrigins = (
+  config: Pick<ServerConfig.ServerConfig["Service"], "devUrl" | "devAllowedOrigins">,
+): ReadonlySet<string> =>
+  new Set([
+    ...(config.devUrl ? [config.devUrl.origin] : []),
+    ...DESKTOP_RENDERER_ORIGINS,
+    ...config.devAllowedOrigins,
+  ]);
+
 /** @public */
 export const make = Effect.gen(function* () {
   const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
@@ -877,11 +887,7 @@ export const make = Effect.gen(function* () {
   };
 
   // Cookies span ports; reject cookie-authenticated requests and sockets from other same-site origins.
-  const trustedBrowserOrigins = new Set<string>([
-    ...(config.devUrl ? [config.devUrl.origin] : []),
-    ...DESKTOP_RENDERER_ORIGINS,
-    ...config.devAllowedOrigins,
-  ]);
+  const browserOrigins = trustedBrowserOrigins(config);
 
   const authenticateRequest = (
     request: HttpServerRequest.HttpServerRequest,
@@ -893,7 +899,7 @@ export const make = Effect.gen(function* () {
     }
     if (
       isBrowserCookieCredential(credential.source) &&
-      !isBrowserOriginAllowed(request, trustedBrowserOrigins)
+      !isBrowserOriginAllowed(request, browserOrigins)
     ) {
       return Effect.fail(
         new ServerAuthInvalidCredentialError({

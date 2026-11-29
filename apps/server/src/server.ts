@@ -113,6 +113,7 @@ import * as MeshDiscovery from "./mesh/MeshDiscovery.ts";
 import * as MeshDiscoveryTransport from "./mesh/MeshDiscoveryTransport.ts";
 import * as MeshHttp from "./mesh/http.ts";
 import * as MeshChannelKey from "./mesh/MeshChannelKey.ts";
+import * as MeshChannelOrigins from "./mesh/MeshChannelOrigins.ts";
 import * as MeshChannelRoute from "./mesh/MeshChannelRoute.ts";
 import * as MeshHostGuard from "./mesh/MeshHostGuard.ts";
 import * as MeshChannels from "./mesh/MeshChannels.ts";
@@ -1020,6 +1021,7 @@ const layerMakeRoutes = Layer.mergeAll(
     PreviewTunnel.routeLayer,
     MeshChannelRoute.layer.pipe(
       Layer.provide(MeshChannelKey.layer.pipe(Layer.provide(MeshIdentity.layer))),
+      Layer.provide(MeshChannelOrigins.layer),
     ),
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,

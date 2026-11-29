@@ -13,6 +13,7 @@ import {
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
 import { MESH_MAX_STREAMS, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
+import { meshListenerStreamKinds } from "@t3tools/shared/mesh/streamKinds";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -23,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -32,6 +34,15 @@ import type * as Socket from "effect/socket/Socket";
 import { resolveClientIpAddress } from "../auth/utils.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
+import { admitsMeshOrigin, MeshChannelOrigins } from "./MeshChannelOrigins.ts";
+import {
+  acceptMeshWebSocket,
+  isMeshWebSocketOffer,
+  type MeshChannelEnd,
+  type MeshRecordPipe,
+  type MeshRecordPipeError,
+  socketClosed,
+} from "./MeshChannelWebSocket.ts";
 import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 /** One pool's bounds: channels at once in total and from one source. */
@@ -56,6 +67,9 @@ export const MeshChannelLimits = Context.Reference("t3/mesh/MeshChannelRoute/Lim
       /** It stops taking streams this long after it opened, and its open ones get `drainGrace`. */
       lifetime: Duration.minutes(2),
       drainGrace: Duration.seconds(30),
+      /** Admissions one source may start at once, each a key agreement; one more each refill. */
+      admissionBurst: 8,
+      admissionRefill: Duration.seconds(3),
     },
     // No lifetime: its initiator holds a credential, and closing it would cut long-lived streams.
     authenticated: { maxOpen: 32, maxPerSource: 8, idleLimit: Duration.minutes(5) },
@@ -113,6 +127,42 @@ export const makeChannelAdmissions = (limits: Pick<PoolLimits, "maxOpen" | "maxP
     /** Whether `address`'s source holds as many slots as one source may. */
     sourceFull(address: string) {
       return (bySource.get(sourceOf(address)) ?? 0) >= limits.maxPerSource;
+    },
+  };
+};
+
+// Sources tracked at once; a full bucket is forgotten first, and past this a new source waits.
+const MAX_RATED_SOURCES = 4096;
+
+/**
+ * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill.
+ */
+export const makeAdmissionRate = (
+  limits: { readonly admissionBurst: number; readonly admissionRefill: Duration.Duration },
+  now: () => number,
+) => {
+  const buckets = new Map<string, { tokens: number; at: number }>();
+  const refillMillis = Duration.toMillis(limits.admissionRefill);
+  const tokensAt = (bucket: { tokens: number; at: number }, t: number) =>
+    Math.min(limits.admissionBurst, bucket.tokens + (t - bucket.at) / refillMillis);
+  return {
+    take(address: string) {
+      const source = sourceOf(address);
+      const t = now();
+      if (!buckets.has(source) && buckets.size >= MAX_RATED_SOURCES) {
+        for (const [key, bucket] of buckets) {
+          if (tokensAt(bucket, t) >= limits.admissionBurst) buckets.delete(key);
+        }
+        if (buckets.size >= MAX_RATED_SOURCES) return false;
+      }
+      const bucket = buckets.get(source);
+      const tokens = bucket === undefined ? limits.admissionBurst : tokensAt(bucket, t);
+      if (tokens < 1) {
+        buckets.set(source, { tokens, at: t });
+        return false;
+      }
+      buckets.set(source, { tokens: tokens - 1, at: t });
+      return true;
     },
   };
 };
@@ -241,6 +291,8 @@ interface RouteState {
   readonly provisional: Set<Provisional>;
   readonly anonymous: ReturnType<typeof makeChannelAdmissions>;
   readonly authenticated: ReturnType<typeof makeChannelAdmissions>;
+  readonly rate: ReturnType<typeof makeAdmissionRate>;
+  readonly origins: typeof MeshChannelOrigins.Service;
   readonly tickets: ReturnType<typeof makeTickets>;
   readonly key: MeshChannelKey.MeshChannelKey["Service"];
   readonly settings: ServerSettings.ServerSettingsService["Service"];
@@ -255,7 +307,8 @@ const silent = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {
 const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   state: RouteState,
   input: {
-    readonly request: HttpServerRequest.HttpServerRequest;
+    /** Completes the upgrade, custom or WebSocket, and gives its records. */
+    readonly open: Effect.Effect<MeshRecordPipe, MeshRecordPipeError, Scope.Scope>;
     readonly connection: NodeHttp.IncomingMessage["socket"];
     readonly clientAddress: string;
     readonly server: NodeHttp.Server;
@@ -296,10 +349,11 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
       if (provisional !== undefined) state.provisional.delete(provisional);
     }),
   );
-  const socket = yield* input.request.upgrade;
-  const reader = yield* socket.reader;
-  const writer = yield* socket.writer;
-  const nextRecord = recordsFrom(reader);
+  const writer = yield* input.open;
+  // Reported as the WebSocket's close code; finalizers run last first, so this one sees the end.
+  let ending: MeshChannelEnd = "closed";
+  yield* Effect.addFinalizer(() => Effect.sync(() => writer.end(ending)));
+  const nextRecord = writer.nextRecord;
   const handshake = yield* Effect.gen(function* () {
     yield* writer.write(yield* key.certificateRecord);
     const first = yield* nextRecord;
@@ -311,7 +365,7 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
           features: state.limits.features,
         }),
       catch: (cause) => new MeshHandshakeRefused({ cause }),
-    });
+    }).pipe(Effect.tapError(() => Effect.sync(() => (ending = "violation"))));
     yield* writer.write(accepted.reply);
     return accepted;
   }).pipe(
@@ -341,6 +395,7 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     localAddress: connection.localAddress,
     localPort: connection.localPort,
   };
+  const listenerKinds = meshListenerStreamKinds(handshake.features);
   const sendTicket = () => {
     channel.open("control", encoder.encode(`ticket ${state.tickets.issue()}`), silent);
   };
@@ -392,18 +447,24 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
       if (kind === "traffic") lastActivity = now();
       queuedBytes += record.length;
       // An initiator that stops reading cannot make this machine hold its replies.
-      if (queuedBytes > limits.maxQueuedBytes) return channel.close();
+      if (queuedBytes > limits.maxQueuedBytes) {
+        ending = "abandoned";
+        return channel.close();
+      }
       Queue.offerUnsafe(outbox, record);
     },
     accept: (streamId, kind) => {
-      if (kind !== "http") return undefined;
+      if (!listenerKinds.has(kind)) return undefined;
       const stream = new MeshStreamSocket(channel, addresses);
       stream.onAuthenticated = promote;
       stream.attach(streamId);
       server.emit("connection", stream);
       return stream.handlers;
     },
-    onClose: closeNow,
+    onClose: (violation) => {
+      if (violation !== undefined) ending = "violation";
+      closeNow();
+    },
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => channel.close()));
   // The handshake bought what the ticket was for, so it is spent; it never earns the next one.
@@ -447,18 +508,35 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   if (current?.linkedEnvironmentsEnabled !== true) {
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
-  if (request.headers.upgrade?.toLowerCase() !== MESH_CHANNEL_PROTOCOL) {
+  const upgrade = request.headers.upgrade?.toLowerCase();
+  // Browsers and React Native can send only the standard WebSocket handshake.
+  const webSocket = upgrade === "websocket";
+  if (upgrade !== MESH_CHANNEL_PROTOCOL && !webSocket) {
     return HttpServerResponse.text("Upgrade Required", {
       status: 426,
       headers: { upgrade: MESH_CHANNEL_PROTOCOL },
     });
   }
-  const connection = NodeHttpServerRequest.toIncomingMessage(request).socket;
+  if (webSocket && !isMeshWebSocketOffer(request.headers["sec-websocket-protocol"])) {
+    return HttpServerResponse.text("Bad Request", { status: 400 });
+  }
+  const incoming = NodeHttpServerRequest.toIncomingMessage(request);
+  const connection = incoming.socket;
   // Node records the listener on each socket it accepts; a stream inside a channel has none.
   const server = Predicate.hasProperty(connection, "server") ? connection.server : undefined;
   const clientAddress = resolveClientIpAddress(request);
-  if (!(server instanceof NodeHttp.Server) || clientAddress === undefined) {
+  // An upgrade, either kind, arrives only on HTTP/1.1.
+  if (
+    !(incoming instanceof NodeHttp.IncomingMessage) ||
+    !(server instanceof NodeHttp.Server) ||
+    clientAddress === undefined
+  ) {
     return HttpServerResponse.text("Not Found", { status: 404 });
+  }
+  // A page's handshake: refused before it can take a slot, a ticket or a key agreement.
+  const origin = request.headers.origin;
+  if (origin !== undefined && !admitsMeshOrigin(origin, yield* state.origins.known)) {
+    return HttpServerResponse.text("Forbidden", { status: 403 });
   }
   // A ticket this attempt alone has claimed goes to the authenticated pool, or to the anonymous
   // one if that is full; an offer of a ticket another attempt holds counts as no ticket.
@@ -468,15 +546,33 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   const ticketed = ticketSlot !== undefined;
   // A ticket that bought no slot stays for a later offer.
   if (ticket !== undefined && !ticketed) state.tickets.release(ticket);
-  const release = ticketSlot ?? state.anonymous.acquire(clientAddress);
+  // An anonymous slot, a ticket's fallback included, spends an admission from the source's rate.
+  let release = ticketSlot ?? state.anonymous.acquire(clientAddress);
+  if (release !== undefined && !ticketed && !state.rate.take(clientAddress)) {
+    release();
+    release = undefined;
+  }
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,
       headers: { "retry-after": "30" },
     });
   }
+  const open = webSocket
+    ? acceptMeshWebSocket(incoming, connection)
+    : Effect.gen(function* () {
+        const socket = yield* request.upgrade;
+        const reader = yield* socket.reader;
+        const writer = yield* socket.writer;
+        return {
+          nextRecord: recordsFrom(reader),
+          write: (record: Uint8Array) => writer.write(record),
+          // Closing the scope closes the connection; a custom upgrade has no close code.
+          end: () => {},
+        } satisfies MeshRecordPipe;
+      });
   const admitted = {
-    request,
+    open,
     connection,
     clientAddress,
     server,
@@ -495,6 +591,8 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
       }),
     ),
   );
+  // The WebSocket answered the handshake itself; nothing may follow it on the socket.
+  if (webSocket) yield* socketClosed(connection);
   return HttpServerResponse.empty();
 });
 
@@ -504,6 +602,7 @@ export const layer = Layer.unwrap(
     const key = yield* MeshChannelKey.MeshChannelKey;
     const settings = yield* ServerSettings.ServerSettingsService;
     const limits = yield* MeshChannelLimits;
+    const origins = yield* MeshChannelOrigins;
     const clock = yield* Clock.Clock;
     const open = new Set<() => void>();
     // Turning linking off closes every channel admitted, handshaking ones included.
@@ -520,6 +619,8 @@ export const layer = Layer.unwrap(
       provisional: new Set(),
       anonymous: makeChannelAdmissions(limits.anonymous),
       authenticated: makeChannelAdmissions(limits.authenticated),
+      rate: makeAdmissionRate(limits.anonymous, () => clock.currentTimeMillisUnsafe()),
+      origins,
       tickets: makeTickets(limits.ticketLifetime, () => monotonicMillis(clock)),
       key,
       settings,
