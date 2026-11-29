@@ -206,19 +206,25 @@ describe("a fault on this side while reading the reply or the certificate", () =
     expect({ failure, resets: a.resets }).toEqual({ failure: "internal", resets: ["local"] });
   });
 
-  it("is internal, writing nothing, when the clock reading is not whole seconds", async () => {
-    const pinned = pinnedResponder();
-    const { a, b } = memoryTransportPair();
-    serveResponder(b.transport, { ...pinned, features: 0 });
-    const failure = await failureOf(
-      openInitiator(a.transport, pinned.identity.publicKey, { nowSeconds: NOW + 0.5 }).opening,
-    );
-    expect({ failure, written: a.written.length, resets: a.resets }).toEqual({
-      failure: "internal",
-      written: 0,
-      resets: ["local"],
-    });
-  });
+  it.each([
+    ["a clock reading that is not whole seconds", { nowSeconds: NOW + 0.5 }],
+    ["a pinned identity key of the wrong length", { identityPublicKey: new Uint8Array(31) }],
+  ] as const)(
+    "is invalid_input, writing nothing, for %s, which no other route or retry can cure",
+    async (_name, input) => {
+      const pinned = pinnedResponder();
+      const { a, b } = memoryTransportPair();
+      serveResponder(b.transport, { ...pinned, features: 0 });
+      const failure = await failureOf(
+        openInitiator(a.transport, pinned.identity.publicKey, input).opening,
+      );
+      expect({ failure, written: a.written.length, resets: a.resets }).toEqual({
+        failure: "invalid_input",
+        written: 0,
+        resets: ["local"],
+      });
+    },
+  );
 });
 
 describe("a fault after the channel is handed over", () => {

@@ -137,6 +137,7 @@ const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFailure => 
     case "closed":
     case "random_failed":
     case "internal":
+    case "invalid_input":
       return "unreachable";
   }
 };
