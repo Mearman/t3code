@@ -8,6 +8,7 @@ import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
+  MESH_SUPPORTED_FEATURES,
   meshCertificateRecord,
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
@@ -240,8 +241,9 @@ export async function startMeshResponder(
           let accepted: ReturnType<typeof acceptMeshInitiator>;
           try {
             accepted = acceptMeshInitiator({
-              staticPrivateKey: staticKey.privateKey,
+              staticKey,
               first: record,
+              features: MESH_SUPPORTED_FEATURES,
             });
           } catch {
             // As the real responder does: a first message it cannot answer ends the connection.
@@ -250,6 +252,7 @@ export async function startMeshResponder(
           peer?.send(accepted.reply);
           const live: MeshChannel = createMeshChannel({
             transport: accepted.transport,
+            features: accepted.features,
             role: "responder",
             write: (bytes) => peer?.send(bytes),
             accept: (streamId, kind) => {
