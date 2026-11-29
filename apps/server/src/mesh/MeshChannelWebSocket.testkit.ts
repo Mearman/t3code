@@ -1,8 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - A raw WebSocket client writes frames to the route itself.
 import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
+import * as NodeTimers from "node:timers";
 
 import { MESH_MAX_RECORD_BYTES } from "@t3tools/shared/mesh/channel";
+
+import { ANSWER_WITHIN_MS } from "./MeshChannel.testkit.ts";
 
 // RFC 6455, section 1.3.
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -176,6 +179,9 @@ export const probeWebSocket = (
         if (options.frames === undefined || options.frames.length === 0) return settle(undefined);
         rest = received.subarray(end + 4);
         for (const frame of options.frames ?? []) socket.write(frame);
+        // A responder that never closes after the frames answers with no code.
+        // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
+        NodeTimers.setTimeout(() => settle(undefined), ANSWER_WITHIN_MS).unref();
       }
       for (const frame of frames.push(rest)) {
         if (frame.opcode === OPCODE.close) {

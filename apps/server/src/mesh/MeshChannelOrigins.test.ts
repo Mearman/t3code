@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - a real-time bound while the test clock is held.
+import * as NodeTimers from "node:timers";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -288,9 +291,24 @@ const serverLayer = (options: {
     ),
   );
 
+// Real time an admission may take: it never waits on a read, so this only bounds a broken one.
+const ADMISSION_WITHIN_MS = 2_000;
+
 /** Whether a page at `origin` that dialled its own host is admitted, arriving on loopback. */
 const admits = (origin: string) =>
   Effect.flatMap(MeshChannelOrigins, (origins) => origins.known).pipe(
+    Effect.raceFirst(
+      Effect.promise(
+        () =>
+          new Promise<never>((_, reject) =>
+            // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
+            NodeTimers.setTimeout(
+              () => reject(new Error("The admission waited on a read.")),
+              ADMISSION_WITHIN_MS,
+            ).unref(),
+          ),
+      ),
+    ),
     Effect.map((current) => {
       const url = new URL(origin);
       return admitsMeshOrigin(

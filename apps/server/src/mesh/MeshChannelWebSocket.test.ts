@@ -21,6 +21,7 @@ import { WebSocket } from "ws";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import {
+  ANSWER_WITHIN_MS,
   certified,
   closesWithin,
   MESH_TRANSPORTS,
@@ -28,6 +29,7 @@ import {
   rawChannel,
   requestOver,
   serveMachine,
+  settlesWithin,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 import { machineNames } from "./MeshChannelOrigins.ts";
@@ -276,7 +278,9 @@ describe("frames", () => {
         const raw = yield* openWs(b);
         expect(raw.channel).toBeDefined();
         raw.socket.write(clientFrame(0x80 | OPCODE.text, Buffer.from("hello")));
-        expect(yield* Effect.promise(() => raw.closeCode)).toBe(1003);
+        expect(
+          yield* Effect.promise(() => settlesWithin(raw.closeCode, ANSWER_WITHIN_MS, undefined)),
+        ).toBe(1003);
       }),
     ),
   );
@@ -695,8 +699,8 @@ describe("ws streams", () => {
           const raw = yield* openWs(b);
           const channel = raw.channel;
           if (channel === undefined) return yield* Effect.die("no channel");
-          const reset = yield* Effect.promise(
-            () =>
+          const reset = yield* Effect.promise(() =>
+            settlesWithin(
               new Promise<string>((resolve) => {
                 channel.open(kind, new Uint8Array(0), {
                   data: () => resolve("data"),
@@ -705,6 +709,9 @@ describe("ws streams", () => {
                   credit: () => {},
                 });
               }),
+              ANSWER_WITHIN_MS,
+              "no answer",
+            ),
           );
           expect(reset).toBe("reset");
           const answer = yield* requestOver(
