@@ -13,6 +13,7 @@ import {
   MESH_ROUTE_PROBE_BURST,
   MESH_ROUTE_PROBE_INTERVAL_MS,
   MESH_ROUTE_PROBE_REFILL_MS,
+  MESH_ROUTE_REPRICE_MS,
   MESH_ROUTE_SWITCH_DWELL_MS,
 } from "@t3tools/shared/mesh/routes";
 import { expect, it } from "@effect/vitest";
@@ -22,6 +23,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -147,6 +149,23 @@ const holdThrough = (a: Linking, identity: MeshIdentityKeyPair, ms: number, id: 
     Effect.provide(a.context),
   );
 
+/**
+ * Whether one more request rides the first connection through `tap`, the channel opened first,
+ * with no other connection carrying its bytes. Re-pricing handshakes open and close others.
+ */
+const ridesFirstChannel = (a: Linking, identity: MeshIdentityKeyPair, tap: Tap) =>
+  Effect.gen(function* () {
+    const before = tap.sentBy();
+    expect(yield* askThrough(a, identity)).toBe(200);
+    const after = tap.sentBy();
+    const others = (counts: ReadonlyArray<number>) =>
+      counts.slice(1, before.length).reduce((total, bytes) => total + bytes, 0);
+    return (after[0] ?? 0) > (before[0] ?? 0) && others(after) === others(before);
+  });
+
+/** A delay per chunk far above a loaded machine's handshake jitter, for routes meant to be equal. */
+const EQUAL_PATH_MS = 40;
+
 const bytesSent = (tap: { readonly sent: ReadonlyArray<Buffer> }) =>
   tap.sent.reduce((total, chunk) => total + chunk.length, 0);
 
@@ -261,8 +280,10 @@ it.effect("stays on a route whose open channel answers slowly while its handshak
   Effect.scoped(
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine(LONG_LIVED);
-      const live = yield* tapTo(b.url);
-      const other = yield* tapTo(b.url);
+      // Both routes cost the same by construction: each chunk is this late, which buries the
+      // jitter a loaded machine adds to a handshake, so only the slow answers could move it.
+      const live = yield* tapTo(b.url, { delayMs: EQUAL_PATH_MS });
+      const other = yield* tapTo(b.url, { delayMs: EQUAL_PATH_MS });
       const entry = yield* entryFor(box, identity, live.url, other.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
@@ -274,11 +295,8 @@ it.effect("stays on a route whose open channel answers slowly while its handshak
         yield* nextRound(a);
         expect(yield* askThrough(a, identity)).toBe(200);
       }
-      expect(live.connections()).toBe(1);
-      // And it is still the route requests ride.
-      const before = bytesSent(live);
-      expect(yield* askThrough(a, identity)).toBe(200);
-      expect(bytesSent(live)).toBeGreaterThan(before);
+      // Requests still ride the channel opened first: the route never moved.
+      expect(yield* ridesFirstChannel(a, identity, live)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -316,8 +334,8 @@ it.effect("does not count a slow but working open channel down", () =>
       for (let round = 0; round < 2 * MESH_ROUTE_DOWN_AFTER_FAILURES; round++) {
         yield* nextRound(a);
       }
-      expect(yield* askThrough(a, identity)).toBe(200);
-      expect(slow.connections()).toBe(1);
+      // Its channel was never closed as down: requests still ride the one opened first.
+      expect(yield* ridesFirstChannel(a, identity, slow)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -781,13 +799,16 @@ it.effect("reuses the open channel when the chosen route fails, instead of openi
       yield* a.channels.setRoutes(() => entries);
       expect(yield* askThrough(a, identity)).toBe(200);
 
-      // The fast route is measured within the dwell, so it does not take over yet, and goes dark.
+      // The fast route is priced by two handshakes inside the dwell, at once and an interval later,
+      // so it does not take over yet; then it goes dark.
       entries = [yield* entryFor(box, identity, slow.url, fast.url)];
-      yield* TestClock.adjust("10 seconds");
+      yield* a.channels.probe;
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
       yield* a.channels.probe;
       fast.goDark();
-      // Past the dwell the slow route is measured again and the fast one is chosen, though dark.
-      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_SWITCH_DWELL_MS));
+      // Its next probe fails once: still working, now past the dwell, so the chooser picks it, but a
+      // failed probe opens no channel. The request dials it, fails, and falls to the open channel.
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
       yield* a.channels.probe;
       const opened = slow.connections();
       expect(yield* askThrough(a, identity)).toBe(200);
@@ -926,6 +947,115 @@ it.effect("a ticket survives a dial that fails, and goes with the next one that 
       first.goDark();
       expect(yield* askAfterClose(a, identity)).toBe(200);
       expect(concatenated(second.sent.slice(sentSecond))).toContain("t3-mesh-ticket");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a channel carrying its full share of streams is not counted down by its check", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const live = yield* tapTo(b.url);
+      const other = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url, other.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // Requests held open until the channel takes no more streams, each answered long after the
+      // rounds; the first one the channel refuses ends the filling.
+      const held: Array<Fiber.Fiber<number, unknown>> = [];
+      for (let index = 0; ; index++) {
+        const entered = holdEntered(`full-${index}`);
+        const fiber = yield* Effect.forkChild(holdThrough(a, identity, 600_000, `full-${index}`));
+        const refused = yield* Effect.promise(() => entered).pipe(
+          Effect.as(false),
+          Effect.raceFirst(Fiber.await(fiber).pipe(Effect.as(true))),
+        );
+        if (refused) break;
+        held.push(fiber);
+      }
+      expect(held.length).toBeGreaterThan(0);
+      for (let round = 0; round < 2 * MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
+      const first = held[0];
+      if (first === undefined) return yield* Effect.die("no requests");
+      // Still in flight: the channel it rides was not closed as a route found down.
+      expect(Option.isNone(yield* exitWithin(first, 1_000))).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("says a machine whose every route is down did not answer, not that none was heard", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const dark = yield* tapTo(b.url);
+      dark.goDark();
+      const entry = yield* entryFor(box, identity, dark.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      const fingerprint = meshIdentityFingerprint(identity.publicKey);
+      const messages: Array<string> = [];
+      for (let attempt = 0; attempt <= MESH_ROUTE_DOWN_AFTER_FAILURES; attempt++) {
+        messages.push((yield* Effect.flip(a.channels.open(fingerprint, "Box"))).message);
+      }
+      for (const message of messages) expect(message).toContain("did not answer");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("closes a channel retiring over a route found down, failing what is left on it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // No keepalive, which would close the dark channel itself: only the chooser's close can.
+      const { identity, b, a } = yield* routedMachine(
+        { ...LONG_LIVED, features: 0 },
+        { quickProbe: true },
+      );
+      const slow = yield* tapTo(b.url, { delayMs: 40 });
+      const fast = yield* tapTo(b.url);
+      let entries = [yield* entryFor(box, identity, slow.url)];
+      yield* a.channels.setRoutes(() => entries);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // A request stays in flight on the slow route while a cheaper one takes over, so the slow
+      // channel retires; then the slow route goes dark under it.
+      const entered = holdEntered("retire");
+      const stuck = yield* Effect.forkChild(holdThrough(a, identity, 600_000, "retire"));
+      yield* Effect.promise(() => entered);
+      entries = [yield* entryFor(box, identity, slow.url, fast.url)];
+      for (let round = 0; round < 3; round++) {
+        yield* TestClock.adjust(Duration.millis(MESH_ROUTE_SWITCH_DWELL_MS));
+        yield* a.channels.probe;
+      }
+      expect(yield* askThrough(a, identity)).toBe(200);
+      slow.goDark();
+      for (let round = 0; round < 2 * MESH_ROUTE_DOWN_AFTER_FAILURES; round++) {
+        yield* TestClock.adjust(Duration.millis(MESH_ROUTE_DOWN_REPROBE_MS));
+        yield* a.channels.probe;
+      }
+      const ended = yield* exitWithin(stuck, SETTLE_MS);
+      expect(Option.isSome(ended) && Exit.isFailure(ended.value)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("re-prices the open route with a channel it then closes, keeping the open one", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const live = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // Past the re-pricing interval the open route is handshaken again over a second channel.
+      const rounds = Math.ceil(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS) + 1;
+      for (let round = 0; round < rounds; round++) yield* nextRound(a);
+      expect(live.connections()).toBeGreaterThan(1);
+      // Requests still ride the first channel: the re-pricing one was closed, not adopted.
+      const before = live.sentBy();
+      expect(yield* askThrough(a, identity)).toBe(200);
+      const after = live.sentBy();
+      expect((after[0] ?? 0) - (before[0] ?? 0)).toBeGreaterThan(0);
+      expect(after.slice(1).reduce((x, y) => x + y, 0)).toBe(
+        before.slice(1).reduce((x, y) => x + y, 0),
+      );
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

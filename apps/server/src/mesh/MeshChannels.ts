@@ -445,11 +445,7 @@ const makeMeshChannels = (options: {
   const tickets = new Map<string, string>();
 
   /** A channel that takes no new streams: requests go to a fresh one, its own streams finish. */
-  // Channels whose machine drained them: a measurement they refuse says nothing about the route.
-  const drained = new WeakSet<MeshChannel>();
-
   const onDrain = (machine: Machine, channel: MeshChannel) => {
-    drained.add(channel);
     if (machine.current?.channel !== channel) return;
     const key = machine.current.key;
     machine.current = undefined;
@@ -527,12 +523,11 @@ const makeMeshChannels = (options: {
    */
   const measureOpen = async (machine: Machine, current: NonNullable<Machine["current"]>) => {
     const origin = meshOriginFor(machine.fingerprint);
+    const signal = AbortSignal.timeout(options.probeTimeoutMs);
     try {
       const response = await send(
         current.channel,
-        new Request(`${origin}${MESH_PROBE_PATH}`, {
-          signal: AbortSignal.timeout(options.probeTimeoutMs),
-        }),
+        new Request(`${origin}${MESH_PROBE_PATH}`, { signal }),
         undefined,
         () => {},
       );
@@ -541,7 +536,9 @@ const makeMeshChannels = (options: {
       // handshakes that price every other route: it only says the route still works.
       machine.router.alive(current.key, options.nowMillis());
     } catch {
-      if (!drained.has(current.channel)) machine.router.failed(current.key, options.nowMillis());
+      // Only silence is a route failure. A stream refused (the channel full here, or draining
+      // there) or reset was answered or never sent, so the route is judged by its next check.
+      if (signal.aborted) machine.router.failed(current.key, options.nowMillis());
     }
   };
 
@@ -564,7 +561,9 @@ const makeMeshChannels = (options: {
         failures.push(isMeshChannelError(error) ? error.failure : "unreachable");
       }
     }
-    const worst = FAILURE_ORDER.find((failure) => failures.includes(failure)) ?? "no_route";
+    // Routes known but every one down and waiting is a machine that stopped answering.
+    const fallback = machine.router.order().length > 0 ? "unreachable" : "no_route";
+    const worst = FAILURE_ORDER.find((failure) => failures.includes(failure)) ?? fallback;
     throw channelError(worst);
   };
 
@@ -605,9 +604,10 @@ const makeMeshChannels = (options: {
     }
     refresh(machine);
     const current = machine.current;
-    // An open channel's route is checked inside it for free, unless its round trip predates a
-    // network change: then it is measured by a handshake, as every route it is compared with is.
-    const fresh = current !== undefined && !machine.router.isStale(current.key);
+    // An open channel's route is checked inside it for free, unless its price predates a network
+    // change or the re-pricing interval: then a handshake prices it, as every other route is.
+    const fresh =
+      current !== undefined && !machine.router.needsHandshake(current.key, options.nowMillis());
     const free = new Set(fresh ? [current.key] : []);
     const due = machine.router.dueProbes(options.nowMillis(), free);
     const open =

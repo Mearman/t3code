@@ -325,6 +325,8 @@ export interface Tap {
   readonly received: Array<Buffer>;
   readonly server: NodeNet.Server;
   readonly sockets: Set<NodeNet.Socket>;
+  /** Bytes the initiator sent on each connection through the tap, in the order they opened. */
+  readonly sentBy: () => ReadonlyArray<number>;
   /** Connections made through the tap, and those still open. */
   readonly connections: () => number;
   readonly open: () => number;
@@ -377,6 +379,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
           const holdWaiting: Array<() => void> = [];
           const closing: Array<() => void> = [];
           const slowed: Array<{ delayMs: number }> = [];
+          const perConnection: Array<number> = [];
           const later = (lag: { delayMs: number }, act: () => void) => {
             const delayMs = (options.delayMs ?? 0) + lag.delayMs;
             if (delayMs === 0) return act();
@@ -396,6 +399,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
             if (dark) return client.destroy();
             const lag = { delayMs: 0 };
             slowed.push(lag);
+            const index = perConnection.push(0) - 1;
             const upstream = NodeNet.connect(Number(target.port), target.hostname);
             for (const socket of [client, upstream]) {
               sockets.add(socket);
@@ -410,6 +414,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
             client.on("data", (chunk: Buffer) => {
               if (dark) return void waiting.splice(0).forEach((wake) => wake());
               sent.push(chunk);
+              perConnection[index] = (perConnection[index] ?? 0) + chunk.length;
               later(lag, () => upstream.write(chunk));
             });
             upstream.on("data", (chunk: Buffer) => {
@@ -431,6 +436,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               server,
               sockets,
               connections: () => connections,
+              sentBy: () => [...perConnection],
               // Each connection through the tap is two sockets, one each side.
               open: () => Math.floor(sockets.size / 2),
               goDark: () => {
