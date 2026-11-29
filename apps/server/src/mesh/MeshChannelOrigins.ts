@@ -197,8 +197,9 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const endpoint = yield* CloudManagedEndpointRuntime.CloudManagedEndpointRuntime;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    // Validated as an origin: the scheme, host and port alone.
     const hostedApp = yield* agentApprovalAppUrlConfig;
-    const origins = new Set([...trustedBrowserOrigins(config), new URL(hostedApp).origin]);
+    const origins = new Set([...trustedBrowserOrigins(config), hostedApp]);
     const connectHost = yield* staleWhileRevalidate(
       endpoint.inspectConnector.pipe(Effect.map((facts) => facts?.hostname ?? undefined)),
       undefined,

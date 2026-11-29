@@ -200,6 +200,11 @@ describe("frames", () => {
       code: 1003,
     },
     {
+      name: "an empty text message",
+      frames: [clientFrame(0x80 | OPCODE.text, new Uint8Array(0))],
+      code: 1003,
+    },
+    {
       // Every text message is refused alike, never judged as UTF-8 first.
       name: "a text message that is not UTF-8",
       frames: [clientFrame(0x80 | OPCODE.text, Uint8Array.of(0xff, 0xfe))],
@@ -470,6 +475,7 @@ describe("origins", () => {
 
   it.effect.each([
     { name: "null", origin: () => "null" },
+    { name: "an empty Origin header", origin: () => "" },
     { name: "an empty host", origin: () => "http://" },
     { name: "a file page", origin: () => "file://" },
     { name: "another site", origin: () => "https://example.com" },
@@ -678,6 +684,36 @@ describe("admission rate", () => {
 });
 
 describe("ws streams", () => {
+  it.effect.each(["control", "relay"] as const)(
+    "refuses a %s stream the initiator opens, and keeps the channel",
+    (kind) =>
+      live(
+        Effect.gen(function* () {
+          const b = yield* machine();
+          const raw = yield* openWs(b);
+          const channel = raw.channel;
+          if (channel === undefined) return yield* Effect.die("no channel");
+          const reset = yield* Effect.promise(
+            () =>
+              new Promise<string>((resolve) => {
+                channel.open(kind, new Uint8Array(0), {
+                  data: () => resolve("data"),
+                  end: () => resolve("end"),
+                  reset: () => resolve("reset"),
+                  credit: () => {},
+                });
+              }),
+          );
+          expect(reset).toBe("reset");
+          const answer = yield* requestOver(
+            channel,
+            "GET /.well-known/t3/environment HTTP/1.1\r\nHost: x\r\n\r\n",
+          );
+          expect(Number(answer.slice(9, 12))).toBe(200);
+        }),
+      ),
+  );
+
   /** A WebSocket client whose connection is a `ws` stream of `raw`'s channel. */
   const socketOver = (raw: Effect.Success<ReturnType<typeof openWs>>) =>
     Effect.promise(

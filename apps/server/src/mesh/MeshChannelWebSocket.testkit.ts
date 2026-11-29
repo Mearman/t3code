@@ -172,6 +172,8 @@ export const probeWebSocket = (
         status = Number(head.split(" ")[1]);
         if (status !== 101) return settle(undefined);
         if (!head.includes(webSocketAcceptKey(key))) return reject(new Error("A bad accept key."));
+        // With nothing to write, the head is the whole answer: never wait for a close that may not come.
+        if (options.frames === undefined || options.frames.length === 0) return settle(undefined);
         rest = received.subarray(end + 4);
         for (const frame of options.frames ?? []) socket.write(frame);
       }
