@@ -447,7 +447,7 @@ async function connectWith(
   return { socket, far: await far };
 }
 
-describe("what the inspection found in the WebSocket client", () => {
+describe("the WebSocket client when its source, server or caller fails", () => {
   it.each(["throw", "short"] as const)(
     "fails the connection, with nothing of the message on the wire, when the random source fails (%s) mid-message",
     async (how) => {
@@ -610,4 +610,132 @@ describe("what the inspection found in the WebSocket client", () => {
       expect(new TextDecoder().decode(await readAll(far))).toBe("mine");
     },
   );
+});
+
+describe("the WebSocket client's edges", () => {
+  it("lets go of close()'s signal once the close has resolved", async () => {
+    const { socket, far } = await connected();
+    const listeners = new Set<() => void>();
+    const signal = {
+      aborted: false,
+      addEventListener: (_type: "abort", listener: () => void) => void listeners.add(listener),
+      removeEventListener: (_type: "abort", listener: () => void) =>
+        void listeners.delete(listener),
+    };
+    const closing = socket.close(1000, "", { signal });
+    expect(await far.next()).toMatchObject({ type: "close" });
+    expect(listeners.size).toBe(1);
+    await far.send({ fin: true, opcode: "close", payload: Uint8Array.of(0x03, 0xe8) });
+    expect(await closing).toMatchObject({ clean: true });
+    expect(listeners.size).toBe(0);
+  });
+
+  it("fails a connect whose key draw throws as random_failed, before anything is sent", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    expect(
+      await failureOf(
+        connectMeshWebSocket(stream, {
+          url: URL_,
+          random: () => {
+            throw new Error("no entropy");
+          },
+        }),
+      ),
+    ).toEqual({ reason: "random_failed", closeCode: undefined });
+    await stream.end();
+    expect([...(await readAll(await link.accepted()))]).toEqual([]);
+  });
+
+  it.each(["websocket, foo", "foo, websocket"])(
+    "refuses a 101 whose Upgrade is %s",
+    async (upgrade) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      void link.accepted().then((far) =>
+        server(far).handshake((request) =>
+          buildHttpResponseHead({
+            status: 101,
+            reason: "Switching Protocols",
+            headers: [
+              ["upgrade", upgrade],
+              ["connection", "Upgrade"],
+              [
+                "sec-websocket-accept",
+                webSocketAccept(httpHeaderValues(request.headers, "sec-websocket-key")[0] ?? ""),
+              ],
+            ],
+            framing: { type: "none" },
+          }),
+        ),
+      );
+      expect(
+        await failureOf(
+          connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }),
+        ),
+      ).toMatchObject({
+        reason: "handshake_failed",
+      });
+    },
+  );
+
+  it("resets the stream on a protocol failure while a send waits for credit the server withholds", async () => {
+    const resets: Array<string> = [];
+    let id = 0;
+    const parser = createHttpRequestParser({});
+    const link: ReturnType<typeof meshChannelPair> = meshChannelPair({
+      accept: (streamId) => {
+        id = streamId;
+        return {
+          data: (data) => {
+            for (const event of parser.push(data)) {
+              if (event.type !== "head") continue;
+              // Only the handshake's bytes are taken, so the window for later frames never reopens.
+              link.responder.consume(id, data.length);
+              const key = httpHeaderValues(event.head.headers, "sec-websocket-key")[0] ?? "";
+              link.responder.send(
+                id,
+                buildHttpResponseHead({
+                  status: 101,
+                  reason: "Switching Protocols",
+                  headers: [
+                    ["upgrade", "websocket"],
+                    ["connection", "Upgrade"],
+                    ["sec-websocket-accept", webSocketAccept(key)],
+                  ],
+                  framing: { type: "none" },
+                }),
+              );
+            }
+          },
+          end: () => {},
+          reset: (code) => void resets.push(code),
+          credit: () => {},
+        };
+      },
+    });
+    const { stream } = link.open();
+    const socket = await connectMeshWebSocket(stream, {
+      url: URL_,
+      random: countingRandom().random,
+    });
+    void socket.send(new Uint8Array(1024 * 1024)).catch(() => {});
+    await link.drain();
+    // A masked frame from the server is a protocol error (RFC 6455 section 5.1).
+    link.responder.send(
+      id,
+      encodeWebSocketFrame({
+        fin: true,
+        opcode: "text",
+        payload: encoder.encode("x"),
+        mask: Uint8Array.of(1, 2, 3, 4),
+      }),
+    );
+    expect(await failureOf(socket.receive())).toEqual({
+      reason: "protocol_error",
+      closeCode: 1002,
+    });
+    await link.drain();
+    expect(resets).toEqual(["cancel"]);
+  });
 });

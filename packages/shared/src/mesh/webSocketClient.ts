@@ -60,7 +60,7 @@ export interface MeshWebSocket {
   /** The next message or pong, or how the connection closed (repeated once closed). */
   receive(): Promise<MeshWebSocketEvent>;
   /**
-   * Starts the closing handshake with `code` (1000, or 3000 to 4999 as the WebSocket API allows) and resolves when the server's close arrives (`clean`) or the stream ends without one (1006). Messages still arriving meanwhile are passed over. A server that never answers is bounded by `signal`: aborting it resets the stream and resolves with 1006. The client holds no timer of its own, so the caller's clock sets the bound.
+   * Starts the closing handshake with `code` (1000, or 3000 to 4999 as the WebSocket API allows) and resolves when the server's close arrives (`clean`) or the stream ends without one (1006). Messages still arriving meanwhile are passed over. A server that is alive but never answers is bounded only by `signal`, so a caller always passes one that its platform clock aborts after a close-handshake deadline (the client runtime does): aborting resets the stream with `cancel` and resolves `{ code: 1006, clean: false }`. No shared module holds a timer; without a signal, `close` waits until the server answers or the stream ends.
    */
   close(
     code?: number,
@@ -227,19 +227,23 @@ function openSocket(
   };
 
   /** Fails the connection: its close code goes out if a frame can still be masked, then the stream is reset. */
+  /**
+   * Fails the connection and resets the stream now. The close frame with its code is handed to the stream first, behind any frame already there, never behind frames still queued here: a server withholding credit cannot hold the reset back.
+   */
   const fail = (error: MeshWebSocketError): never => {
     failure = error;
     if (!closeSent && error.closeCode !== undefined) {
       closeSent = true;
       try {
-        void frames([{ opcode: "close", payload: closePayload(error.closeCode), fin: true }]).catch(
-          () => {},
-        );
+        const payload = closePayload(error.closeCode);
+        void stream
+          .write(encodeWebSocketFrame({ fin: true, opcode: "close", payload, mask: drawMask() }))
+          .catch(() => {});
       } catch {
         // No mask for the close frame: the reset alone ends the connection.
       }
     }
-    void writes.then(() => stream.reset());
+    stream.reset();
     throw error;
   };
 
@@ -281,15 +285,9 @@ function openSocket(
         try {
           queue.push(...reader.push(chunk));
         } catch (error) {
-          fail(
-            isMeshWebSocketError(error)
-              ? error
-              : new MeshWebSocketError({
-                  reason: "protocol_error",
-                  detail: String(error),
-                  closeCode: WebSocketCloseCode.protocolError,
-                }),
-          );
+          // The reader throws only `MeshWebSocketError`; anything else is a bug, and surfaces as one.
+          if (!isMeshWebSocketError(error)) throw error;
+          fail(error);
         }
         continue;
       }
