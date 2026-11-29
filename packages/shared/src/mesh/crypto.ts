@@ -9,7 +9,7 @@ import { sha256 } from "@noble/hashes/sha2";
 export interface MeshPrimitives {
   /** The X25519 public key of a 32-byte private key. */
   x25519PublicKey(privateKey: Uint8Array): Uint8Array;
-  /** X25519 agreement. Throws on a public key whose shared secret would be all zeros. */
+  /** X25519 agreement. The channel never passes a key of small order (it refuses those itself), so any throw is a fault of the provider, never the peer's. */
   x25519SharedSecret(privateKey: Uint8Array, publicKey: Uint8Array): Uint8Array;
   /** Strict RFC 8032 Ed25519 verification: a non-canonical encoding does not verify. */
   ed25519Verify(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array): boolean;

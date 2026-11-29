@@ -208,6 +208,67 @@ describe("a fault on this side while reading the reply or the certificate", () =
     expect({ failure, resets: a.resets }).toEqual({ failure: "internal", resets: ["local"] });
   });
 
+  it("is internal when the provider's key agreement throws for a key that is usable", async () => {
+    for (const failingCall of [1, 2]) {
+      const pinned = pinnedResponder();
+      const { a, b } = memoryTransportPair();
+      serveResponder(b.transport, { ...pinned, features: 0 });
+      const base = seededRandom().crypto;
+      // The first agreement is with the certified static key, the second with the reply's ephemeral key.
+      let calls = 0;
+      const crypto: MeshCrypto = {
+        ...base,
+        x25519SharedSecret: (...args) => {
+          calls += 1;
+          if (calls === failingCall) throw new Error("native module failed");
+          return base.x25519SharedSecret(...args);
+        },
+      };
+      const failure = await failureOf(
+        openInitiator(a.transport, pinned.identity.publicKey, { crypto }).opening,
+      );
+      expect({ failingCall, failure, resets: a.resets }).toEqual({
+        failingCall,
+        failure: "internal",
+        resets: ["local"],
+      });
+    }
+  });
+
+  it("is identity_refused for a small-order key in the reply, found before any provider call", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    void b.transport.write(pinned.certificate);
+    void (async () => {
+      const chunk = await b.transport.read();
+      const [first] = createMeshRecordReader().push(chunk ?? EMPTY);
+      if (first === undefined) return;
+      // An ephemeral key of order 4 (u = 1), followed by bytes of an encrypted payload's shape.
+      const reply = new Uint8Array(32 + 4 + 16);
+      reply[0] = 1;
+      void b.transport.write(meshRecord(reply));
+    })();
+    const base = seededRandom().crypto;
+    let calls = 0;
+    const crypto: MeshCrypto = {
+      ...base,
+      // A provider that would fail any agreement after the first: the reply's key must be refused without asking it.
+      x25519SharedSecret: (...args) => {
+        calls += 1;
+        if (calls > 1) throw new Error("the provider was asked");
+        return base.x25519SharedSecret(...args);
+      },
+    };
+    const failure = await failureOf(
+      openInitiator(a.transport, pinned.identity.publicKey, { crypto }).opening,
+    );
+    expect({ failure, calls, resets: a.resets }).toEqual({
+      failure: "identity_refused",
+      calls: 1,
+      resets: ["violation"],
+    });
+  });
+
   it.each([
     ["all zeros", new Uint8Array(32)],
     ["the point u = 1", Uint8Array.from({ length: 32 }, (_, index) => (index === 0 ? 1 : 0))],

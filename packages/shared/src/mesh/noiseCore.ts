@@ -44,21 +44,38 @@ function checkLocalPublicKey(publicKey: Uint8Array) {
   if (publicKey.length !== KEY_BYTES) throw invalidInput("An X25519 public key is 32 bytes.");
 }
 
-// Only reached with a key the peer sent, so a failure is the peer's.
+const FIELD_PRIME = 2n ** 255n - 19n;
+// The u-coordinates of every point of small order on Curve25519 and its twist (orders 2, 4 and 8, as libsodium lists them); an agreement with one yields an all-zero secret.
+const SMALL_ORDER_U = new Set([
+  0n,
+  1n,
+  FIELD_PRIME - 1n,
+  325606250916557431795983626356110631294008115727848805560023387167927233504n,
+  39382357235489614581723060781553021112529911719440698176882885853963445705823n,
+]);
+
+/** Whether an X25519 public key is a point of small order, read as RFC 7748 decodes it: little-endian, the top bit cleared, then reduced modulo p. */
+export function isSmallOrderX25519Key(publicKey: Uint8Array): boolean {
+  let u = 0n;
+  for (const [index, byte] of publicKey.entries()) {
+    u |= BigInt(index === KEY_BYTES - 1 ? byte & 0x7f : byte) << BigInt(8 * index);
+  }
+  return SMALL_ORDER_U.has(u % FIELD_PRIME);
+}
+
+// A small-order key is the peer's, so it is refused here, before the provider sees it; anything the provider throws for any other key is a fault on this side and passes through.
 function dh(
   privateKey: Uint8Array,
   remotePublicKey: Uint8Array,
   primitives = nobleMeshPrimitives,
 ): Uint8Array {
-  try {
-    return primitives.x25519SharedSecret(privateKey, remotePublicKey);
-  } catch {
-    // noble rejects a small-order public key, whose shared secret would be all zeros.
+  if (isSmallOrderX25519Key(remotePublicKey)) {
     throw new MeshProtocolError({
       reason: "invalid_key",
-      detail: "The peer's X25519 public key is not usable.",
+      detail: "The peer's X25519 public key is of small order.",
     });
   }
+  return primitives.x25519SharedSecret(privateKey, remotePublicKey);
 }
 
 function concat(...parts: ReadonlyArray<Uint8Array>): Uint8Array<ArrayBuffer> {
@@ -219,13 +236,11 @@ export function createNkInitiatorCore(
   const responderStatic = options.responderStaticPublicKey;
   checkLocalPublicKey(responderStatic);
   const e = localKeyPair(options.ephemeralPrivateKey, primitives);
-  // Derived up front so an unusable pinned key is refused here, before any state changes.
-  let es: Uint8Array;
-  try {
-    es = primitives.x25519SharedSecret(e.privateKey, responderStatic);
-  } catch {
-    throw invalidInput("The pinned X25519 public key is not usable.");
+  // Derived up front so an unusable pinned key is refused here, before any state changes; a provider that throws for a usable key passes its error through.
+  if (isSmallOrderX25519Key(responderStatic)) {
+    throw invalidInput("The pinned X25519 public key is of small order.");
   }
+  const es = primitives.x25519SharedSecret(e.privateKey, responderStatic);
   const state = new SymmetricState(options.prologue, primitives);
   state.mixHash(responderStatic);
   let step: "first" | "second" | "done" = "first";
