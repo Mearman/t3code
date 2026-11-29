@@ -2,11 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import { type ByteStream, MeshByteStreamError } from "./byteStream.ts";
-import {
-  createHttpRequestParser,
-  type HttpRequestHead,
-  MeshHttpError,
-} from "./http1.ts";
+import { createHttpRequestParser, type HttpRequestHead, MeshHttpError } from "./http1.ts";
 import { type MeshHttpResponse, sendMeshHttpRequest, upgradeMeshHttp } from "./httpClient.ts";
 import { meshChannelPair, readAll, settle } from "./meshStreams.testkit.ts";
 import { MESH_STREAM_WINDOW_BYTES } from "./mux.ts";
@@ -140,7 +136,12 @@ describe("sending HTTP/1.1 requests over a byte stream", () => {
     ["HEAD", "HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", ""],
     ["204", "GET", "HTTP/1.1 204 No Content\r\n\r\n", ""],
     ["304", "GET", "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", ""],
-    ["an interim 100", "GET", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx", "x"],
+    [
+      "an interim 100",
+      "GET",
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx",
+      "x",
+    ],
   ])("reads a %s response arriving a byte at a time", async (_name, method, raw, expected) => {
     const link = meshChannelPair();
     const { stream } = link.open();
@@ -160,7 +161,9 @@ describe("sending HTTP/1.1 requests over a byte stream", () => {
     const outcome = (async () => {
       const far = await link.accepted();
       await readRequest(far);
-      await far.write(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"));
+      await far.write(
+        encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"),
+      );
       return farOutcome(far);
     })();
     expect(await reasonOf(sendMeshHttpRequest(stream, { method: "GET", url: ORIGIN }))).toBe(
@@ -305,7 +308,11 @@ describe("upgrading over a byte stream", () => {
     const serving = (async () => {
       const far = await link.accepted();
       const request = await readRequest(far);
-      await far.write(encoder.encode("HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\nearly"));
+      await far.write(
+        encoder.encode(
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\nearly",
+        ),
+      );
       const said = await far.read();
       await far.write(said ?? new Uint8Array(0));
       await far.end();
@@ -335,7 +342,9 @@ describe("upgrading over a byte stream", () => {
     void (async () => {
       const far = await link.accepted();
       await readRequest(far);
-      await far.write(encoder.encode("HTTP/1.1 426 Upgrade Required\r\nContent-Length: 2\r\n\r\nno"));
+      await far.write(
+        encoder.encode("HTTP/1.1 426 Upgrade Required\r\nContent-Length: 2\r\n\r\nno"),
+      );
       await far.end();
     })();
     const upgraded = await upgradeMeshHttp(stream, { url: ORIGIN, protocol: "echo" });

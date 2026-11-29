@@ -327,8 +327,14 @@ describe("parsing HTTP/1.1 responses", () => {
 
   // Each row is a framing or syntax rule; any one of them read leniently lets a peer smuggle.
   it.each([
-    ["content-length and transfer-encoding together", "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n"],
-    ["transfer-encoding and content-length together", "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n"],
+    [
+      "content-length and transfer-encoding together",
+      "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n",
+    ],
+    [
+      "transfer-encoding and content-length together",
+      "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n",
+    ],
     ["two equal content-lengths", "Content-Length: 3\r\nContent-Length: 3\r\n"],
     ["two different content-lengths", "Content-Length: 3\r\nContent-Length: 4\r\n"],
     ["a content-length list", "Content-Length: 3, 3\r\n"],
@@ -398,7 +404,9 @@ describe("parsing HTTP/1.1 responses", () => {
     const long = bytes(`HTTP/1.1 200 OK\r\nX-A: ${"a".repeat(HTTP_MAX_HEAD_BYTES)}`);
     expect(reasonOf(() => response().push(long))).toBe("too_large");
     const fits = `HTTP/1.1 200 OK\r\nX-A: \r\n\r\n`;
-    const exact = bytes(fits.replace("X-A: ", `X-A: ${"a".repeat(HTTP_MAX_HEAD_BYTES - fits.length)}`));
+    const exact = bytes(
+      fits.replace("X-A: ", `X-A: ${"a".repeat(HTTP_MAX_HEAD_BYTES - fits.length)}`),
+    );
     expect(exact.length).toBe(HTTP_MAX_HEAD_BYTES);
     expect(feed(response(), exact, [], true).ending).toBe("complete");
     const over = bytes(
@@ -429,9 +437,9 @@ describe("parsing HTTP/1.1 responses", () => {
     expect(refusal(small, ok("", "abcde"), true)).toBe("too_large");
     // A content-length too long to be a safe integer is refused without arithmetic on it.
     expect(refusal(response, ok("Content-Length: 99999999999999999999\r\n"))).toBe("too_large");
-    expect(
-      refusal(response, ok("Transfer-Encoding: chunked\r\n", `${"f".repeat(17)}\r\n`)),
-    ).toBe("too_large");
+    expect(refusal(response, ok("Transfer-Encoding: chunked\r\n", `${"f".repeat(17)}\r\n`))).toBe(
+      "too_large",
+    );
   });
 
   it("bounds a chunk-size line", () => {
@@ -454,7 +462,10 @@ describe("parsing HTTP/1.1 responses", () => {
     ["in the head", "HTTP/1.1 200 OK\r\nContent-Len"],
     ["before the content-length is met", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"],
     ["inside a chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"],
-    ["before the last chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"],
+    [
+      "before the last chunk",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+    ],
     ["inside the trailers", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: a\r\n"],
     ["before anything", ""],
   ])("reports a stream that ends %s as truncated", (_name, text) => {
@@ -487,20 +498,29 @@ describe("parsing HTTP/1.1 requests", () => {
     expect(
       everySplit(
         request,
-        bytes("PUT / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
+        bytes(
+          "PUT / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+        ),
       ).body,
     ).toBe("hi");
-    expect(everySplit(request, bytes("GET / HTTP/1.1\r\nHost: h\r\n\r\n")).ending).toBe(
-      "complete",
-    );
+    expect(everySplit(request, bytes("GET / HTTP/1.1\r\nHost: h\r\n\r\n")).ending).toBe("complete");
   });
 
   it.each([
     ["no Host", "GET / HTTP/1.1\r\n\r\n"],
     ["two Hosts", "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"],
-    ["content-length with transfer-encoding", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"],
-    ["two content-lengths", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"],
-    ["a coding other than chunked", "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n"],
+    [
+      "content-length with transfer-encoding",
+      "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ],
+    [
+      "two content-lengths",
+      "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+    ],
+    [
+      "a coding other than chunked",
+      "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n",
+    ],
     ["an obs-fold", "GET / HTTP/1.1\r\nHost: h\r\nX: a\r\n\tb\r\n\r\n"],
     ["a bare CR", "GET / HTTP/1.1\r\nHost: h\rX: a\r\n\r\n"],
     ["a method that is not a token", "G(T / HTTP/1.1\r\nHost: h\r\n\r\n"],
@@ -520,12 +540,7 @@ describe("building HTTP/1.1 responses", () => {
       headers: [["x-a", "b"]],
       framing: { type: "length", length: 2 },
     });
-    const parsed = feed(
-      response(),
-      Uint8Array.from([...head, ...bytes("hi")]),
-      [],
-      false,
-    );
+    const parsed = feed(response(), Uint8Array.from([...head, ...bytes("hi")]), [], false);
     expect(parsed.heads).toEqual([
       {
         version: "1.1",
