@@ -206,13 +206,27 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   ones included, and a channel closes when its initiator is slow to finish the handshake, when
   nothing has passed either way for its pool's idle limit, or when its initiator stops reading the
   replies.
-- **Keepalives.** A route that goes dark without closing the connection would hold a request
-  until a probe noticed. So the initiator sends a keepalive on every channel it holds, a PING frame
-  on the reserved stream 0 carrying an 8-byte counter the responder echoes in a PONG, at a fixed
-  interval; after a fixed number unanswered in a row it reports the route as failed
-  (`MeshChannels.routeFailures`, which the route chooser reads) and closes the channel, so the next
-  request opens another. Keepalives are never activity to the responder, so they cannot keep an
-  idle channel open past its idle limit.
+- **Features.** The responder lists what it offers as bits in its handshake reply's payload,
+  which is encrypted and part of the handshake hash, so nothing in between can read or strip it;
+  an empty payload, as an earlier build sends, offers nothing, and unknown bits are ignored. A
+  feature the responder did not offer is never used: the initiator refuses to send it and the
+  responder refuses to receive it. Each new frame type or behaviour gets a bit, so builds of
+  different ages keep a channel up.
+- **Keepalives** (a feature). A route that goes dark without closing the connection would hold a
+  request until something noticed. Once per interval the initiator checks each channel it holds:
+  anything the responder sent since the last check shows the route is alive, however slowly it
+  arrives, so a busy route is never probed. A quiet one is sent a PING on the reserved stream 0
+  carrying an 8-byte counter, and only a PONG echoing the latest counter answers it. After a fixed
+  number unanswered in a row the initiator publishes the route on `MeshChannels.routeFailures` and
+  closes the channel, so the next request opens another; nothing on this branch reads that
+  stream yet ([#66](https://github.com/Mearman/t3code/issues/66) will). Only an initiator pings: a
+  PING reaching an initiator closes the channel. The responder never counts a keepalive as
+  activity, so keepalives cannot keep a channel open past its idle limit; an anonymous channel's
+  idle limit is shorter than a dark route takes to be reported, so in practice keepalives watch
+  authenticated channels. A relay ([#67](https://github.com/Mearman/t3code/issues/67)) sees only
+  ciphertext and cannot tell a PING from traffic, so that guarantee holds at the end responder,
+  not at a relay's own limits; and a path that delays or drops records can make a route look
+  failed, which can steer the choice among a machine's routes but opens nothing.
 - **What it does not.** It does not hide that two machines talk, when, or how much. A sender with
   many source addresses can fill the anonymous pool and keep it full by reopening channels as they
   close, which delays a new, unlinked machine's first contact (trust) and a linked machine's first
