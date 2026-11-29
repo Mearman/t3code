@@ -78,9 +78,6 @@ export const machineNames = (
   };
 };
 
-const portOf = (url: URL) =>
-  url.port !== "" ? url.port : url.protocol === "https:" ? "443" : "80";
-
 /**
  * Whether a handshake with this `Origin` header, arriving as `arrival` says, is admitted. A trusted origin is admitted as it is. Any other must pass three tests in order: (1) its host is one this machine knows for itself (a loopback host, one of its addresses, or one of its names); (2) its host and port equal, in canonical form, the host the browser dialled (`Host`, or `X-Forwarded-Host` from a loopback proxy); (3) the connection arrived where that host points: an address on that local address, a loopback host from a loopback peer, a name on one of this machine's addresses. `Host` is compared only after (1), which a rebinding page (an attacker's name re-pointed here) fails. `null` and an empty host are refused.
  */
@@ -92,7 +89,6 @@ export function admitsMeshOrigin(
   if (known.origins.has(origin)) return true;
   const page = URL.parse(origin);
   if (page === null || (page.protocol !== "http:" && page.protocol !== "https:")) return false;
-  if (page.pathname !== "/" || page.username !== "" || page.search !== "") return false;
   const host = canonicalHost(page.hostname);
   if (host === undefined) return false;
   const kind = isLocalLoopbackHost(host)
@@ -111,12 +107,11 @@ export function admitsMeshOrigin(
       : arrival.host;
   if (dialled === undefined) return false;
   const dialledUrl = URL.parse(`${page.protocol}//${dialled}/`);
+  // URL drops a port that is its scheme's default, so `:80` and none compare equal under `http:`.
   if (
     dialledUrl === null ||
-    dialledUrl.pathname !== "/" ||
-    dialledUrl.username !== "" ||
     canonicalHost(dialledUrl.hostname) !== host ||
-    portOf(dialledUrl) !== portOf(page)
+    dialledUrl.port !== page.port
   ) {
     return false;
   }
