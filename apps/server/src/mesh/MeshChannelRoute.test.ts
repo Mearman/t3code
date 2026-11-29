@@ -1170,3 +1170,56 @@ both("a ticket that finds the authenticated pool full takes no unrated anonymous
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+both(
+  "a page presents its ticket as a subprotocol, which is redeemed once and never echoed",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* machine({
+          limits: { anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1 } },
+        });
+        const bearer = yield* linkBearer(b);
+        const trusted = yield* rawChannel(b.url, b.identity, box.environmentId, {
+          transport: "websocket",
+        });
+        if (trusted.channel === undefined) return yield* Effect.die("no channel");
+        yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
+        const ticket = yield* ticketOf(trusted);
+        const held = yield* rawChannel(b.url, b.identity, box.environmentId, {
+          transport: "websocket",
+        });
+        expect(held.channel).toBeDefined();
+        const page = (protocols: string) =>
+          rawChannel(b.url, b.identity, box.environmentId, { transport: "websocket", protocols });
+        const resumed = yield* page(`t3-mesh, t3-mesh-ticket.${ticket}`);
+        expect(resumed.channel).toBeDefined();
+        expect(resumed.head).not.toContain(ticket);
+        // Spent once its handshake finished: the anonymous pool is still full.
+        expect((yield* page(`t3-mesh, t3-mesh-ticket.${ticket}`)).status).toContain(" 503 ");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both("a ticket that falls back to the anonymous pool spends an admission", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // One authenticated slot, which the trusted channel holds, and two anonymous admissions.
+      const b = yield* machine({
+        limits: {
+          anonymous: { ...DEFAULTS.anonymous, admissionBurst: 2 },
+          authenticated: { ...DEFAULTS.authenticated, maxOpen: 1, maxPerSource: 1 },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      const trusted = yield* open(b);
+      if (trusted.channel === undefined) return yield* Effect.die("no channel");
+      yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
+      const ticket = yield* ticketOf(trusted);
+      // The authenticated pool is full, so the ticket's channel takes an anonymous slot and spends the last admission.
+      const fallback = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      expect(fallback.channel).toBeDefined();
+      expect((yield* open(b)).status).toContain(" 503 ");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
