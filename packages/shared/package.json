@@ -727,6 +727,10 @@
       "types": "./src/mesh/initiator.ts",
       "import": "./src/mesh/initiator.ts"
     },
+    "./mesh/nobleRandomness.testkit": {
+      "types": "./src/mesh/nobleRandomness.testkit.ts",
+      "import": "./src/mesh/nobleRandomness.testkit.ts"
+    },
     "./mesh/streamRoom": {
       "types": "./src/mesh/streamRoom.ts",
       "import": "./src/mesh/streamRoom.ts"

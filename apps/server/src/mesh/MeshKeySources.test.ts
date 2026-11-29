@@ -2,10 +2,10 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { nobleRandomDraws } from "@t3tools/shared/mesh/nobleRandomness.testkit";
 import { describe, expect, it } from "@effect/vitest";
 
-// The shared key generators draw noble's own randomness, a convenience for tests; the server draws every mesh key from Node's CSPRNG through the platform's random-bytes function instead.
-const TEST_ONLY = /\b(?:generateNoiseKeyPair|generateMeshIdentityKeyPair)\s*\(/u;
+// The server draws every mesh key from Node's CSPRNG through the platform's random-bytes function, never noble's own source, directly or through the shared generators kept for tests.
 const SOURCE_ROOT = NodePath.resolve(import.meta.dirname, "..");
 
 const productionSources = (directory: string): Array<string> =>
@@ -18,18 +18,23 @@ const productionSources = (directory: string): Array<string> =>
   });
 
 describe("the server's mesh keys", () => {
-  it("are never drawn with the shared generators that use noble's own randomness", () => {
-    const callers = productionSources(SOURCE_ROOT)
-      .filter((path) => TEST_ONLY.test(NodeFS.readFileSync(path, "utf8")))
-      .map((path) => NodePath.relative(SOURCE_ROOT, path));
-    expect(callers).toEqual([]);
+  it("are never drawn from noble's own randomness", () => {
+    const draws = productionSources(SOURCE_ROOT).flatMap((path) =>
+      nobleRandomDraws(NodeFS.readFileSync(path, "utf8")).map(
+        ({ draw, inside }) => `${NodePath.relative(SOURCE_ROOT, path)}: ${inside}: ${draw}`,
+      ),
+    );
+    expect(draws).toEqual([]);
   });
 
-  it("matches a call to either generator and not the explicit constructor", () => {
-    expect([
-      TEST_ONLY.test("const key = generateNoiseKeyPair();"),
-      TEST_ONLY.test("const id = generateMeshIdentityKeyPair ();"),
-      TEST_ONLY.test("const key = noiseKeyPairFromPrivateKey(bytes);"),
-    ]).toEqual([true, true, false]);
+  it("reads every production source under the server's own tree, and no test", () => {
+    const files = productionSources(SOURCE_ROOT).map((path) =>
+      NodePath.relative(SOURCE_ROOT, path),
+    );
+    expect({
+      channelKey: files.includes(NodePath.join("mesh", "MeshChannelKey.ts")),
+      identity: files.includes(NodePath.join("mesh", "MeshIdentity.ts")),
+      tests: files.filter((file) => /\.test\.ts$|\.testkit\.ts$/u.test(file)),
+    }).toEqual({ channelKey: true, identity: true, tests: [] });
   });
 });
