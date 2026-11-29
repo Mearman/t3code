@@ -52,13 +52,23 @@ const MeshWebSocketErrorReason = Schema.Literals([
 ]);
 export type MeshWebSocketErrorReason = typeof MeshWebSocketErrorReason.Type;
 
-/** A WebSocket handshake, frame or call failed; `closeCode` is what the connection fails with. */
+/** What the server answered instead of switching protocols: its status and header fields. */
+const MeshWebSocketRefusal = Schema.Struct({
+  status: Schema.Number,
+  headers: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+});
+export type MeshWebSocketRefusal = typeof MeshWebSocketRefusal.Type;
+
+/**
+ * A WebSocket handshake, frame or call failed; `closeCode` is what the connection fails with. `answer` is set exactly when the server answered the upgrade with an HTTP status other than 101 (`handshake_failed`), so a caller can tell a refused credential (401), a fault (500) or a busy machine (503, with its `retry-after`) from a peer that cannot speak WebSocket.
+ */
 export class MeshWebSocketError extends Schema.TaggedError<MeshWebSocketError>()(
   "MeshWebSocketError",
   {
     reason: MeshWebSocketErrorReason,
     detail: Schema.String,
     closeCode: Schema.optional(Schema.Number),
+    answer: Schema.optional(MeshWebSocketRefusal),
   },
 ) {
   override get message(): string {
