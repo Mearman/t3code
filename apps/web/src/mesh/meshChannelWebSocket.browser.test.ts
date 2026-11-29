@@ -1,12 +1,16 @@
 import { EnvironmentId, MESH_CHANNEL_PROTOCOL } from "@t3tools/contracts";
+import { createMeshRecordReader, type MeshChannel } from "@t3tools/shared/mesh/channel";
 import {
-  createMeshChannel,
-  createMeshRecordReader,
-  MESH_FEATURE_KEEPALIVE,
-  type MeshChannel,
-  startMeshInitiator,
-} from "@t3tools/shared/mesh/channel";
-import { MESH_KEEPALIVE_PAYLOAD_BYTES, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
+  MeshWebSocketCloseCode,
+  meshWebSocketTransport,
+} from "@t3tools/shared/mesh/channelWebSocket";
+import { nobleMeshCrypto } from "@t3tools/shared/mesh/crypto";
+import { openMeshInitiator } from "@t3tools/shared/mesh/initiator";
+import {
+  MESH_KEEPALIVE_INTERVAL_MS,
+  MESH_KEEPALIVE_MAX_MISSES,
+} from "@t3tools/shared/mesh/keepalive";
+import { MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -17,7 +21,7 @@ import type {
   MeshResponderOptions,
   MeshResponderProbe,
 } from "../../test/meshChannelResponder";
-import { MESH_MAX_MESSAGE_BYTES, meshMessageCuts } from "../../test/meshMessageCuts";
+import { meshMessageCuts } from "../../test/meshMessageCuts";
 
 declare module "vite-plus/test/browser" {
   interface BrowserCommands {
@@ -30,98 +34,81 @@ declare module "vite-plus/test/browser" {
 }
 
 // A page may close only with 1000 or 3000 to 4999, so the initiator's codes are 4000 plus the standard code for the same reason.
-const CLOSE_TEXT_MESSAGE = 4003;
-const CLOSE_CHANNEL_VIOLATION = 4008;
-const CLOSE_MESSAGE_TOO_BIG = 4009;
+const CLOSE_TEXT_MESSAGE = MeshWebSocketCloseCode.textMessage;
+const CLOSE_MESSAGE_TOO_BIG = MeshWebSocketCloseCode.messageTooLarge;
 
 /**
- * Opens a channel with the shared initiator code through the WebSocket API. Writes in one turn go out together, cut as `meshMessageCuts` describes, so the responder reads split headers of small and large records and several records in one message. `failure` rejects with the close code and reason whenever the connection ends, so a refused channel fails with its cause; a reader that waits for bytes that never come closes nothing and fails as the test timeout.
+ * Opens a channel with the shared initiator over the shared WebSocket transport, through the WebSocket API. Writes in one turn go out together, cut as `meshMessageCuts` describes, so the responder reads split headers of small and large records and several records in one message. `within` races work against the connection ending, so a refused channel fails with its cause; `record` settles once the page has received the bytes that complete the next whole record, which the responder may have cut across messages.
  */
 const openChannel = (address: MeshResponderAddress) => {
-  const opened = Promise.withResolvers<MeshChannel>();
-  const failure = Promise.withResolvers<never>();
-  // Both settle once and are awaited only through `race`; an unobserved rejection is not a failure.
-  opened.promise.catch(() => {});
-  failure.promise.catch(() => {});
-  const fail = (error: Error) => {
-    opened.reject(error);
-    failure.reject(error);
-  };
+  const ended = Promise.withResolvers<never>();
+  // Awaited only through `within`; an unobserved rejection is not a failure.
+  ended.promise.catch(() => {});
   const socket = new WebSocket(address.url, MESH_CHANNEL_PROTOCOL);
-  socket.binaryType = "arraybuffer";
   let queued: Array<Uint8Array> = [];
   const flush = () => {
     const records = queued;
     queued = [];
     for (const message of meshMessageCuts(records)) socket.send(message);
   };
-  const send = (bytes: Uint8Array) => {
-    if (queued.length === 0) queueMicrotask(flush);
-    queued.push(bytes);
-  };
-  const split = createMeshRecordReader();
-  // The channel answers a keepalive's PONG itself; `receive` labels the record that carried it.
-  let keepaliveWaiter: (() => void) | undefined;
-  let features: number | undefined;
-  let finish: ((second: Uint8Array) => MeshChannel) | undefined;
-  let channel: MeshChannel | undefined;
-  const refuse = (code: number, reason: string) => {
-    socket.close(code, reason);
-    fail(new Error(`The initiator closed the connection (${code}: ${reason}).`));
-  };
-  socket.addEventListener("close", (event) =>
-    fail(new Error(`The connection closed (${event.code}: ${event.reason || "no reason"}).`)),
-  );
+  const ws = meshWebSocketTransport({
+    get binaryType() {
+      return socket.binaryType;
+    },
+    set binaryType(type) {
+      socket.binaryType = type;
+    },
+    send: (bytes) => {
+      if (queued.length === 0) queueMicrotask(flush);
+      queued.push(bytes);
+    },
+    close: (code, reason) => socket.close(code, reason),
+  });
+  // A copy of the records reader, to know when a whole record has arrived; the transport's own reader is the initiator's.
+  const arrived = createMeshRecordReader();
+  let nextRecord: (() => void) | undefined;
   socket.addEventListener("message", (event) => {
-    if (!(event.data instanceof ArrayBuffer)) return refuse(CLOSE_TEXT_MESSAGE, "text message");
-    if (event.data.byteLength > MESH_MAX_MESSAGE_BYTES) {
-      return refuse(CLOSE_MESSAGE_TOO_BIG, "message over one record");
-    }
-    for (const record of split.push(new Uint8Array(event.data))) {
-      if (channel !== undefined) {
-        if (channel.receive(record) === "keepalive") keepaliveWaiter?.();
-        continue;
-      }
-      if (finish === undefined) {
-        const started = startMeshInitiator({
-          certificateRecord: record,
-          identityPublicKey: Result.getOrThrow(Base64Url.decode(address.identityKey)),
-          environmentId: EnvironmentId.make(address.environmentId),
-          nowSeconds: address.nowSeconds,
-        });
-        if (!started.ok) return refuse(CLOSE_CHANNEL_VIOLATION, `certificate ${started.reason}`);
-        send(started.first);
-        finish = (second) => {
-          const handshake = started.finish(second);
-          features = handshake.features;
-          return createMeshChannel({
-            transport: handshake.transport,
-            features: handshake.features,
-            role: "initiator",
-            write: send,
-            onClose: (violation) =>
-              refuse(CLOSE_CHANNEL_VIOLATION, `channel violation: ${String(violation)}`),
-          });
-        };
-        continue;
-      }
-      try {
-        channel = finish(record);
-      } catch (error) {
-        return refuse(CLOSE_CHANNEL_VIOLATION, `handshake: ${String(error)}`);
-      }
-      opened.resolve(channel);
+    ws.message(event.data);
+    if (event.data instanceof ArrayBuffer && arrived.push(new Uint8Array(event.data)).length > 0) {
+      // Settled after `ws.message` handed the bytes on, so the initiator's read resumes first and has read the record before the waiter runs.
+      nextRecord?.();
     }
   });
-  const within = <A>(work: Promise<A>) => Promise.race([work, failure.promise]);
+  socket.addEventListener("close", (event) => {
+    ws.closed();
+    ended.reject(
+      new Error(`The connection closed (${event.code}: ${event.reason || "no reason"}).`),
+    );
+  });
+  const keepaliveTicks: Array<() => void> = [];
+  let missed = 0;
+  const opened = openMeshInitiator({
+    transport: ws.transport,
+    identityPublicKey: Result.getOrThrow(Base64Url.decode(address.identityKey)),
+    environmentId: EnvironmentId.make(address.environmentId),
+    nowSeconds: address.nowSeconds,
+    crypto: nobleMeshCrypto((length) => crypto.getRandomValues(new Uint8Array(length))),
+    every: (ms, tick) => {
+      if (ms === MESH_KEEPALIVE_INTERVAL_MS) keepaliveTicks.push(tick);
+      return () => {};
+    },
+    onDrain: () => {},
+    onTicket: () => {},
+    onMissed: () => {
+      missed += 1;
+    },
+    onClose: () => {},
+  });
+  const within = <A>(work: Promise<A>) => Promise.race([work, ended.promise]);
   return {
-    opened: within(opened.promise),
+    opened,
     within,
-    features: () => features,
-    keepaliveAnswered: () =>
+    keepaliveTicks,
+    missed: () => missed,
+    record: () =>
       within(
-        new Promise<void>((answered) => {
-          keepaliveWaiter = answered;
+        new Promise<void>((received) => {
+          nextRecord = received;
         }),
       ),
     close: () => socket.close(),
@@ -143,13 +130,23 @@ describe("the mesh channel inside a browser WebSocket", () => {
     const address = await commands.startMeshResponder();
     const dialled = openChannel(address);
     try {
-      const channel = await dialled.opened;
+      const channel: MeshChannel = await dialled.within(dialled.opened);
 
-      // The responder offered keepalives in its encrypted reply, so the initiator may ping.
-      expect(dialled.features()).toBe(MESH_FEATURE_KEEPALIVE);
-      const answered = dialled.keepaliveAnswered();
-      channel.ping(new Uint8Array(MESH_KEEPALIVE_PAYLOAD_BYTES).fill(9));
-      await answered;
+      // The responder offered keepalives in its encrypted reply, so the initiator paces them.
+      expect(dialled.keepaliveTicks).toHaveLength(1);
+      const [tick] = dialled.keepaliveTicks;
+      if (tick === undefined) throw new Error("no keepalive timer");
+      // A check on a quiet route pings and the answer is the next whole record; the check after it hears the answer and sends nothing. Past the miss limit in pings, a route that answers is never reported.
+      for (let ping = 0; ping <= MESH_KEEPALIVE_MAX_MISSES; ping += 1) {
+        const answered = dialled.record();
+        tick();
+        await answered;
+        tick();
+      }
+      expect({ missed: dialled.missed(), closed: channel.closed }).toEqual({
+        missed: 0,
+        closed: false,
+      });
 
       // Several DATA frames, so several records written in one turn, within one window.
       const payload = Uint8Array.from(
@@ -182,11 +179,11 @@ describe("the mesh channel inside a browser WebSocket", () => {
   it.each([
     [{ textFirst: true }, CLOSE_TEXT_MESSAGE, "text message"],
     [{ oversizedFirst: true }, CLOSE_MESSAGE_TOO_BIG, "message over one record"],
-  ] as const)("refuses %o with its own close code", async (options, code, reason) => {
+  ] as const)("refuses %o with its own close code (%i, %s)", async (options, code, _reason) => {
     const address = await commands.startMeshResponder(options);
     const dialled = openChannel(address);
     try {
-      await expect(dialled.opened).rejects.toThrow(`(${code}: ${reason})`);
+      await expect(dialled.opened).rejects.toMatchObject({ failure: "closed" });
       // The close frame reaches the responder after the page's close event, with no event to await.
       await vi.waitFor(async () =>
         expect(await commands.meshResponderCloseCodes(address.id)).toEqual([code]),

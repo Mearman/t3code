@@ -2,6 +2,7 @@ import { EnvironmentId } from "@t3tools/contracts";
 
 import {
   acceptMeshInitiator,
+  decodeMeshFeatures,
   createMeshChannel,
   createMeshRecordReader,
   type MeshChannel,
@@ -13,7 +14,12 @@ import { nobleMeshCrypto } from "./crypto.ts";
 import { generateMeshIdentityKeyPair, signMeshStaticKeyCertificate } from "./identity.ts";
 import { isMeshInitiatorError, type MeshInitiatorOptions, openMeshInitiator } from "./initiator.ts";
 import { encodeMeshFrame, type MeshFrame } from "./mux.ts";
-import { generateNoiseKeyPair, type NoiseKeyPair, type NoiseTransport } from "./noise.ts";
+import {
+  createNkInitiatorWith,
+  generateNoiseKeyPair,
+  type NoiseKeyPair,
+  type NoiseTransport,
+} from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 export const environmentId = EnvironmentId.make("environment-box");
@@ -344,3 +350,28 @@ export const ticketNotice = (served: ServedResponder) =>
     reset: () => {},
     credit: () => {},
   });
+
+/**
+ * Both ends of an NK handshake done at once, in memory, with the responder offering `offered`: the transports and the features each side agreed. For tests that drive two channels by hand; the only initiator production code has is `openMeshInitiator`.
+ */
+export function meshHandshakePair(offered: number, staticKey = generateNoiseKeyPair()) {
+  const initiator = createNkInitiatorWith({
+    responderStaticPublicKey: staticKey.publicKey,
+    ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+  });
+  const accepted = acceptMeshInitiator({
+    staticKey,
+    first: initiator.writeFirst(),
+    features: offered,
+  });
+  const [reply] = createMeshRecordReader().push(accepted.reply);
+  if (reply === undefined) throw new Error("the reply is one record");
+  const established = initiator.readSecond(reply);
+  return {
+    initiator: {
+      transport: established.transport,
+      features: decodeMeshFeatures(established.payload),
+    },
+    responder: { transport: accepted.transport, features: accepted.features },
+  };
+}

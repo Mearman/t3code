@@ -40,7 +40,6 @@ const box = descriptorOf("environment-box", "Box");
 const STATED_INTERVAL_MS = 15_000;
 const STATED_MAX_MISSES = 3;
 
-
 /** Settles true with the socket's next bytes, false if it closes first: an event, not a wait. */
 const nextData = (socket: NodeNet.Socket) =>
   Effect.promise(

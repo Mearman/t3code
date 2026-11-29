@@ -6,7 +6,7 @@ import * as Result from "effect/Result";
 import { CipherState, NOISE_MAX_NONCE } from "./cipherState.ts";
 import { failureOf, reasonOf } from "./errors.testkit.ts";
 import {
-  createNkInitiator,
+  createNkInitiatorWith,
   createNkResponder,
   generateNoiseKeyPair,
   NOISE_MAX_MESSAGE_BYTES,
@@ -19,6 +19,13 @@ import {
 } from "./noiseCore.ts";
 
 const hex = (text: string) => Result.getOrThrow(Hex.decode(text));
+
+/** An initiator towards `responderStaticPublicKey` with a fresh ephemeral key. */
+const freshInitiator = (responderStaticPublicKey: Uint8Array) =>
+  createNkInitiatorWith({
+    responderStaticPublicKey,
+    ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+  });
 
 // Copied verbatim from each project's Noise_NK_25519_ChaChaPoly_SHA256 entry, pinned by commit.
 const VECTORS = [
@@ -85,7 +92,7 @@ const VECTORS = [
 
 function handshake() {
   const responderStatic = generateNoiseKeyPair();
-  const initiator = createNkInitiator({ responderStaticPublicKey: responderStatic.publicKey });
+  const initiator = freshInitiator(responderStatic.publicKey);
   const responder = createNkResponder({ staticKey: responderStatic });
   responder.readFirst(initiator.writeFirst());
   const second = responder.writeSecond();
@@ -97,7 +104,7 @@ function handshakeSides() {
   const responderStatic = generateNoiseKeyPair();
   return {
     responderStatic,
-    initiator: createNkInitiator({ responderStaticPublicKey: responderStatic.publicKey }),
+    initiator: freshInitiator(responderStatic.publicKey),
     responder: createNkResponder({ staticKey: responderStatic }),
   };
 }
@@ -152,9 +159,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
 
   it("fails the handshake when the initiator pinned a different responder key", () => {
     const responderStatic = generateNoiseKeyPair();
-    const initiator = createNkInitiator({
-      responderStaticPublicKey: generateNoiseKeyPair().publicKey,
-    });
+    const initiator = freshInitiator(generateNoiseKeyPair().publicKey);
     const responder = createNkResponder({ staticKey: responderStatic });
     expect(failureOf(() => responder.readFirst(initiator.writeFirst()))).toEqual({
       reason: "decrypt_failed",
@@ -261,10 +266,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
   });
 
   it.each([
-    [
-      "a short responder key",
-      () => createNkInitiator({ responderStaticPublicKey: new Uint8Array(31) }),
-    ],
+    ["a short responder key", () => freshInitiator(new Uint8Array(31))],
     ["a short static private key", () => noiseKeyPairFromPrivateKey(new Uint8Array(31))],
     [
       "a hand-built static key with a short private half",
@@ -280,10 +282,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
           staticKey: { privateKey: new Uint8Array(32).fill(1), publicKey: new Uint8Array(31) },
         }),
     ],
-    [
-      "a small-order responder key",
-      () => createNkInitiator({ responderStaticPublicKey: new Uint8Array(32) }),
-    ],
+    ["a small-order responder key", () => freshInitiator(new Uint8Array(32))],
   ])("refuses %s as local misuse", (_input, create) => {
     expect(failureOf(create)).toEqual({ reason: "invalid_input", fatal: false });
   });

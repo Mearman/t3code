@@ -12,12 +12,21 @@ import {
 import {
   createMeshChannel,
   createMeshRecordReader,
+  decodeMeshFeatures,
   type MeshChannel,
-  type MeshHandshake,
-  startMeshInitiator,
+  meshRecord,
+  parseMeshCertificate,
 } from "@t3tools/shared/mesh/channel";
-import { meshIdentityFingerprint, type MeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
-import type { NoiseTransport } from "@t3tools/shared/mesh/noise";
+import {
+  meshIdentityFingerprint,
+  type MeshIdentityKeyPair,
+  verifyMeshStaticKeyCertificate,
+} from "@t3tools/shared/mesh/identity";
+import {
+  createNkInitiatorWith,
+  generateNoiseKeyPair,
+  type NoiseTransport,
+} from "@t3tools/shared/mesh/noise";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -329,7 +338,9 @@ export const rawChannel = (
           let head = Buffer.alloc(0);
           let headDone = false;
           const split = createMeshRecordReader();
-          let finish: ((second: Uint8Array) => MeshHandshake) | undefined;
+          let finish:
+            | ((second: Uint8Array) => { transport: NoiseTransport; features: number })
+            | undefined;
           let channel: MeshChannel | undefined;
           socket.on("error", () => {});
           socket.on("close", () => {
@@ -364,13 +375,12 @@ export const rawChannel = (
               if (channel !== undefined) {
                 channel.receive(record);
               } else if (finish === undefined) {
-                const started = startMeshInitiator({
-                  certificateRecord: record,
+                const verified = verifyMeshStaticKeyCertificate(parseMeshCertificate(record), {
                   identityPublicKey: identity.publicKey,
                   environmentId,
                   nowSeconds: Math.floor(nowMillis / 1000),
                 });
-                if (!started.ok) throw new Error(started.reason);
+                if (!verified.ok) throw new Error(verified.reason);
                 if (options.handshake === false) {
                   return done({
                     status: undefined,
@@ -379,8 +389,18 @@ export const rawChannel = (
                     features: undefined,
                   });
                 }
-                finish = started.finish;
-                socket.write(started.first);
+                const nk = createNkInitiatorWith({
+                  responderStaticPublicKey: verified.staticPublicKey,
+                  ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+                });
+                finish = (second) => {
+                  const established = nk.readSecond(second);
+                  return {
+                    transport: established.transport,
+                    features: decodeMeshFeatures(established.payload),
+                  };
+                };
+                socket.write(meshRecord(nk.writeFirst()));
               } else {
                 const handshake = finish(record);
                 const transport = handshake.transport;
