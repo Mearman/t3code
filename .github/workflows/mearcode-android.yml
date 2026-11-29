@@ -184,15 +184,15 @@ jobs:
         working-directory: apps/mobile/android
         run: ./gradlew $GRADLE_BUILD_ARGS
 
-      # A published release's files never change, so the entry is named for the set of files and saved only when that set differs from the restored one.
+      # A published release's files never change, so the entry is named for the set of files and saved only when that set differs from the restored one. Runs on every ref, so a dry run off main proves it before a nightly depends on it.
       - name: Name the Gradle downloads
         id: gradle_downloads
-        if: github.ref == 'refs/heads/main'
         env:
           PREFIX: ${{ steps.gradle_cache_prefix.outputs.prefix }}
         run: |
           set -euo pipefail
           cd "$HOME/.gradle"
+          du -sch caches/modules-2 wrapper/dists
           digest="$(find caches/modules-2/files-2.1 wrapper/dists -type f | LC_ALL=C sort | sha256sum | cut -c1-16)"
           echo "key=$PREFIX$digest" >> "$GITHUB_OUTPUT"
 

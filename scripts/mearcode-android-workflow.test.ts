@@ -60,6 +60,12 @@ it("saves the Gradle downloads only from main, and only downloads", () => {
   expect(cacheSteps("restore").map((step) => step.with?.path)).toEqual([saves[0]?.with?.path]);
 });
 
+it("names the cache entry on every ref, so a dry run proves that step", () => {
+  const naming = steps.filter((step) => step.run?.includes("sha256sum | cut"));
+  expect(naming).toHaveLength(1);
+  expect(naming[0]?.if).toBeUndefined();
+});
+
 it("uses no cache that saves by itself after the job, on any ref", () => {
   for (const step of steps) {
     expect(step.uses ?? "").not.toMatch(/^actions\/cache@|\/setup-gradle@/);
