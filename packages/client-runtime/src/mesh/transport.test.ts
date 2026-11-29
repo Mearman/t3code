@@ -1,0 +1,509 @@
+import { describe, expect, it } from "@effect/vitest";
+import { httpHeaderValues } from "@t3tools/shared/mesh/http1";
+import { MESH_KEEPALIVE_INTERVAL_MS } from "@t3tools/shared/mesh/keepalive";
+import { SOCKET_FRAME_PART_BYTES } from "@t3tools/shared/socketFrameParts";
+import { vi } from "vite-plus/test";
+
+import { isMeshTransportError, type MeshTransportFailure } from "./failure.ts";
+import {
+  fakeMeshNetwork,
+  manualClock,
+  type MeshMachine,
+  meshMachine,
+  memoryTickets,
+  NOW,
+  type RouteBehaviour,
+  seededRandom,
+  settle,
+  text,
+} from "./meshMachine.testkit.ts";
+import {
+  createMeshClientTransport,
+  MESH_CHANNEL_OPEN_TIMEOUT_MS,
+  type MeshClientTransportOptions,
+} from "./transport.ts";
+
+const ROUTE = "ws://192.0.2.10:3773/.well-known/t3/mesh-channel";
+
+function setup(
+  input: {
+    readonly machine?: MeshMachine;
+    readonly routes?: ReadonlyArray<string>;
+    readonly behaviour?: (url: string, machine: MeshMachine) => RouteBehaviour;
+    readonly pinnedKey?: Uint8Array;
+    readonly tickets?: Record<string, string>;
+    readonly randomBytes?: (length: number) => Uint8Array;
+    readonly answer?: Parameters<typeof fakeMeshNetwork>[1];
+    readonly pinned?: boolean;
+  } = {},
+) {
+  const machine = input.machine ?? meshMachine();
+  const network = fakeMeshNetwork(
+    (url) => input.behaviour?.(url, machine) ?? { kind: "serve", machine },
+    input.answer,
+  );
+  const clock = manualClock();
+  const tickets = memoryTickets(input.tickets);
+  const random = seededRandom();
+  const options: MeshClientTransportOptions = {
+    webSocket: network.webSocket,
+    crypto:
+      input.randomBytes === undefined
+        ? random.crypto
+        : { ...random.crypto, randomBytes: input.randomBytes },
+    nowSeconds: clock.nowSeconds,
+    every: clock.every,
+    tickets: tickets.store,
+    identities: (fingerprint) =>
+      input.pinned === false || fingerprint !== machine.fingerprint
+        ? undefined
+        : {
+            identityPublicKey: input.pinnedKey ?? machine.identity.publicKey,
+            environmentId: machine.environmentId,
+            routes: input.routes ?? [ROUTE],
+          },
+  };
+  const transport = createMeshClientTransport(options);
+  return { machine, network, clock, tickets, random, transport };
+}
+
+const failureOf = async (work: Promise<unknown>): Promise<MeshTransportFailure> => {
+  try {
+    await work;
+  } catch (error) {
+    if (isMeshTransportError(error)) return error.failure;
+    throw error;
+  }
+  throw new Error("expected a mesh transport failure");
+};
+
+describe("mesh fetch", () => {
+  it("carries a request and its bearer through the channel to the pinned identity", async () => {
+    const { machine, network, transport } = setup();
+    const response = await transport.fetch(`${machine.origin}/api/auth/session?x=1`, {
+      method: "POST",
+      headers: { authorization: "Bearer token-a", dpop: "proof-a", "content-type": "text/plain" },
+      body: "hello",
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("ok");
+    const [heard] = network.heard;
+    expect(heard?.head.target).toBe("/api/auth/session?x=1");
+    expect(httpHeaderValues(heard?.head.headers ?? [], "host")).toEqual([
+      `${machine.fingerprint}.t3-mesh.invalid`,
+    ]);
+    expect(httpHeaderValues(heard?.head.headers ?? [], "authorization")).toEqual([
+      "Bearer token-a",
+    ]);
+    expect(httpHeaderValues(heard?.head.headers ?? [], "dpop")).toEqual(["proof-a"]);
+    expect(text(heard?.body ?? new Uint8Array())).toBe("hello");
+    // The bearer went inside the channel: nothing on the outer socket reads as it.
+    const outer = network.sockets.flatMap((socket) => socket.sent.map((bytes) => text(bytes)));
+    expect(outer.some((sent) => sent.includes("token-a"))).toBe(false);
+  });
+
+  it("opens the platform socket with binary messages and the t3-mesh subprotocol", async () => {
+    const { machine, network, transport } = setup();
+    await transport.fetch(`${machine.origin}/`);
+    expect(network.sockets).toHaveLength(1);
+    expect(network.sockets[0]?.binaryType).toBe("arraybuffer");
+    expect(network.sockets[0]?.protocols).toEqual(["t3-mesh"]);
+  });
+
+  it.each([
+    ["an explicit default port", (origin: string) => origin.replace(".invalid", ".invalid:80")],
+    ["another port", (origin: string) => origin.replace(".invalid", ".invalid:3773")],
+    ["https", (origin: string) => origin.replace("http:", "https:")],
+    ["credentials", (origin: string) => origin.replace("http://", "http://user:pass@")],
+    ["a trailing dot", (origin: string) => `${origin}.`],
+    ["a host outside the mesh", () => "http://192.0.2.10:3773"],
+    ["a malformed fingerprint", () => "http://abc.t3-mesh.invalid"],
+  ])("refuses a URL with %s before opening anything", async (_name, make) => {
+    const { machine, network, transport } = setup();
+    expect(await failureOf(transport.fetch(`${make(machine.origin)}/api`))).toBe("invalid_request");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("refuses a request that asks for the cookie session", async () => {
+    const { machine, network, transport } = setup();
+    const outcome = failureOf(transport.fetch(`${machine.origin}/`, { credentials: "include" }));
+    expect(await outcome).toBe("invalid_request");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("fails with no pinned identity and opens nothing", async () => {
+    const { machine, network, transport } = setup({ pinned: false });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("not_pinned");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("blocks an entry whose pinned key the origin does not name", async () => {
+    const other = meshMachine();
+    const { machine, network, transport } = setup({ pinnedKey: other.identity.publicKey });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("identity_changed");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("refuses a certificate another identity signed", async () => {
+    const impostor = meshMachine();
+    const machine = meshMachine({ signer: impostor.identity.privateKey });
+    const { transport, network } = setup({ machine });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("identity_refused");
+    expect(network.heard).toHaveLength(0);
+  });
+
+  it("reports an expired certificate only when the pinned identity signed it", async () => {
+    const expired = meshMachine({ notAfter: NOW - 1 });
+    expect(await failureOf(setup({ machine: expired }).transport.fetch(`${expired.origin}/`))).toBe(
+      "certificate_expired",
+    );
+    const impostor = meshMachine();
+    const forged = meshMachine({ notAfter: NOW - 1, signer: impostor.identity.privateKey });
+    expect(await failureOf(setup({ machine: forged }).transport.fetch(`${forged.origin}/`))).toBe(
+      "identity_refused",
+    );
+  });
+
+  it("reports a route that never opens as unreachable", async () => {
+    const { machine, transport } = setup({ behaviour: () => ({ kind: "refuse" }) });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("unreachable");
+  });
+
+  it("gives up a dark route at the open bound", async () => {
+    const { machine, clock, transport } = setup({ behaviour: () => ({ kind: "dark" }) });
+    const outcome = failureOf(transport.fetch(`${machine.origin}/`));
+    await settle();
+    clock.fire(MESH_CHANNEL_OPEN_TIMEOUT_MS);
+    expect(await outcome).toBe("unreachable");
+  });
+
+  it.each([1002, 1003, 1008, 1009])(
+    "reports a responder close with %i as an incompatible machine",
+    async (code) => {
+      const { machine, transport } = setup({ behaviour: () => ({ kind: "close", code }) });
+      expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("incompatible");
+    },
+  );
+
+  it("reports a close with an ordinary code before the handshake as closed", async () => {
+    const { machine, transport } = setup({ behaviour: () => ({ kind: "close", code: 1001 }) });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("closed");
+  });
+
+  it("tries the next route when one does not answer", async () => {
+    const second = "wss://desk.example.com/.well-known/t3/mesh-channel";
+    const { machine, network, transport } = setup({
+      routes: [ROUTE, second],
+      behaviour: (url, served) =>
+        url === ROUTE ? { kind: "refuse" } : { kind: "serve", machine: served },
+    });
+    expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    expect(network.sockets.map((socket) => socket.url)).toEqual([ROUTE, second]);
+  });
+
+  it("reports the blocking failure when every route fails", async () => {
+    const impostor = meshMachine();
+    const second = "ws://192.0.2.11:3773/.well-known/t3/mesh-channel";
+    const { machine, transport } = setup({
+      routes: [ROUTE, second],
+      behaviour: (url) =>
+        url === ROUTE ? { kind: "serve", machine: impostor } : { kind: "refuse" },
+    });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("identity_refused");
+  });
+
+  it("dials a route without its default port", async () => {
+    const { machine, network, transport } = setup({
+      routes: ["ws://192.0.2.10:80/.well-known/t3/mesh-channel", "wss://desk.example.com:443/c"],
+      behaviour: (url, served) =>
+        url.startsWith("ws:") ? { kind: "refuse" } : { kind: "serve", machine: served },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    expect(network.sockets.map((socket) => socket.url)).toEqual([
+      "ws://192.0.2.10/.well-known/t3/mesh-channel",
+      "wss://desk.example.com/c",
+    ]);
+  });
+
+  it("refuses a route that is not a WebSocket URL", async () => {
+    const { machine, network, transport } = setup({ routes: ["http://192.0.2.10:3773/"] });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("invalid_request");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("fails with random_failed and tries no other route when the random source throws", async () => {
+    const { machine, network, transport } = setup({
+      routes: [ROUTE, "ws://192.0.2.11/c"],
+      randomBytes: () => {
+        throw new Error("no entropy");
+      },
+    });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("random_failed");
+    expect(network.sockets).toHaveLength(1);
+  });
+
+  it("completes with globalThis.crypto removed, drawing only from the platform's source", async () => {
+    const { machine, random, transport } = setup();
+    vi.stubGlobal("crypto", undefined);
+    try {
+      expect(globalThis.crypto).toBeUndefined();
+      expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(random.counted.draws).toBeGreaterThan(0);
+  });
+
+  it("drops a cookie set inside the channel and gives a bodiless status no body", async () => {
+    const { machine, transport } = setup({
+      answer: ({ head }) =>
+        head.target === "/empty"
+          ? { status: 204, headers: [["set-cookie", "a=b"]] }
+          : {
+              status: 200,
+              headers: [
+                ["set-cookie", "a=b"],
+                ["x-kept", "1"],
+              ],
+              body: new Uint8Array([1]),
+            },
+    });
+    const full = await transport.fetch(`${machine.origin}/`);
+    expect(full.headers.get("set-cookie")).toBeNull();
+    expect(full.headers.get("x-kept")).toBe("1");
+    const empty = await transport.fetch(`${machine.origin}/empty`);
+    expect(empty.status).toBe(204);
+    expect(empty.body).toBeNull();
+  });
+
+  it("rejects an aborted request with the signal's reason", async () => {
+    const { machine, transport } = setup();
+    const controller = new AbortController();
+    controller.abort(new Error("gone"));
+    await expect(
+      transport.fetch(`${machine.origin}/`, { signal: controller.signal }),
+    ).rejects.toThrow("gone");
+  });
+});
+
+describe("mesh channels", () => {
+  it("shares one channel between every request to an identity", async () => {
+    const { machine, network, transport } = setup();
+    await Promise.all([
+      transport.fetch(`${machine.origin}/a`),
+      transport.fetch(`${machine.origin}/b`),
+    ]);
+    await transport.fetch(`${machine.origin}/c`);
+    expect(network.sockets).toHaveLength(1);
+    expect(network.heard.map((exchange) => exchange.head.target).sort()).toEqual([
+      "/a",
+      "/b",
+      "/c",
+    ]);
+  });
+
+  it("sends requests after a drain notice to a fresh channel while the open one finishes", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { machine, network, transport } = setup({
+      answer: async ({ head }) => {
+        if (head.target === "/slow") await held;
+        return { status: 200, body: new TextEncoder().encode(head.target) };
+      },
+    });
+    const slow = transport.fetch(`${machine.origin}/slow`);
+    await network.servedCount(1);
+    await settle();
+    network.served[0]?.notice("drain");
+    await settle();
+    const fresh = await transport.fetch(`${machine.origin}/fresh`);
+    expect(await fresh.text()).toBe("/fresh");
+    expect(network.sockets).toHaveLength(2);
+    release();
+    expect(await (await slow).text()).toBe("/slow");
+  });
+
+  it("sends a request the responder refused before answering again on a fresh channel", async () => {
+    const { machine, network, transport } = setup();
+    await transport.fetch(`${machine.origin}/first`);
+    const first = network.served[0];
+    if (first === undefined) throw new Error("no channel");
+    first.refuseStreams = true;
+    const response = await transport.fetch(`${machine.origin}/again`);
+    expect(response.status).toBe(200);
+    expect(network.sockets).toHaveLength(2);
+  });
+
+  it("opens a new channel once the old one closed", async () => {
+    const { machine, network, transport } = setup();
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.channel.close();
+    await settle();
+    await transport.fetch(`${machine.origin}/`);
+    expect(network.sockets).toHaveLength(2);
+  });
+
+  it("paces keepalives with the platform's clock only when the responder offers them", async () => {
+    const offered = setup();
+    await offered.transport.fetch(`${offered.machine.origin}/`);
+    expect(
+      offered.clock.timers.filter(
+        (timer) => timer.ms === MESH_KEEPALIVE_INTERVAL_MS && !timer.stopped,
+      ),
+    ).toHaveLength(1);
+    const plain = setup({
+      behaviour: (_url, machine) => ({
+        kind: "serve",
+        machine,
+        features: 0,
+      }),
+    });
+    await plain.transport.fetch(`${plain.machine.origin}/`);
+    expect(
+      plain.clock.timers.filter(
+        (timer) => timer.ms === MESH_KEEPALIVE_INTERVAL_MS && !timer.stopped,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("closes its channels on close and refuses later requests", async () => {
+    const { machine, network, transport } = setup();
+    await transport.fetch(`${machine.origin}/`);
+    transport.close();
+    await settle();
+    expect(network.sockets[0]?.readyState).toBe(3);
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("closed");
+  });
+});
+
+describe("mesh tickets", () => {
+  it("offers the stored ticket as a subprotocol and forgets it once spent", async () => {
+    const machine = meshMachine();
+    const { network, tickets, transport } = setup({
+      machine,
+      tickets: { [machine.fingerprint]: "t-1" },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    await settle();
+    expect(network.sockets[0]?.protocols).toEqual(["t3-mesh", "t3-mesh-ticket.t-1"]);
+    expect(tickets.stored.has(machine.fingerprint)).toBe(false);
+  });
+
+  it("keeps the ticket a channel issues, under its issuer's fingerprint", async () => {
+    const machine = meshMachine();
+    const { network, tickets, transport } = setup({
+      machine,
+      tickets: { [machine.fingerprint]: "t-1" },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-2");
+    await settle();
+    expect(tickets.stored.get(machine.fingerprint)).toBe("t-2");
+    expect([...tickets.stored.keys()]).toEqual([machine.fingerprint]);
+  });
+
+  it("keeps no ticket that cannot travel as a subprotocol token", async () => {
+    const { machine, network, tickets, transport } = setup();
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket bad ticket");
+    await settle();
+    expect(tickets.stored.size).toBe(0);
+  });
+
+  it("offers the same ticket on every route of one opening", async () => {
+    const machine = meshMachine();
+    const second = "ws://192.0.2.11/c";
+    const { network, transport } = setup({
+      machine,
+      routes: [ROUTE, second],
+      tickets: { [machine.fingerprint]: "t-1" },
+      behaviour: (url, served) =>
+        url === ROUTE ? { kind: "refuse" } : { kind: "serve", machine: served },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    expect(network.sockets.map((socket) => socket.protocols)).toEqual([
+      ["t3-mesh", "t3-mesh-ticket.t-1"],
+      ["t3-mesh", "t3-mesh-ticket.t-1"],
+    ]);
+  });
+
+  it("never puts a ticket in a failure's detail", async () => {
+    const impostor = meshMachine();
+    const machine = meshMachine({ signer: impostor.identity.privateKey });
+    const { transport } = setup({ machine, tickets: { [machine.fingerprint]: "secret-ticket" } });
+    const error = await transport.fetch(`${machine.origin}/`).catch((caught: unknown) => caught);
+    expect(String(isMeshTransportError(error) ? error.detail : error)).not.toContain(
+      "secret-ticket",
+    );
+  });
+});
+
+describe("mesh sockets", () => {
+  it("opens an RPC socket over a stream and echoes messages", async () => {
+    const { machine, network, transport } = setup();
+    const socket = await transport.connectWebSocket(
+      `${machine.origin.replace("http:", "ws:")}/ws`,
+      {
+        protocols: ["t3"],
+        signal: new AbortController().signal,
+      },
+    );
+    expect(socket.protocol).toBe("t3");
+    await socket.send("hello");
+    expect(await socket.receive()).toEqual({ type: "text", data: "hello" });
+    const close = await socket.close(1000);
+    expect(close.code).toBe(1000);
+    expect(network.heard[0]?.head.target).toBe("/ws");
+  });
+
+  it("bounds messages at one frame part when frame parts are on", async () => {
+    const { machine, transport } = setup();
+    const url = `${machine.origin.replace("http:", "ws:")}/ws?frameParts=1`;
+    const socket = await transport.connectWebSocket(url, {
+      protocols: [],
+      signal: new AbortController().signal,
+    });
+    await socket.send(`big:${SOCKET_FRAME_PART_BYTES}`);
+    expect((await socket.receive()).type).toBe("text");
+    await socket.send(`big:${SOCKET_FRAME_PART_BYTES + 1}`);
+    await expect(socket.receive()).rejects.toMatchObject({ reason: "message_too_big" });
+  });
+
+  it("carries messages over one frame part without frame parts", async () => {
+    const { machine, transport } = setup();
+    const socket = await transport.connectWebSocket(
+      `${machine.origin.replace("http:", "ws:")}/ws`,
+      {
+        protocols: [],
+        signal: new AbortController().signal,
+      },
+    );
+    await socket.send(`big:${SOCKET_FRAME_PART_BYTES * 2}`);
+    expect((await socket.receive()).type).toBe("text");
+  });
+
+  it.each([
+    ["an http URL", (origin: string) => `${origin}/ws`],
+    ["a port", (origin: string) => `${origin.replace("http:", "ws:")}:80/ws`],
+  ])("refuses a socket URL with %s", async (_name, make) => {
+    const { machine, network, transport } = setup();
+    const outcome = transport.connectWebSocket(make(machine.origin), {
+      protocols: [],
+      signal: new AbortController().signal,
+    });
+    expect(await failureOf(outcome)).toBe("invalid_request");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("shares the channel requests use", async () => {
+    const { machine, network, transport } = setup();
+    await transport.fetch(`${machine.origin}/`);
+    await transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: new AbortController().signal,
+    });
+    expect(network.sockets).toHaveLength(1);
+  });
+});
