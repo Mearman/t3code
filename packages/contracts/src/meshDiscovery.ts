@@ -93,6 +93,11 @@ export const MESH_RELAY_PROTOCOL = "t3-mesh-relay";
 export const MESH_RELAY_TARGET_HEADER = "t3-mesh-relay-target";
 /** Relays the request has already passed through; absent from the machine that started it. */
 export const MESH_RELAY_HOPS_HEADER = "t3-mesh-relay-hops";
+/**
+ * On an onward request, who the relay is asking for: an opaque name for the caller's session at
+ * the relay, so the target counts each caller behind one relay apart.
+ */
+export const MESH_RELAY_CALLER_HEADER = "t3-mesh-relay-caller";
 /** Why a relay request was refused, on the refusal. */
 export const MESH_RELAY_REFUSED_HEADER = "t3-mesh-relay-refused";
 export const MeshRelayRefusal = Schema.Literals([
@@ -104,6 +109,7 @@ export const MeshRelayRefusal = Schema.Literals([
   "limit",
   "unreachable",
   "private_network_only",
+  "outside_channel",
 ]);
 export type MeshRelayRefusal = typeof MeshRelayRefusal.Type;
 

@@ -17,14 +17,18 @@ import {
   meshIdentityFingerprint,
   type MeshIdentityKeyPair,
 } from "@t3tools/shared/mesh/identity";
+import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { MESH_RELAY_DEFAULT_LIMITS, type MeshRelayLimits } from "@t3tools/shared/mesh/relay";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -68,6 +72,8 @@ export const machine = (
     readonly keepsRelays?: Partial<typeof MeshStanding.MeshStandingLimits.Service>;
     readonly channelLimits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>;
     readonly environmentId?: EnvironmentId;
+    /** How long it waits for a relay to answer before trying the next. */
+    readonly relayDeadline?: Duration.Duration;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -78,8 +84,17 @@ export const machine = (
       identity,
     );
     const heard: Array<DiscoveredEntry> = [];
+    const deadline =
+      options.relayDeadline === undefined
+        ? Layer.empty
+        : Layer.succeed(MeshRelay.MeshRelayDeadline, options.relayDeadline);
     const services = yield* Layer.build(
-      Layer.fresh(MeshRelay.layer.pipe(Layer.provideMerge(layerLinkingEnvironment(descriptor)))),
+      Layer.fresh(
+        MeshRelay.layer.pipe(
+          Layer.provide(deadline),
+          Layer.provideMerge(layerLinkingEnvironment(descriptor)),
+        ),
+      ),
     );
     // The HTTP client this machine's services dial with, for calls a test makes as they would.
     const context = Context.merge(
@@ -121,6 +136,7 @@ export const machine = (
           lastCheck = yield* Queue.take(checks);
         }),
     });
+
     const runCheck = Effect.gen(function* () {
       const done = yield* Deferred.make<void>();
       yield* Queue.offer(checks, done);
@@ -176,7 +192,17 @@ export const machine = (
     if (options.relayEnabled === true) {
       yield* served.settings.updateSettings({ meshRelayEnabled: true });
     }
-    return { identity, fingerprint, descriptor, heard, context, links, relay, served, runCheck };
+    return {
+      identity,
+      fingerprint,
+      descriptor,
+      heard,
+      context,
+      links,
+      relay,
+      served,
+      runCheck,
+    };
   });
 
 export type Machine = Effect.Success<ReturnType<typeof machine>>;
@@ -323,7 +349,14 @@ export const countingTo = (url: string) =>
               const upstream = NodeNet.connect(Number(target.port), target.hostname);
               client.pipe(upstream);
               upstream.pipe(client);
-              for (const socket of [client, upstream]) socket.on("error", () => {});
+              for (const socket of [client, upstream]) {
+                socket.on("error", () => {});
+                // Either end closing closes the other, as one connection would.
+                socket.once("close", () => {
+                  client.destroy();
+                  upstream.destroy();
+                });
+              }
               client.once("close", () => Queue.offerUnsafe(closed, number));
             });
             server.listen(0, "127.0.0.1", () => {
@@ -373,3 +406,83 @@ export const rawRelayRequest = (url: string, target: string, authorization: stri
         request.end();
       }),
   );
+
+/**
+ * An address that forwards to `url` until it is cut: then it refuses new connections and drops
+ * the ones it carries, as a machine that moved behind NAT.
+ */
+export const cuttableTo = (url: string) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<{
+          readonly url: string;
+          readonly cut: () => void;
+          readonly server: NodeNet.Server;
+        }>((resolve) => {
+          const target = new URL(url);
+          const sockets = new Set<NodeNet.Socket>();
+          const server = NodeNet.createServer((client) => {
+            const upstream = NodeNet.connect(Number(target.port), target.hostname);
+            client.pipe(upstream);
+            upstream.pipe(client);
+            for (const socket of [client, upstream]) {
+              sockets.add(socket);
+              socket.on("error", () => {});
+              socket.on("close", () => sockets.delete(socket));
+            }
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const address = server.address();
+            const port = typeof address === "object" && address !== null ? address.port : 0;
+            resolve({
+              url: `http://127.0.0.1:${port}`,
+              cut: () => {
+                server.close();
+                for (const socket of sockets) socket.destroy();
+              },
+              server,
+            });
+          });
+        }),
+    ),
+    (cuttable) => Effect.sync(() => cuttable.cut()),
+  );
+
+/** Resolves once `socket` has closed. */
+export const closedOf = (socket: NodeStream.Duplex) =>
+  new Promise<void>((resolve) => {
+    if (socket.destroyed) return resolve();
+    socket.once("close", () => resolve());
+  });
+
+/**
+ * `from` asks `via` for a stream to `target` inside its own channel to `via`, as the dialer does,
+ * but presenting `authorization` of its choosing; resolves to the refusal, or "taken".
+ */
+export const askInChannel = (
+  from: Machine,
+  via: Machine,
+  target: Machine,
+  authorization: string | undefined,
+  /** Whether the channel to `via` may itself be relayed, as one reached through another. */
+  relay = false,
+) =>
+  Effect.gen(function* () {
+    const paths = Context.get(from.context, MeshChannels.MeshChannelPaths);
+    const channel = yield* paths.channel(via.fingerprint, { relay }).pipe(Effect.orDie);
+    const opened = yield* Effect.tryPromise({
+      try: () =>
+        MeshRelay.upgradeInside(channel, meshOriginHost(via.fingerprint), {
+          ...(authorization === undefined ? {} : { authorization }),
+          [MESH_RELAY_TARGET_HEADER]: target.fingerprint.replaceAll("-", "").toLowerCase(),
+        }),
+      catch: (cause) => (isRelayError(cause) ? cause.refusal : "unreachable"),
+    }).pipe(Effect.result);
+    if (Result.isFailure(opened)) return opened.failure;
+    opened.success.socket.destroy();
+    return "taken";
+  });
+
+const isRelayError = Schema.is(MeshRelay.MeshRelayError);
+const meshOriginHost = (fingerprint: string) => new URL(meshOriginFor(fingerprint)).hostname;

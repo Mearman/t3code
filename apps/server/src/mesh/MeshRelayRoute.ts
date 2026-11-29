@@ -1,9 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - A relayed channel's streams go to the Node listener.
-import * as NodeHttp from "node:http";
+import * as NodeCrypto from "node:crypto";
 
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import {
+  MESH_RELAY_CALLER_HEADER,
   MESH_RELAY_HOPS_HEADER,
   MESH_RELAY_PROTOCOL,
   MESH_RELAY_REFUSED_HEADER,
@@ -23,14 +24,15 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Socket from "effect/socket/Socket";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
@@ -53,7 +55,14 @@ const STATUS: Record<MeshRelayRefusal, number> = {
   limit: 429,
   unreachable: 502,
   private_network_only: 403,
+  outside_channel: 403,
 };
+
+const CALLER = /^[A-Za-z0-9_-]{1,64}$/u;
+
+/** An opaque name for a session here, so a target can count callers apart without learning it. */
+const callerName = (sessionId: string) =>
+  NodeCrypto.createHash("sha256").update(sessionId).digest("base64url").slice(0, 22);
 
 const refuse = (refusal: MeshRelayRefusal) =>
   HttpServerResponse.text(refusal, {
@@ -78,14 +87,16 @@ const carry = Effect.fn("MeshRelay.carry")(
 const relayOnward = Effect.fn("MeshRelay.relayOnward")(function* (
   relay: MeshRelay.MeshRelay["Service"],
   request: HttpServerRequest.HttpServerRequest,
-  target: string,
-  hops: number,
+  onwardTo: { readonly target: string; readonly hops: number; readonly caller: string },
   lease: MeshRelayLease,
+  /** Completes when the carry must end: relaying turned off, or the caller's session gone. */
+  ended: Effect.Effect<void>,
 ) {
+  const { target, hops } = onwardTo;
   if (hops >= MESH_RELAY_MAX_HOPS) return refuse("hop_limit");
   // Only through the link pinned here at the target: no address or host comes from the caller.
   const onward = yield* relay
-    .openStream({ via: target, target, hops: hops + 1 })
+    .openStream({ via: target, target, hops: hops + 1, caller: onwardTo.caller })
     .pipe(Effect.result);
   // Nothing from the caller is read before the target has answered through its own channel.
   if (Result.isFailure(onward)) return refuse(onward.failure.refusal);
@@ -102,10 +113,11 @@ const relayOnward = Effect.fn("MeshRelay.relayOnward")(function* (
       farSocket.reader,
       farSocket.writer,
     ]);
-    yield* Effect.raceFirst(
+    yield* Effect.raceAll([
       carry(nearReader, farWriter, lease),
       carry(farReader, nearWriter, lease),
-    );
+      ended,
+    ]);
   }).pipe(Effect.scoped, Effect.ignoreCause, Effect.ensuring(Effect.sync(() => far.destroy())));
   return HttpServerResponse.empty();
 });
@@ -113,6 +125,7 @@ const relayOnward = Effect.fn("MeshRelay.relayOnward")(function* (
 const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
   readonly admissions: ReturnType<typeof createMeshRelayAdmissions>;
   readonly auth: EnvironmentAuth.EnvironmentAuth["Service"];
+  readonly sessions: SessionStore.SessionStore["Service"];
   readonly settings: ServerSettings.ServerSettingsService["Service"];
   readonly config: ServerConfig.ServerConfig["Service"];
   readonly channels: RouteState;
@@ -137,10 +150,12 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
     return HttpServerResponse.text("Bad Request", { status: 400 });
   }
   // Only a linked machine's own session may ask: never a browser, a guest or no one.
-  const session = yield* deps.auth.authenticateMcpClient(request).pipe(Effect.option);
-  if (Option.isNone(session) || !session.value.peerLink) return refuse("not_linked");
   const connection = NodeHttpServerRequest.toIncomingMessage(request).socket;
   const origin = meshStreamOrigin(connection);
+  // Only over a mesh channel this server answers, where linking off and unlinking reach it.
+  if (origin === undefined) return refuse("outside_channel");
+  const session = yield* deps.auth.authenticateMcpClient(request).pipe(Effect.option);
+  if (Option.isNone(session) || !session.value.peerLink) return refuse("not_linked");
   // A request from inside a relayed channel would chain relays without a bound.
   if (origin?.relayed === true) return refuse("nested");
   const isTarget = target === deps.ownFingerprint;
@@ -149,20 +164,48 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
   // its owner's choice.
   const privateOnly = deps.config.privateNetworkOnly === true && current.meshRelayEnabled !== true;
   if (isTarget && privateOnly) return refuse("private_network_only");
-  const lease = deps.admissions.acquire(session.value.sessionId);
+  const sessionId = session.value.sessionId;
+  // A relay asking onward names its caller, so each caller behind it is counted apart, all of
+  // them together within the relay's own share.
+  const named = request.headers[MESH_RELAY_CALLER_HEADER];
+  const caller = hops > 0 && named !== undefined && CALLER.test(named) ? named : undefined;
+  const lease = deps.admissions.acquire(
+    caller === undefined ? sessionId : `${sessionId}/${caller}`,
+    sessionId,
+  );
   if (lease === undefined) return refuse("limit");
   return yield* Effect.gen(function* () {
-    if (!isTarget) return yield* relayOnward(deps.relay, request, target, hops, lease);
-    const listener = Predicate.hasProperty(connection, "server") ? connection.server : undefined;
-    const server = origin?.server ?? (listener instanceof NodeHttp.Server ? listener : undefined);
-    if (server === undefined) return HttpServerResponse.text("Not Found", { status: 404 });
-    // Streams report no address: the caller is somewhere past the relay, never the relay itself.
+    if (!isTarget) {
+      const ended = Effect.raceFirst(
+        deps.sessions.awaitInvalidation(sessionId).pipe(Effect.ignore),
+        deps.settings.streamChanges.pipe(
+          Stream.filter((changed) => !changed.linkedEnvironmentsEnabled || !changed.meshRelayEnabled),
+          Stream.take(1),
+          Stream.runDrain,
+        ),
+      );
+      return yield* relayOnward(
+        deps.relay,
+        request,
+        { target, hops, caller: callerName(sessionId) },
+        lease,
+        ended,
+      );
+    }
+    // Streams report the connection the request came on, the hop it came through, so every
+    // check of a connection, the private-network gate's included, sees the same ends as it did.
+    const addresses = {
+      remoteAddress: connection.remoteAddress,
+      remotePort: connection.remotePort,
+      localAddress: connection.localAddress,
+      localPort: connection.localPort,
+    };
     // Admitted by the relay's own limits, so it takes no slot in the channel route's pools.
     yield* serveChannel(deps.channels, {
       request,
       clientAddress: "relayed",
-      addresses: {},
-      origin: { server, relayed: true },
+      addresses,
+      origin: { server: origin.server, relayed: true },
       release: () => {},
       authenticated: true,
       ticket: undefined,
@@ -183,6 +226,7 @@ export const layerWith = (limits: MeshRelayLimits) =>
       const deps = {
         admissions: createMeshRelayAdmissions(limits, () => clock.currentTimeMillisUnsafe()),
         auth: yield* EnvironmentAuth.EnvironmentAuth,
+        sessions: yield* SessionStore.SessionStore,
         settings,
         config: yield* ServerConfig.ServerConfig,
         channels: yield* makeRouteState(

@@ -6,6 +6,7 @@ import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { MESH_RELAY_DEFAULT_LIMITS } from "@t3tools/shared/mesh/relay";
 import { expect, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
@@ -16,12 +17,15 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import {
   ask,
+  closedOf,
   countingTo,
+  cuttableTo,
   entryAt,
   flipTagOfRecord,
   linkedLabels,
   machine,
   NO_ROUTE,
+  askInChannel,
   rawRelayRequest,
   refusal,
   relayingThrough,
@@ -170,9 +174,12 @@ it.live("a relay refuses a request past the hop limit, and one from inside a rel
       yield* trust(a, b);
       yield* trust(c, b);
       expect(yield* refusal(a, b, c, 1)).toBe("hop_limit");
-      // A's channel to C is relayed, so asking C to relay again from inside it is refused.
+      // A's channel to C is relayed. A will not ask through it, and C refuses a request sent
+      // from inside it, whatever it says of its hops.
       yield* trust(a, c, NO_ROUTE);
-      expect(yield* refusal(a, c, b)).toBe("nested");
+      expect(yield* refusal(a, c, b)).toBe("unreachable");
+      const atC = yield* a.links.resolve(c.descriptor.environmentId).pipe(Effect.provide(a.context));
+      expect(yield* askInChannel(a, c, b, `Bearer ${atC.token}`, true)).toBe("nested");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -232,11 +239,9 @@ it.live("a relay serves only a linked machine's own session", () =>
       const c = yield* machine("c");
       const b = yield* machine("b", { relayEnabled: true });
       yield* trust(b, c);
-      const target = c.fingerprint.replaceAll("-", "").toLowerCase();
-      expect(yield* rawRelayRequest(b.served.url, target, undefined)).toEqual({
-        status: 401,
-        refused: "not_linked",
-      });
+      const a = yield* machine("a");
+      yield* trust(a, b);
+      expect(yield* askInChannel(a, b, c, undefined)).toBe("not_linked");
       // An MCP client of B's own, such as an agent tool, is not a linked machine.
       const tool = yield* b.served.auth.issueMcpClientSession({
         label: "a tool",
@@ -244,10 +249,7 @@ it.live("a relay serves only a linked machine's own session", () =>
         peerLink: false,
         client: { label: "a tool", deviceType: "bot" },
       });
-      expect(yield* rawRelayRequest(b.served.url, target, `Bearer ${tool.token}`)).toEqual({
-        status: 401,
-        refused: "not_linked",
-      });
+      expect(yield* askInChannel(a, b, c, `Bearer ${tool.token}`)).toBe("not_linked");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -283,6 +285,123 @@ it.live("a relay asks no other linked machine whether it answers before relaying
       const held = yield* ask(a, b, c);
       held.socket.destroy();
       expect(yield* Ref.get(d.served.probes)).toBe(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay route answers nothing outside a mesh channel, even with a linked token", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c");
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      const resolved = yield* a.links
+        .resolve(b.descriptor.environmentId)
+        .pipe(Effect.provide(a.context));
+      const target = c.fingerprint.replaceAll("-", "").toLowerCase();
+      expect(yield* rawRelayRequest(b.served.url, target, `Bearer ${resolved.token}`)).toEqual({
+        status: 403,
+        refused: "outside_channel",
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a private-network machine serves a relayed channel that came over its private network", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", { privateNetworkOnly: true, relayEnabled: true });
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      yield* trust(a, c, NO_ROUTE);
+      expect(yield* linkedLabels(c)).toBe(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay that never answers gives way to the next one within the deadline", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c");
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        relayClient: (real) => ({ ...real, openStream: () => Effect.never }),
+      });
+      const d = yield* machine("d", { relayEnabled: true });
+      const a = yield* machine("a", { relayDeadline: Duration.seconds(1) });
+      yield* trust(b, c);
+      yield* trust(d, c);
+      yield* trust(a, b);
+      yield* trust(a, d);
+      yield* trust(a, c, NO_ROUTE);
+      expect(yield* linkedLabels(c)).toBe(3);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("one caller at its share of a target does not keep another caller out", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", {
+        limits: { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 1 },
+      });
+      const b = yield* machine("b", { relayEnabled: true });
+      const a1 = yield* machine("a1");
+      const a2 = yield* machine("a2");
+      yield* trust(b, c);
+      yield* trust(a1, b);
+      yield* trust(a2, b);
+      const held = yield* ask(a1, b, c);
+      expect(yield* refusal(a1, b, c)).toBe("limit");
+      const second = yield* ask(a2, b, c);
+      held.socket.destroy();
+      second.socket.destroy();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay goes onward only over a channel of its own, never through another relay", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const seen: Array<Uint8Array> = [];
+      const c = yield* machine("c");
+      const d = yield* machine("d", { relayEnabled: true, relayClient: relayingThrough(seen) });
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      const toC = yield* cuttableTo(c.served.url);
+      yield* trust(d, c);
+      yield* trust(b, c, toC.url);
+      yield* trust(b, d);
+      yield* trust(a, b);
+      toC.cut();
+      expect(yield* refusal(a, b, c)).toBe("unreachable");
+      expect(seen).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relayed channel ends when relaying is turned off or the caller is unlinked", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c");
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      const first = yield* ask(a, b, c);
+      const firstClosed = closedOf(first.socket);
+      yield* b.served.settings.updateSettings({ meshRelayEnabled: false });
+      yield* Effect.promise(() => firstClosed);
+      yield* b.served.settings.updateSettings({ meshRelayEnabled: true });
+      const second = yield* ask(a, b, c);
+      const secondClosed = closedOf(second.socket);
+      // A unlinks B, which ends A's link session there.
+      yield* a.links.unlink(b.descriptor.environmentId).pipe(Effect.provide(a.context));
+      yield* Effect.promise(() => secondClosed);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

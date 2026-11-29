@@ -374,6 +374,7 @@ const makeMeshChannels = (options: {
   const tickets = new Map<string, string>();
   // Channels pinned machines keep here, proved by their hello: a route when they cannot be dialled.
   const inbound = new Map<string, MeshChannel>();
+  const relayedChannels = new WeakSet<MeshChannel>();
 
   const establish = async (
     route: MeshRoute,
@@ -406,14 +407,24 @@ const makeMeshChannels = (options: {
     throw channelError(mostSpecific(failures));
   };
 
-  const connect = (fingerprint: string): Promise<LiveChannel> => {
+  /**
+   * The channel to the identity of `fingerprint`, opening one if need be. With `allowRelay` false
+   * only a direct or kept channel will do, as for a relay's own onward hop.
+   */
+  const connect = (fingerprint: string, allowRelay = true): Promise<LiveChannel> => {
     const key = normalisedKey(fingerprint);
     const current = open.get(key);
-    if (current !== undefined) return current;
+    if (current !== undefined) {
+      return allowRelay
+        ? current
+        : current.then((live) =>
+            relayedChannels.has(live.channel) ? Promise.reject(channelError("no_route")) : live,
+          );
+    }
     const kept = inbound.get(key);
     if (kept !== undefined && !kept.closed) return Promise.resolve({ channel: kept });
     const route = resolveRoute(key);
-    const relay = options.relay();
+    const relay = allowRelay ? options.relay() : undefined;
     if (route === undefined && relay === undefined) {
       return Promise.reject(channelError("no_route"));
     }
@@ -440,7 +451,10 @@ const makeMeshChannels = (options: {
             every: options.every,
             after: options.after,
             onMissed: options.onRouteFailed,
-          }).then((channel) => ({ channel }));
+          }).then((channel) => {
+            relayedChannels.add(channel);
+            return { channel };
+          });
     const opening =
       route === undefined
         ? relayed()
@@ -638,7 +652,10 @@ export class MeshChannelPaths extends Context.Service<
   MeshChannelPaths,
   {
     /** The open channel to the identity of `fingerprint`, opening one if need be. */
-    readonly channel: (fingerprint: string) => Effect.Effect<MeshChannel, MeshChannelError>;
+    readonly channel: (
+      fingerprint: string,
+      options?: { readonly relay: boolean },
+    ) => Effect.Effect<MeshChannel, MeshChannelError>;
     /** How identities with no direct route are reached; see `MeshRelayDialer`. */
     readonly setRelay: (dialer: MeshRelayDialer) => Effect.Effect<void>;
     /** Opens a channel this machine keeps for the far end to open streams in, at its addresses. */
@@ -711,9 +728,9 @@ export const layer = Layer.unwrap(
       Layer.succeed(
         MeshChannelPaths,
         MeshChannelPaths.of({
-          channel: Effect.fn("MeshChannels.channel")(function* (fingerprint) {
+          channel: Effect.fn("MeshChannels.channel")(function* (fingerprint, choice) {
             const live = yield* Effect.tryPromise({
-              try: () => channels.connect(fingerprint),
+              try: () => channels.connect(fingerprint, choice?.relay ?? true),
               catch: (error) => (isMeshChannelError(error) ? error : channelError("unreachable")),
             });
             return live.channel;

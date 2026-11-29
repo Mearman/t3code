@@ -3,6 +3,7 @@ import * as NodeHttp from "node:http";
 import type * as NodeStream from "node:stream";
 
 import {
+  MESH_RELAY_CALLER_HEADER,
   MESH_RELAY_HOPS_HEADER,
   MESH_RELAY_PROTOCOL,
   MESH_RELAY_REFUSED_HEADER,
@@ -30,8 +31,16 @@ import * as MeshChannels from "./MeshChannels.ts";
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
-/** Bounds asking the relay, its own handshake with the target, and the inner handshake. */
-const MESH_RELAY_DIAL_TIMEOUT = Duration.seconds(15);
+/** Bounds the inner handshake to the target, once the relay has handed over its stream. */
+const MESH_RELAY_HANDSHAKE_TIMEOUT = Duration.seconds(15);
+
+/**
+ * How long a relay has to hand over its stream: its own channel onward and the target's answer.
+ * A relay past it is given up on and the next one tried.
+ */
+export const MeshRelayDeadline = Context.Reference("t3/mesh/MeshRelay/Deadline", {
+  defaultValue: () => Duration.seconds(10),
+});
 
 /** The identity a channel must end at: the key pinned for the environment it means to reach. */
 type MeshChannelTarget = Pick<MeshRoute, "environmentId" | "identityPublicKey">;
@@ -58,7 +67,13 @@ export interface MeshRelayStream {
 }
 
 /** Sends the relay request as one HTTP upgrade inside `channel`, and hands back the stream. */
-const upgradeInside = (channel: MeshChannel, host: string, headers: Record<string, string>) =>
+export const upgradeInside = (
+  channel: MeshChannel,
+  host: string,
+  headers: Record<string, string>,
+  /** Given up on: the request goes, and a stream handed over after is closed unread. */
+  signal?: AbortSignal,
+) =>
   new Promise<MeshRelayStream>((resolve, reject) => {
     const stream = new MeshStreamSocket(channel);
     // A reset reaches whoever reads the stream; unread, it must not crash the process.
@@ -77,7 +92,11 @@ const upgradeInside = (channel: MeshChannel, host: string, headers: Record<strin
       const said = decodeRefusal(response.headers[MESH_RELAY_REFUSED_HEADER]);
       reject(refused(Option.getOrElse(said, () => "unreachable" as const)));
     });
-    request.on("upgrade", (_response, socket, head) => resolve({ socket, head }));
+    request.on("upgrade", (_response, socket, head) => {
+      if (signal?.aborted === true) return socket.destroy();
+      resolve({ socket, head });
+    });
+    signal?.addEventListener("abort", () => request.destroy(), { once: true });
     request.end();
   });
 
@@ -95,6 +114,8 @@ export class MeshRelay extends Context.Service<
       readonly via: string;
       readonly target: string;
       readonly hops: number;
+      /** The caller this machine relays for, named opaquely, on an onward request. */
+      readonly caller?: string;
     }) => Effect.Effect<MeshRelayStream, MeshRelayError>;
   }
 >()("t3/mesh/MeshRelay") {}
@@ -127,6 +148,7 @@ export const pinnedLinks = (links: PeerLinks.PeerLinks["Service"]) =>
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const channels = yield* MeshChannels.MeshChannelPaths;
+  const deadline = yield* MeshRelayDeadline;
 
   const pinned = (fingerprint: string) =>
     pinnedLinks(links).pipe(
@@ -137,13 +159,19 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const openStream = Effect.fn("MeshRelay.openStream")(function* (input: {
+  const ask = Effect.fn("MeshRelay.ask")(function* (input: {
     readonly via: string;
     readonly target: string;
     readonly hops: number;
+    readonly caller?: string;
   }) {
     const via = yield* pinned(input.via);
     if (Option.isNone(via)) return yield* refused("unknown_target");
+    // Its own channel to `via`, direct or kept, opened before the link is resolved, so resolving
+    // reuses it: a relay is never reached through another relay.
+    const channel = yield* channels
+      .channel(via.value.fingerprint, { relay: false })
+      .pipe(Effect.mapError(() => refused("unreachable")));
     const resolved = yield* links
       .resolve(via.value.environmentId)
       .pipe(Effect.mapError(() => refused("unreachable")));
@@ -152,21 +180,29 @@ const make = Effect.gen(function* () {
     if (named === undefined || normaliseMeshFingerprint(named) !== via.value.fingerprint) {
       return yield* refused("unreachable");
     }
-    const channel = yield* channels
-      .channel(via.value.fingerprint)
-      .pipe(Effect.mapError(() => refused("unreachable")));
     const host = new URL(resolved.url).hostname;
     if (meshHostFingerprint(host) === undefined) return yield* refused("unreachable");
     return yield* Effect.tryPromise({
-      try: () =>
-        upgradeInside(channel, host, {
-          authorization: `Bearer ${resolved.token}`,
-          [MESH_RELAY_TARGET_HEADER]: input.target.toLowerCase(),
-          ...(input.hops > 0 ? { [MESH_RELAY_HOPS_HEADER]: String(input.hops) } : {}),
-        }),
+      try: (signal) =>
+        upgradeInside(
+          channel,
+          host,
+          {
+            authorization: `Bearer ${resolved.token}`,
+            [MESH_RELAY_TARGET_HEADER]: input.target.toLowerCase(),
+            ...(input.hops > 0 ? { [MESH_RELAY_HOPS_HEADER]: String(input.hops) } : {}),
+            ...(input.caller === undefined ? {} : { [MESH_RELAY_CALLER_HEADER]: input.caller }),
+          },
+          signal,
+        ),
       catch: (error) => (isMeshRelayError(error) ? error : refused("unreachable")),
     });
   });
+
+  const openStream: MeshRelay["Service"]["openStream"] = (input) =>
+    ask(input).pipe(
+      Effect.timeoutOrElse({ duration: deadline, orElse: () => Effect.fail(refused("unreachable")) }),
+    );
 
   return MeshRelay.of({ pinned, openStream });
 });
@@ -203,7 +239,7 @@ const registerDialer = Effect.gen(function* () {
     if (Option.isNone(ends)) throw dialFailure([]);
     const candidates = (await run(pinnedLinks(links)))
       .filter((link) => link.fingerprint !== target && !viasOpening.has(link.fingerprint))
-      .map((link) => meshRelayRouteCandidate(link.fingerprint));
+      .flatMap((link) => meshRelayRouteCandidate(link.fingerprint) ?? []);
     const failures: Array<MeshChannelError["failure"]> = [];
     for (const candidate of candidates) {
       viasOpening.add(candidate.via);
@@ -219,7 +255,7 @@ const registerDialer = Effect.gen(function* () {
         socket.on("error", () => {});
         // The inner handshake, bounded on the channels' clock: a relay that hands over a stream
         // and then carries nothing is given up on like one that never answered.
-        const cancelDeadline = clock.after(Duration.toMillis(MESH_RELAY_DIAL_TIMEOUT), () =>
+        const cancelDeadline = clock.after(Duration.toMillis(MESH_RELAY_HANDSHAKE_TIMEOUT), () =>
           socket.destroy(),
         );
         try {
