@@ -2,17 +2,8 @@
 import * as NodeHttp from "node:http";
 
 import { NodeHttpServer } from "@effect/platform-node";
-import {
-  acceptMeshInitiator,
-  createMeshChannel,
-  decodeMeshFeatures,
-  MESH_MAX_REFUSED_STREAMS,
-  MESH_SUPPORTED_FEATURES,
-  type MeshChannel,
-  meshRecord,
-} from "@t3tools/shared/mesh/channel";
+import { MESH_MAX_REFUSED_STREAMS, meshRecord } from "@t3tools/shared/mesh/channel";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
-import { createNkInitiatorWith, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
 import { assert, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
@@ -37,7 +28,7 @@ import {
   settlesWithin,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
-import * as MeshChannelKey from "./MeshChannelKey.ts";
+import { channelPair } from "./MeshChannelPair.testkit.ts";
 import {
   evictionFor,
   makeChannelAdmissions,
@@ -45,7 +36,6 @@ import {
   MESH_TICKET_MAX_FAILED_ATTEMPTS,
   MeshChannelLimits,
 } from "./MeshChannelRoute.ts";
-import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 // Real time an abandoned channel's connection has to end; a polite close would wait out the WebSocket close handshake's own timeout.
 const ABANDONED_CUT_MS = 20_000;
@@ -296,46 +286,6 @@ both(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
-
-/** A channel pair in memory, the responder handing its streams to `server`. */
-const channelPair = (server: NodeHttp.Server) =>
-  Effect.gen(function* () {
-    const identity = generateMeshIdentityKeyPair();
-    const key = yield* MeshChannelKey.makeCertified(identity, box.environmentId);
-    // The certificate is the shared initiator's concern; this pair needs only the handshake.
-    const nk = createNkInitiatorWith({
-      responderStaticPublicKey: key.staticKey.publicKey,
-      ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
-    });
-    const accepted = acceptMeshInitiator({
-      staticKey: key.staticKey,
-      first: nk.writeFirst(),
-      features: MESH_SUPPORTED_FEATURES,
-    });
-    let initiator: MeshChannel | undefined;
-    const responder: MeshChannel = createMeshChannel({
-      transport: accepted.transport,
-      features: accepted.features,
-      role: "responder",
-      write: (record) => queueMicrotask(() => initiator?.receive(record.slice(2))),
-      accept: (streamId) => {
-        const stream = new MeshStreamSocket(responder);
-        stream.attach(streamId);
-        server.emit("connection", stream);
-        return stream.handlers;
-      },
-      onClose: () => {},
-    });
-    const established = nk.readSecond(accepted.reply.slice(2));
-    initiator = createMeshChannel({
-      transport: established.transport,
-      features: decodeMeshFeatures(established.payload),
-      role: "initiator",
-      write: (record) => queueMicrotask(() => responder.receive(record.slice(2))),
-      onClose: () => {},
-    });
-    return initiator;
-  });
 
 it.live("an idle keep-alive connection inside a channel is closed as one outside would be", () =>
   Effect.gen(function* () {
