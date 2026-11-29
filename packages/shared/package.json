@@ -719,6 +719,14 @@
       "types": "./src/mesh/crypto.ts",
       "import": "./src/mesh/crypto.ts"
     },
+    "./mesh/initiator": {
+      "types": "./src/mesh/initiator.ts",
+      "import": "./src/mesh/initiator.ts"
+    },
+    "./mesh/transport": {
+      "types": "./src/mesh/transport.ts",
+      "import": "./src/mesh/transport.ts"
+    },
     "./mesh/keepalive": {
       "types": "./src/mesh/keepalive.ts",
       "import": "./src/mesh/keepalive.ts"
