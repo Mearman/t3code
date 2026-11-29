@@ -44,7 +44,7 @@ import {
   buildPairingUrl,
   isLoopbackHost,
   renderTerminalQrCode,
-  readUnstableIpv6,
+  readHostNetworkFacts,
   resolveHeadlessConnectionString,
 } from "../startupAccess.ts";
 import { authScopesFlag } from "./authScopes.ts";
@@ -173,14 +173,12 @@ export class ServePortOccupiedError extends Schema.TaggedError<ServePortOccupied
 
 const resolveDirectPairingBaseUrl = (
   state: PersistedServerRuntimeState,
-  platform: NodeJS.Platform,
-  unstableIpv6: ReadonlySet<string>,
+  facts: Effect.Success<ReturnType<typeof readHostNetworkFacts>>,
 ): string =>
   state.devUrl ??
   resolveHeadlessConnectionString(state.host, state.port, {
     privateNetworkOnly: state.privateNetworkOnly,
-    platform,
-    unstableIpv6,
+    ...facts,
   });
 
 export class DevServerNotProxiableError extends Schema.TaggedError<DevServerNotProxiableError>()(
@@ -584,12 +582,7 @@ export const pairCommand = Command.make("pair", {
         pairingBaseUrl = resolved.baseUrl;
         notes.push(...resolved.notes);
       } else {
-        const platform = yield* HostProcess.Platform;
-        pairingBaseUrl = resolveDirectPairingBaseUrl(
-          target.state,
-          platform,
-          platform === "linux" ? yield* readUnstableIpv6() : new Set<string>(),
-        );
+        pairingBaseUrl = resolveDirectPairingBaseUrl(target.state, yield* readHostNetworkFacts());
         if (isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
           notes.push(
             "This URL is only reachable from this machine. To reach it from your other devices, run `t3 up`, or re-run with --tailscale.",

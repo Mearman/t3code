@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -366,4 +367,40 @@ it.effect("automatic pull only updates enabled, behind, clean default-branch che
     ).pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, git));
     assert.deepStrictEqual(pulled, ["/inherited"]);
   }),
+);
+
+it.effect(
+  "opens the IPv4 loopback for a service started on ::, and the bound IPv6 loopback otherwise",
+  () =>
+    Effect.gen(function* () {
+      const targetFor = (config: {
+        readonly host: string;
+        readonly privateNetworkOnly?: boolean;
+      }) =>
+        ServerRuntimeStartup.resolveStartupBrowserTarget.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.effect(
+                ServerConfig.ServerConfig,
+                Effect.map(ServerConfig.ServerConfig, (base) => ({
+                  ...base,
+                  ...config,
+                  port: 3773,
+                  mode: "desktop" as const,
+                  devUrl: undefined,
+                })),
+              ).pipe(
+                Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-origin-" })),
+                Layer.provide(NodeServices.layer),
+              ),
+              Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+            ),
+          ),
+        );
+      assert.equal(
+        yield* targetFor({ host: "::", privateNetworkOnly: true }),
+        "http://127.0.0.1:3773",
+      );
+      assert.equal(yield* targetFor({ host: "::" }), "http://[::1]:3773");
+    }),
 );

@@ -32,6 +32,7 @@ import {
   isPrivateNetworkAddress,
   isTunnelInterface,
   type LinuxBridges,
+  readLinuxBridges,
   readUnstableIpv6,
   realInterfaceGroups,
 } from "../startupAccess.ts";
@@ -40,13 +41,6 @@ type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
 
 // Stay below the config discovery timeout so slow Tailscale drops only the tailnet name.
 const TAILSCALE_ENDPOINT_TIMEOUT = Duration.seconds(3);
-
-/** The machine's interfaces, read afresh on every call; a test supplies a fixed set. */
-export const NetworkInterfacesSource = Context.Reference<
-  () => ReturnType<typeof NodeOS.networkInterfaces>
->("t3/environment/DirectEndpoints/NetworkInterfacesSource", {
-  defaultValue: () => () => NodeOS.networkInterfaces(),
-});
 
 export class DirectEndpoints extends Context.Service<
   DirectEndpoints,
@@ -137,6 +131,9 @@ export function resolveBoundEndpoints(input: {
               isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
           )
           .map((address) => (NodeNet.isIPv6(address) ? address.toLowerCase() : address)),
+        // An explicit IPv4 bind is listed as asked, even on an isolated bridge, as it was before
+        // IPv6: the owner chose that address. An IPv6 unique-local bind is new, so it is listed
+        // only while a real interface holds the address.
         // Whatever the bind is spelt like, it is listed as the interface spells the address.
         ...ipv6Held
           .filter((entry) => canonicalIpv6(entry.address) === explicit)
@@ -149,66 +146,6 @@ export function resolveBoundEndpoints(input: {
       httpBaseUrl: `http://${formatHostForUrl(address)}:${input.port}/`,
     }));
 }
-
-const SYSFS_NET = "/sys/class/net";
-
-/**
- * Linux bridges with no port leading to a NIC, such as a container network
- * under any name. A host bridge like `br0` enslaves the NIC, directly or
- * through a bond or VLAN, and stays listed.
- */
-export const readIsolatedLinuxBridges = Effect.fn("DirectEndpoints.readIsolatedLinuxBridges")(
-  function* (names: ReadonlyArray<string>, root = SYSFS_NET) {
-    const fs = yield* FileSystem.FileSystem;
-    const exists = (path: string) => fs.exists(path).pipe(Effect.orElseSucceed(() => false));
-    const list = (path: string) =>
-      fs.readDirectory(path).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
-    const reachesHardware: (name: string, depth: number) => Effect.Effect<boolean> =
-      Effect.fnUntraced(function* (name: string, depth: number) {
-        if (yield* exists(`${root}/${name}/device`)) return true;
-        if (depth === 0) return false;
-        const lowers = (yield* list(`${root}/${name}`)).flatMap((entry) =>
-          entry.startsWith("lower_") ? [entry.slice("lower_".length)] : [],
-        );
-        for (const lower of lowers) {
-          if (yield* reachesHardware(lower, depth - 1)) return true;
-        }
-        return false;
-      });
-    const isolated = new Set<string>();
-    for (const name of names) {
-      if (!(yield* exists(`${root}/${name}/bridge`))) continue;
-      let uplinked = false;
-      for (const port of yield* list(`${root}/${name}/brif`)) {
-        if (yield* reachesHardware(port, 3)) {
-          uplinked = true;
-          break;
-        }
-      }
-      if (!uplinked) isolated.add(name);
-    }
-    return isolated;
-  },
-);
-
-/**
- * What sysfs says about Linux bridges: isolated ones (see `readIsolatedLinuxBridges`) and the
- * interfaces enslaved to one, which have a `brport` directory.
- */
-export const readLinuxBridges = Effect.fn("DirectEndpoints.readLinuxBridges")(function* (
-  names: ReadonlyArray<string>,
-  root = SYSFS_NET,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const isolated = yield* readIsolatedLinuxBridges(names, root);
-  const ports = new Set<string>();
-  for (const name of names) {
-    if (yield* fs.exists(`${root}/${name}/brport`).pipe(Effect.orElseSucceed(() => false))) {
-      ports.add(name);
-    }
-  }
-  return { isolated, ports } satisfies LinuxBridges;
-});
 
 /**
  * AWS, GCP, Azure, DigitalOcean, Hetzner, Linode, Vultr, and Oracle all serve
@@ -255,7 +192,7 @@ export const make = Effect.gen(function* () {
 
   const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
-    const interfaces = (yield* NetworkInterfacesSource)();
+    const interfaces = (yield* HostProcess.NetworkInterfaces)();
     const linux = platform === "linux";
     const bridges = linux
       ? yield* readLinuxBridges(Object.keys(interfaces)).pipe(
