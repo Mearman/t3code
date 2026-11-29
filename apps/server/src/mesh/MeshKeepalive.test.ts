@@ -26,6 +26,7 @@ import {
   meshSettings,
   rawChannel,
   serveMachine,
+  tapTo,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 import { MeshChannelLimits } from "./MeshChannelRoute.ts";
@@ -167,6 +168,33 @@ it.effect(
         expect(yield* i.get(m.entry.fingerprint)).toBe(200);
         expect(m.proxy.connections()).toBe(2);
         expect(yield* Queue.size(i.failures)).toBe(0);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "a route that misses its keepalives is counted down, and requests fail over at once",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const m = yield* machine();
+        const standby = yield* tapTo(m.b.url);
+        const i = yield* initiator;
+        const entry = yield* entryFor(box, m.identity, m.proxy.url, standby.url);
+        yield* i.a.channels.setRoutes(() => [entry]);
+        expect(yield* i.get(m.entry.fingerprint)).toBe(200);
+        m.proxy.setDark(true);
+        // The first check sees the answer just read; each later one pings and hears nothing.
+        for (let tick = 0; tick < STATED_MAX_MISSES + 2; tick += 1) i.ticks.tick();
+        expect(yield* Queue.take(i.failures)).toEqual({
+          fingerprint: meshIdentityFingerprint(m.identity.publicKey),
+          url: m.proxy.url,
+        });
+        // The next request opens a channel over the standby, and never dials the dark address again.
+        const dialled = m.proxy.connections();
+        expect(yield* i.get(m.entry.fingerprint)).toBe(200);
+        expect(m.proxy.connections()).toBe(dialled);
+        expect(standby.sent.length).toBeGreaterThan(0);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
