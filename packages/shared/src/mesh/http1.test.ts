@@ -442,6 +442,37 @@ describe("parsing HTTP/1.1 responses", () => {
     );
   });
 
+  // A folded line or a bare CR would also fail the token or field-value check after it, so the
+  // message is what shows the framing rule itself fired.
+  it("refuses an obs-fold, a bare CR and a bare LF by their own rule", () => {
+    const detail = (text: string) => {
+      try {
+        response().push(bytes(text));
+      } catch (error) {
+        return isMeshHttpError(error) ? error.detail : error;
+      }
+      return "no error";
+    };
+    expect(detail("HTTP/1.1 200 OK\r\nX-A: one\r\n two\r\n\r\n")).toBe("A field line is folded.");
+    expect(detail("HTTP/1.1 200 OK\r\nX-A: a\rb\r\n\r\n")).toBe("A CR is not followed by LF.");
+    expect(detail("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello")).toBe(
+      "A chunk-size line ends in bare LF.",
+    );
+  });
+
+  it("refuses a chunk size past 52 bits, which a number cannot count exactly, whatever the bound", () => {
+    const unbounded = () =>
+      createHttpResponseParser({
+        requestMethod: "GET",
+        upgradeRequested: false,
+        maxBodyBytes: Number.MAX_SAFE_INTEGER,
+      });
+    const size = (digits: string) => ok("Transfer-Encoding: chunked\r\n", `${digits}\r\nx`);
+    expect(refusal(unbounded, size(`1${"0".repeat(13)}`))).toBe("too_large");
+    // Leading zeros count nothing.
+    expect(feed(unbounded(), size(`${"0".repeat(20)}1`), [], false).body).toBe("x");
+  });
+
   it("bounds a chunk-size line", () => {
     // "1;", the extension and CRLF make `length` bytes.
     const line = (length: number) => `1;${"a".repeat(length - 4)}\r\nx\r\n0\r\n\r\n`;
