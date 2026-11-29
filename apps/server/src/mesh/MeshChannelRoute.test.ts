@@ -1227,3 +1227,67 @@ both("a ticket that falls back to the anonymous pool spends an admission", (open
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "one ticket offered at once by header and by subprotocol admits at most one channel",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* machine({
+          limits: { anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1 } },
+        });
+        const bearer = yield* linkBearer(b);
+        const headers = yield* earnedTicket(
+          (target, options) => rawChannel(target.url, target.identity, box.environmentId, options),
+          b,
+          bearer,
+        );
+        const ticket = headers.slice("t3-mesh-ticket: ".length, -2);
+        // The anonymous pool is full, so only the ticket's authenticated slot can admit anyone.
+        expect((yield* rawChannel(b.url, b.identity, box.environmentId)).channel).toBeDefined();
+        const byHeader = () =>
+          rawChannel(b.url, b.identity, box.environmentId, { transport: "upgrade", headers });
+        const bySubprotocol = () =>
+          rawChannel(b.url, b.identity, box.environmentId, {
+            transport: "websocket",
+            protocols: `t3-mesh, t3-mesh-ticket.${ticket}`,
+          });
+        const attempts = yield* Effect.all(
+          [byHeader(), bySubprotocol(), byHeader(), bySubprotocol(), byHeader(), bySubprotocol()],
+          { concurrency: "unbounded" },
+        );
+        expect(attempts.filter((raw) => raw.channel !== undefined).length).toBeLessThanOrEqual(1);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both(
+  "a ticket voided by stalled attempts is then an ordinary first contact under the rate",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // One anonymous admission, which the earner spends, and a refill longer than the test's stalls.
+        const refill = Duration.minutes(10);
+        const b = yield* machine({
+          limits: {
+            anonymous: { ...LONG_LIVED_ANONYMOUS, admissionBurst: 1, admissionRefill: refill },
+          },
+        });
+        const bearer = yield* linkBearer(b);
+        const headers = yield* earnedTicket(open, b, bearer);
+        for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS; attempt += 1) {
+          const held = yield* open(b, { headers, handshake: false });
+          expect(held.status).toBeUndefined();
+          yield* TestClock.adjust(HANDSHAKE_BOUND);
+          yield* Effect.promise(() => held.closed);
+        }
+        // Void, so it buys no authenticated slot: an anonymous one, which this source's rate refuses.
+        expect((yield* open(b, { headers })).status).toContain(" 503 ");
+        yield* TestClock.adjust(refill);
+        const admitted = yield* open(b, { headers });
+        expect(admitted.channel).toBeDefined();
+        // Admitted as a first contact, so it spent the admission it was rated for.
+        expect((yield* open(b)).status).toContain(" 503 ");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
