@@ -404,6 +404,40 @@ describe("the crypto provider", () => {
   });
 });
 
+describe("the transport cipher", () => {
+  it("seals and opens every record after the handshake through the provider", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const sealed: Array<number> = [];
+    const opened: Array<number> = [];
+    const crypto: MeshCrypto = {
+      ...seededRandom().crypto,
+      chachaSeal: (...args) => {
+        sealed.push(args[3].length);
+        return nobleMeshPrimitives.chachaSeal(...args);
+      },
+      chachaOpen: (...args) => {
+        opened.push(args[3].length);
+        return nobleMeshPrimitives.chachaOpen(...args);
+      },
+    };
+    serveResponder(b.transport, { ...pinned, features: 0, afterHandshake: ticketNotice });
+    const heard = initiatorHooks();
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+      hooks: heard,
+      crypto,
+    }).opening;
+    const atOpen = { sealed: sealed.length, opened: opened.length };
+    await heard.ticket;
+    channel.send(channel.open("http", EMPTY, silentStream), encoder.encode("x"));
+    // The ticket notice came in as one transport record; its refusal, the OPEN and the DATA went out.
+    expect({
+      sealed: sealed.length - atOpen.sealed,
+      opened: opened.length - atOpen.opened,
+    }).toEqual({ sealed: 3, opened: 1 });
+  });
+});
+
 describe("cost", () => {
   it("is three X25519 operations per handshake on each side", async () => {
     const pinned = pinnedResponder();
