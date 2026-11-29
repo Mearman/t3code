@@ -25,6 +25,10 @@ const silentStream = { data: () => {}, end: () => {}, reset: () => {}, credit: (
 /** Runs microtasks as usual, collecting what any of them throws instead of letting it escape. */
 function collectingMicrotaskErrors() {
   const errors: Array<unknown> = [];
+  let caught: () => void = () => {};
+  const first = new Promise<void>((resolve) => {
+    caught = resolve;
+  });
   const original = queueMicrotask;
   const spy = vi.spyOn(globalThis, "queueMicrotask").mockImplementation((task) =>
     original(() => {
@@ -32,10 +36,11 @@ function collectingMicrotaskErrors() {
         task();
       } catch (error) {
         errors.push(error);
+        caught();
       }
     }),
   );
-  return { errors, [Symbol.dispose]: () => spy.mockRestore() };
+  return { errors, first, [Symbol.dispose]: () => spy.mockRestore() };
 }
 
 const bug = new Error("caller bug");
@@ -168,6 +173,41 @@ describe("a hook that throws", () => {
     expect({ closed: channel.closed, resets: a.resets, errors: microtasks.errors }).toEqual({
       closed: true,
       resets: ["violation"],
+      errors: [bug],
+    });
+  });
+});
+
+describe("a fault after the channel is handed over", () => {
+  it("surfaces as the caller's error, not lost", async () => {
+    using microtasks = collectingMicrotaskErrors();
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    // A transport whose reset throws, reached when a violation closes the open channel.
+    const throwing: MeshRecordTransport = {
+      read: () => a.transport.read(),
+      write: (data) => a.transport.write(data),
+      reset: () => {
+        throw bug;
+      },
+    };
+    let violated: () => void = () => {};
+    const sent = new Promise<void>((resolve) => {
+      violated = resolve;
+    });
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        served.raw({ type: "pong", streamId: 0, data: new Uint8Array(8) });
+        violated();
+      },
+    });
+    const channel = await openInitiator(throwing, pinned.identity.publicKey).opening;
+    await sent;
+    await microtasks.first;
+    expect({ closed: channel.closed, errors: microtasks.errors }).toEqual({
+      closed: true,
       errors: [bug],
     });
   });
