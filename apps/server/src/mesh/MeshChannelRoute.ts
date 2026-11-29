@@ -287,6 +287,8 @@ export const MeshInbound = Context.Reference("t3/mesh/MeshChannelRoute/MeshInbou
       readonly handshakeHash: Uint8Array;
       readonly channel: MeshChannel;
       readonly promote: () => boolean;
+      /** Runs `run` once the channel has closed and its streams are gone. */
+      readonly onClosed: (run: () => void) => void;
     }): Effect.Effect<boolean> => Effect.succeed(false),
   }),
 });
@@ -430,6 +432,8 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     }
     return true;
   };
+  // What a taken hello made of this channel is undone once it has closed.
+  const closedHooks: Array<() => void> = [];
   const channel: MeshChannel = createMeshChannel({
     transport: handshake.transport,
     features: handshake.features,
@@ -459,6 +463,10 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
               handshakeHash: handshake.transport.handshakeHash,
               channel,
               promote,
+              onClosed: (run) => {
+                if (channel.closed) run();
+                else closedHooks.push(run);
+              },
             })
             .pipe(Effect.match({ onFailure: () => answer(false), onSuccess: answer })),
         );
@@ -476,7 +484,12 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     },
     onClose: closeNow,
   });
-  yield* Effect.addFinalizer(() => Effect.sync(() => channel.close()));
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      channel.close();
+      for (const run of closedHooks) run();
+    }),
+  );
   // The handshake bought what the ticket was for, so it is spent; it never earns the next one.
   if (input.ticket !== undefined) pools?.tickets.spend(input.ticket);
   const anonymous = limits.anonymous;

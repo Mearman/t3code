@@ -1,9 +1,11 @@
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 
@@ -292,6 +294,7 @@ it.live("a hello proves its sender only in the channel it was signed for", () =>
       )(signedFor);
       // Only a hello that proves its sender is ever offered the trusted pool.
       let promoted = 0;
+      let undone = 0;
       const hello = (handshakeHash: Uint8Array, statementSent = statement) =>
         inbound.hello({
           statement: statementSent,
@@ -300,6 +303,9 @@ it.live("a hello proves its sender only in the channel it was signed for", () =>
           promote: () => {
             promoted += 1;
             return true;
+          },
+          onClosed: () => {
+            undone += 1;
           },
         });
       expect(yield* hello(new Uint8Array(32).fill(2))).toBe(false);
@@ -311,6 +317,8 @@ it.live("a hello proves its sender only in the channel it was signed for", () =>
       expect(promoted).toBe(0);
       expect(yield* hello(signedFor)).toBe(true);
       expect(promoted).toBe(1);
+      // A taken channel is a route only until it closes.
+      expect(undone).toBe(1);
       yield* b.served.settings.updateSettings({ meshRelayEnabled: false });
       expect(yield* hello(signedFor)).toBe(false);
       expect(promoted).toBe(1);
@@ -318,22 +326,85 @@ it.live("a hello proves its sender only in the channel it was signed for", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/** A channel that carries nothing, for deciding a hello without opening one. */
-const idleChannel = (): MeshChannel => ({
-  receive: () => "traffic",
-  ping: () => {},
-  keepaliveTick: () => {},
-  open: () => 1,
-  send: () => {},
-  end: () => {},
-  reset: () => {},
-  consume: () => {},
-  credit: () => 0,
-  drain: () => {},
-  close: () => {},
-  closed: false,
-  streams: 0,
-});
+it.live("what a taken hello made of a channel is undone once that channel closes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const undone = yield* Deferred.make<void>();
+      // B takes every hello, and hears when the channel it took has closed.
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        inbound: {
+          hello: (input) =>
+            Effect.sync(() => {
+              input.promote();
+              input.onClosed(() => Deferred.doneUnsafe(undone, Effect.void));
+              return true;
+            }),
+        },
+      });
+      const c = yield* machine("c", { keepsRelays: KEEPS });
+      const toB = yield* countingTo(b.served.url);
+      yield* trust(c, b, toB.url);
+      yield* c.runCheck;
+      expect(yield* Queue.take(c.keeperEvents)).toBe("kept");
+      yield* b.served.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+      yield* Deferred.await(undone);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a kept channel is a route only while it is open and the latest one kept", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine("b", { relayEnabled: true });
+      const paths = Context.get(b.context, MeshChannels.MeshChannelPaths);
+      // An identity B has no route to, so only a kept channel reaches it.
+      const fingerprint = (yield* machine("c")).fingerprint;
+      const reached = paths.channel(fingerprint, { relay: false }).pipe(Effect.option);
+      const first = idleChannel();
+      yield* paths.adoptInbound(fingerprint, first);
+      expect(yield* reached).toEqual(Option.some(first));
+      const second = idleChannel();
+      const dropSecond = yield* paths.adoptInbound(fingerprint, second);
+      // The one kept before is closed, not left open beside its replacement.
+      expect(first.closed).toBe(true);
+      expect(yield* reached).toEqual(Option.some(second));
+      // Closed but not yet dropped, it is no route; once dropped it is gone.
+      second.close();
+      expect(yield* reached).toEqual(Option.none());
+      const third = idleChannel();
+      const dropThird = yield* paths.adoptInbound(fingerprint, third);
+      dropSecond();
+      expect(yield* reached).toEqual(Option.some(third));
+      dropThird();
+      expect(yield* reached).toEqual(Option.none());
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** A channel that carries nothing, for deciding a hello without opening one; `close` closes it. */
+const idleChannel = (): MeshChannel => {
+  let closed = false;
+  return {
+    receive: () => "traffic",
+    ping: () => {},
+    keepaliveTick: () => {},
+    open: () => 1,
+    send: () => {},
+    end: () => {},
+    reset: () => {},
+    consume: () => {},
+    credit: () => 0,
+    drain: () => {},
+    close: () => {
+      closed = true;
+    },
+    get closed() {
+      return closed;
+    },
+    streams: 0,
+  };
+};
 
 it.live("a machine keeps no channel its relay could not move out of the anonymous pool", () =>
   Effect.scoped(

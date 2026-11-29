@@ -289,7 +289,7 @@ const adoptChannels = Effect.gen(function* () {
       if (link === undefined) return false;
       // Taken only once it leaves the anonymous pool, where it would drain and close.
       if (!input.promote()) return false;
-      yield* paths.adoptInbound(link.fingerprint, input.channel);
+      input.onClosed(yield* paths.adoptInbound(link.fingerprint, input.channel));
       return true;
     }),
   });
