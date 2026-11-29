@@ -2,6 +2,7 @@ import { EnvironmentId, MESH_CHANNEL_PROTOCOL } from "@t3tools/contracts";
 import {
   createMeshChannel,
   createMeshRecordReader,
+  MESH_FEATURE_KEEPALIVE,
   type MeshChannel,
   startMeshInitiator,
 } from "@t3tools/shared/mesh/channel";
@@ -59,7 +60,9 @@ const openChannel = (address: MeshResponderAddress) => {
     queued.push(bytes);
   };
   const split = createMeshRecordReader();
-  let pongWaiter: ((data: Uint8Array) => void) | undefined;
+  // The channel answers a keepalive's PONG itself; `receive` labels the record that carried it.
+  let keepaliveWaiter: (() => void) | undefined;
+  let features: number | undefined;
   let finish: ((second: Uint8Array) => MeshChannel) | undefined;
   let channel: MeshChannel | undefined;
   const refuse = (code: number, reason: string) => {
@@ -76,7 +79,7 @@ const openChannel = (address: MeshResponderAddress) => {
     }
     for (const record of split.push(new Uint8Array(event.data))) {
       if (channel !== undefined) {
-        channel.receive(record);
+        if (channel.receive(record) === "keepalive") keepaliveWaiter?.();
         continue;
       }
       if (finish === undefined) {
@@ -88,15 +91,18 @@ const openChannel = (address: MeshResponderAddress) => {
         });
         if (!started.ok) return refuse(CLOSE_CHANNEL_VIOLATION, `certificate ${started.reason}`);
         send(started.first);
-        finish = (second) =>
-          createMeshChannel({
-            transport: started.finish(second),
+        finish = (second) => {
+          const handshake = started.finish(second);
+          features = handshake.features;
+          return createMeshChannel({
+            transport: handshake.transport,
+            features: handshake.features,
             role: "initiator",
             write: send,
-            onPong: (data) => pongWaiter?.(data),
             onClose: (violation) =>
               refuse(CLOSE_CHANNEL_VIOLATION, `channel violation: ${String(violation)}`),
           });
+        };
         continue;
       }
       try {
@@ -111,10 +117,11 @@ const openChannel = (address: MeshResponderAddress) => {
   return {
     opened: within(opened.promise),
     within,
-    pong: () =>
+    features: () => features,
+    keepaliveAnswered: () =>
       within(
-        new Promise<Uint8Array>((answered) => {
-          pongWaiter = answered;
+        new Promise<void>((answered) => {
+          keepaliveWaiter = answered;
         }),
       ),
     close: () => socket.close(),
@@ -132,16 +139,17 @@ const concat = (parts: ReadonlyArray<Uint8Array>) => {
 };
 
 describe("the mesh channel inside a browser WebSocket", () => {
-  it("completes the NK handshake and carries keepalives and a stream larger than one record", async () => {
+  it("completes the NK handshake, agrees keepalives and carries them and a stream larger than one record", async () => {
     const address = await commands.startMeshResponder();
     const dialled = openChannel(address);
     try {
       const channel = await dialled.opened;
 
-      const ping = new Uint8Array(MESH_KEEPALIVE_PAYLOAD_BYTES).fill(9);
-      const answered = dialled.pong();
-      channel.ping(ping);
-      expect([...(await answered)]).toEqual([...ping]);
+      // The responder offered keepalives in its encrypted reply, so the initiator may ping.
+      expect(dialled.features()).toBe(MESH_FEATURE_KEEPALIVE);
+      const answered = dialled.keepaliveAnswered();
+      channel.ping(new Uint8Array(MESH_KEEPALIVE_PAYLOAD_BYTES).fill(9));
+      await answered;
 
       // Several DATA frames, so several records written in one turn, within one window.
       const payload = Uint8Array.from(
