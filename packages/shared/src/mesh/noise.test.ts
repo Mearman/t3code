@@ -267,6 +267,13 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
     ],
     ["a short static private key", () => noiseKeyPairFromPrivateKey(new Uint8Array(31))],
     [
+      "a hand-built static key with a short private half",
+      () =>
+        createNkResponder({
+          staticKey: { privateKey: new Uint8Array(31), publicKey: new Uint8Array(32).fill(9) },
+        }),
+    ],
+    [
       "a short static public key",
       () =>
         createNkResponder({

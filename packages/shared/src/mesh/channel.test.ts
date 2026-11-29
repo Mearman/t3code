@@ -8,6 +8,7 @@ import {
   createMeshChannel,
   createMeshRecordReader,
   MESH_FEATURE_KEEPALIVE,
+  MESH_MAX_REFUSED_STREAMS,
   MESH_SUPPORTED_FEATURES,
   type MeshRecordKind,
   MESH_CERTIFICATE_MAX_BYTES,
@@ -304,6 +305,21 @@ describe("features", () => {
     expect(channelPair(0xffff_ffff).handshake.features).toBe(MESH_SUPPORTED_FEATURES);
   });
 
+  it("refuse a reply that carries no feature list", () => {
+    const { identity, staticKey, record } = certificateRecord();
+    const started = startMeshInitiator({
+      certificateRecord: record,
+      identityPublicKey: identity.publicKey,
+      environmentId,
+      nowSeconds: NOW,
+    });
+    if (!started.ok) throw new Error(started.reason);
+    const responder = createNkResponder({ staticKey });
+    responder.readFirst(unpacked(started.first));
+    const { message } = responder.writeSecond(new Uint8Array(0));
+    expect(reasonOf(() => started.finish(message))).toBe("unexpected_payload");
+  });
+
   it("take only bits this build knows from what a responder sends", () => {
     const { identity, staticKey, record } = certificateRecord();
     const started = startMeshInitiator({
@@ -423,6 +439,64 @@ describe("keepalive", () => {
       [],
       [],
     ]);
+  });
+
+  it("keeps a quiet route whose PONGs answer every PING, for many times the miss limit", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    for (let tick = 0; tick < MESH_KEEPALIVE_MAX_MISSES * 6; tick += 1) {
+      link.initiator.keepaliveTick();
+      toResponderNow(link);
+      for (const [record] of link.toInitiator.splice(0)) link.initiator.receive(record);
+    }
+    expect([link.missed, link.closes, link.initiator.closed]).toEqual([[], [], false]);
+  });
+
+  it("counts records the mux drops as signs of life", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    const stream = link.initiator.open("http", new Uint8Array(0), {
+      data: () => {},
+      end: () => {},
+      reset: () => {},
+      credit: () => {},
+    });
+    toResponderNow(link);
+    // This side resets the stream; the responder, not yet aware, keeps sending on it.
+    link.initiator.reset(stream, "cancel");
+    for (let tick = 0; tick < MESH_KEEPALIVE_MAX_MISSES * 4; tick += 1) {
+      link.initiator.keepaliveTick();
+      link.toResponder.splice(0);
+      link.responder.send(stream, Uint8Array.of(tick));
+      for (const [record, kind] of link.toInitiator.splice(0)) {
+        if (kind === "traffic") link.initiator.receive(record);
+      }
+    }
+    expect([link.missed, link.initiator.closed]).toEqual([[], false]);
+  });
+
+  it("reports nothing from a closed channel's keepalive", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    link.initiator.close();
+    for (let tick = 0; tick < MESH_KEEPALIVE_MAX_MISSES * 4; tick += 1)
+      link.initiator.keepaliveTick();
+    expect(link.missed).toEqual([]);
+  });
+
+  it("closes a channel whose peer opens more streams than it may have refused", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    // The responder opens notice after notice; the initiator refuses each, a reset per refusal.
+    for (let index = 0; index < MESH_MAX_REFUSED_STREAMS * 50; index += 1) {
+      if (link.initiator.closed) break;
+      link.responder.open("relay", new Uint8Array(0), {
+        data: () => {},
+        end: () => {},
+        reset: () => {},
+        credit: () => {},
+      });
+      for (const [record] of link.toInitiator.splice(0)) link.initiator.receive(record);
+    }
+    expect(link.initiator.closed).toBe(true);
+    expect(link.closes).toEqual(["initiator stream_state"]);
+    expect(link.toResponder.length).toBeLessThanOrEqual(MESH_MAX_REFUSED_STREAMS);
   });
 
   it("closes an initiator that is sent a PING, as only initiators ping", () => {
