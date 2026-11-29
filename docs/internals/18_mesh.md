@@ -196,7 +196,11 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   cheaper route carries its requests to the end before it closes.
 - **A dead route.** Consecutive failed measurements mark a route down. The best other working route
   takes new requests at once, and a channel over the down route is closed, so requests stuck on it
-  fail rather than hang. A down route is measured or dialled again only after a longer wait.
+  fail rather than hang. A channel whose keepalives go unanswered marks its route down the same way,
+  at once. A down route is measured or dialled again only after a longer wait, except that when
+  every route is down a request may still try the one it tried least recently, at most once a
+  measuring interval, so a machine whose only route comes back is reached without waiting out the
+  longer wait.
 - **Channels end.** The machine closes an idle channel, and at an anonymous channel's lifetime it
   drains it: no new streams, a grace for open ones, then close. A drain is not a failed route: the
   draining channel stops taking requests, the ones on it finish, and the next request opens a new
@@ -216,11 +220,11 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   recently used one with no open channel makes room, and unlinking a machine drops its state.
 - **Clock.** Routes are scheduled on a monotonic clock, so a wall clock step neither stalls
   measuring nor blocks a switch.
-- **Known limits.** The channel has no keepalive record
-  ([#84](https://github.com/Mearman/t3code/issues/84)), so a request already riding a route that
-  went dark waits until its channel's measurement times out twice. Addresses that completed a
-  handshake are kept in memory only. Only the server routes so far; browsers and the mobile app
-  cannot open the channel ([#79](https://github.com/Mearman/t3code/issues/79)).
+- **Known limits.** A request already riding a route that went dark fails once the channel's
+  keepalives go unanswered; with a responder that offers no keepalive it waits until the channel's
+  check times out twice. Addresses that completed a handshake are kept in memory only. Only the
+  server routes so far; browsers and the mobile app cannot open the channel
+  ([#79](https://github.com/Mearman/t3code/issues/79)).
 
 ### The channel
 
