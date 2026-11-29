@@ -206,6 +206,13 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   ones included, and a channel closes when its initiator is slow to finish the handshake, when
   nothing has passed either way for its pool's idle limit, or when its initiator stops reading the
   replies.
+- **Keepalives.** A route that goes dark without closing the connection would hold a request
+  until a probe noticed. So the initiator sends a keepalive on every channel it holds, a PING frame
+  on the reserved stream 0 carrying an 8-byte counter the responder echoes in a PONG, at a fixed
+  interval; after a fixed number unanswered in a row it reports the route as failed
+  (`MeshChannels.routeFailures`, which the route chooser reads) and closes the channel, so the next
+  request opens another. Keepalives are never activity to the responder, so they cannot keep an
+  idle channel open past its idle limit.
 - **What it does not.** It does not hide that two machines talk, when, or how much. A sender with
   many source addresses can fill the anonymous pool and keep it full by reopening channels as they
   close, which delays a new, unlinked machine's first contact (trust) and a linked machine's first
