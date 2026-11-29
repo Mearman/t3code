@@ -2,7 +2,13 @@
 import * as NodeNet from "node:net";
 
 import { NodeHttpServer } from "@effect/platform-node";
-import { createMeshRecordReader } from "@t3tools/shared/mesh/channel";
+import {
+  acceptMeshInitiator,
+  createMeshChannel,
+  createMeshRecordReader,
+  MESH_MAX_STREAMS,
+  type MeshChannel,
+} from "@t3tools/shared/mesh/channel";
 import {
   generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
@@ -33,6 +39,7 @@ import {
   persistentState,
   serveMachine,
   trust,
+  cutCount,
   holdEntered,
   rawChannel,
   withIdentity,
@@ -537,45 +544,6 @@ it.effect("requests through the mesh fetch carry on past an anonymous channel's 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("requests in flight as a channel starts to drain are all answered, then it closes", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const identity = generateMeshIdentityKeyPair();
-      const anonymous = MeshChannelLimits.defaultValue().anonymous;
-      const b = yield* serveMachine({
-        descriptor: withIdentity(box, identity),
-        proof: identity,
-        channel: certified(identity, box.environmentId),
-        // Only the lifetime ends this channel: its idle limit is out of the way, and with no
-        // keepalive offered, the test clock's jump replays no PINGs that no PONG could answer.
-        limits: { anonymous: { ...anonymous, idleLimit: Duration.days(1) }, features: 0 },
-      });
-      const tap = yield* tapTo(b.url);
-      const a = yield* linking;
-      const entry = yield* entryFor(box, identity, tap.url);
-      yield* a.channels.setRoutes(() => [entry]);
-      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
-      const get = () =>
-        meshFetch(`${meshOriginFor(entry.fingerprint)}/.well-known/t3/environment`).then(
-          (response) => response.status,
-          () => 0,
-        );
-      expect(yield* Effect.promise(get)).toBe(200);
-      const [first] = tap.sockets;
-      if (first === undefined) return yield* Effect.die("no connection");
-      // Listening from now, so a close during the requests below is not missed.
-      const closing = new Promise<void>((resolve) => first.once("close", () => resolve()));
-      const firstClosed = Effect.promise(() => closing);
-      // Past the lifetime: the responder drains while these are already on their way.
-      yield* TestClock.adjust(anonymous.lifetime);
-      const statuses = yield* Effect.promise(() => Promise.all(Array.from({ length: 5 }, get)));
-      expect(statuses).toEqual([200, 200, 200, 200, 200]);
-      // The drained channel closes once its last stream ends, with no clock passing its grace.
-      yield* firstClosed;
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
 it.effect("a linked machine's next channel gets past a full anonymous pool on its ticket", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -707,6 +675,303 @@ it.effect("a drained channel with a stream still open closes as soon as that str
       expect(yield* Effect.promise(() => held)).toBe(200);
       // Closed once that stream ended, with no clock passing the grace.
       yield* Effect.promise(() => closing);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/**
+ * A proxy to `url` that keeps each connection's upgrade request and can hold back what the
+ * responder sends: held bytes are delivered, in order, when the hold is lifted.
+ */
+const holdingTap = (url: string) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<{
+          readonly url: string;
+          /** Each connection's first bytes from the initiator: its upgrade request. */
+          readonly upgrades: Array<string>;
+          readonly clients: Array<NodeNet.Socket>;
+          readonly hold: (on: boolean) => void;
+          /** Settles when the responder's next bytes reach the proxy, held or not. */
+          readonly nextFromResponder: () => Promise<void>;
+          readonly server: NodeNet.Server;
+          readonly sockets: Set<NodeNet.Socket>;
+        }>((resolve) => {
+          const target = new URL(url);
+          const upgrades: Array<string> = [];
+          const clients: Array<NodeNet.Socket> = [];
+          const sockets = new Set<NodeNet.Socket>();
+          const held: Array<() => void> = [];
+          const waiters: Array<() => void> = [];
+          let holding = false;
+          const server = NodeNet.createServer((client) => {
+            clients.push(client);
+            const upstream = NodeNet.connect(Number(target.port), target.hostname);
+            let first = true;
+            for (const socket of [client, upstream]) {
+              sockets.add(socket);
+              socket.on("error", () => {});
+              socket.on("close", () => {
+                client.destroy();
+                upstream.destroy();
+              });
+            }
+            client.on("data", (chunk: Buffer) => {
+              if (first) upgrades.push(chunk.toString("latin1"));
+              first = false;
+              upstream.write(chunk);
+            });
+            upstream.on("data", (chunk: Buffer) => {
+              const deliver = () => client.write(chunk);
+              if (holding) held.push(deliver);
+              else deliver();
+              for (const settle of waiters.splice(0)) settle();
+            });
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const address = server.address();
+            const port = typeof address === "object" && address !== null ? address.port : 0;
+            resolve({
+              url: `http://127.0.0.1:${port}/`,
+              upgrades,
+              clients,
+              hold: (on) => {
+                holding = on;
+                if (!on) for (const deliver of held.splice(0)) deliver();
+              },
+              nextFromResponder: () => new Promise<void>((settle) => waiters.push(settle)),
+              server,
+              sockets,
+            });
+          });
+        }),
+    ),
+    (proxy) =>
+      Effect.sync(() => {
+        for (const socket of proxy.sockets) socket.destroy();
+        proxy.server.close();
+      }),
+  );
+
+/** A machine whose channels end only by their lifetime, through a holding proxy. */
+const drainingMachine = Effect.gen(function* () {
+  const identity = generateMeshIdentityKeyPair();
+  const anonymous = MeshChannelLimits.defaultValue().anonymous;
+  const b = yield* serveMachine({
+    descriptor: withIdentity(box, identity),
+    proof: identity,
+    channel: certified(identity, box.environmentId),
+    // No keepalive, so the test clock's jumps replay no PINGs; the idle limit out of the way.
+    limits: { anonymous: { ...anonymous, idleLimit: Duration.days(1) }, features: 0 },
+  });
+  const tap = yield* holdingTap(b.url);
+  const a = yield* linking;
+  const entry = yield* entryFor(box, identity, tap.url);
+  yield* a.channels.setRoutes(() => [entry]);
+  const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+  const origin = meshOriginFor(entry.fingerprint);
+  const get = (path = "/.well-known/t3/environment") =>
+    meshFetch(`${origin}${path}`).then(
+      (response) => response.status,
+      () => 0,
+    );
+  return { b, tap, a, entry, meshFetch, origin, get, anonymous };
+});
+
+it.effect(
+  "a request that crosses the drain notice is refused there and answered on a new channel",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const m = yield* drainingMachine;
+        expect(yield* Effect.promise(() => m.get())).toBe(200);
+        const [first] = m.tap.clients;
+        if (first === undefined) return yield* Effect.die("no connection");
+        const closing = new Promise<void>((resolve) => first.once("close", () => resolve()));
+        // The responder drains, its notice held before it reaches this side.
+        m.tap.hold(true);
+        const notice = m.tap.nextFromResponder();
+        yield* TestClock.adjust(m.anonymous.lifetime);
+        yield* Effect.promise(() => notice);
+        // This side has not read the notice, so the request goes on the draining channel.
+        const refusal = m.tap.nextFromResponder();
+        const answered = m.get();
+        yield* Effect.promise(() => refusal);
+        m.tap.hold(false);
+        expect(yield* Effect.promise(() => answered)).toBe(200);
+        expect(m.tap.clients).toHaveLength(2);
+        yield* Effect.promise(() => closing);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a request sent after the drain notice goes straight to a new channel", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* drainingMachine;
+      expect(yield* Effect.promise(() => m.get())).toBe(200);
+      const [first] = m.tap.clients;
+      if (first === undefined) return yield* Effect.die("no connection");
+      const closing = new Promise<void>((resolve) => first.once("close", () => resolve()));
+      const notice = m.tap.nextFromResponder();
+      yield* TestClock.adjust(m.anonymous.lifetime);
+      yield* Effect.promise(() => notice);
+      // The empty drained channel is closed by this side, so nothing new is sent on it.
+      yield* Effect.promise(() => closing);
+      expect(yield* Effect.promise(() => m.get())).toBe(200);
+      expect(m.tap.clients).toHaveLength(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("more requests at once than a channel's stream cap all go on that one channel", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* drainingMachine;
+      const count = MESH_MAX_STREAMS + 8;
+      const ids = Array.from({ length: count }, (_, index) => `burst-${index}`);
+      const entered = ids.map((id) => holdEntered(id));
+      const answers = Promise.all(ids.map((id) => m.get(`/test/hold?ms=1000&id=${id}`)));
+      // The first streams the cap allows are in, and the rest wait for one to end.
+      yield* Effect.promise(() => Promise.all(entered.slice(0, MESH_MAX_STREAMS)));
+      yield* TestClock.adjust(Duration.seconds(1));
+      yield* Effect.promise(() => Promise.all(entered.slice(MESH_MAX_STREAMS)));
+      yield* TestClock.adjust(Duration.seconds(1));
+      expect(new Set(yield* Effect.promise(() => answers))).toEqual(new Set([200]));
+      expect(m.tap.clients).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a request whose stream is reset after it was read is never sent again", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* drainingMachine;
+      expect(yield* Effect.promise(() => m.get("/test/cut?id=replay"))).toBe(0);
+      expect(cutCount("replay")).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a ticket offered once is not offered again on the channel after", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* drainingMachine;
+      const session = yield* m.b.auth.issueMcpClientSession({
+        label: "T3 Code · Laptop",
+        access: "read-only",
+        peerLink: true,
+        client: { deviceType: "bot" },
+      });
+      const credentialed = () =>
+        m
+          .meshFetch(`${m.origin}/test/authenticated`, {
+            headers: { authorization: `Bearer ${session.token}` },
+          })
+          .then((response) => response.status);
+      expect(yield* Effect.promise(credentialed)).toBe(200);
+      // The ticket notice has crossed once a second request on the channel is answered.
+      expect(yield* Effect.promise(credentialed)).toBe(200);
+      const drop = (index: number) =>
+        Effect.promise(() => {
+          const client = m.tap.clients[index];
+          if (client === undefined) return Promise.reject(new Error("no connection"));
+          const closed = new Promise<void>((resolve) => client.once("close", () => resolve()));
+          client.destroy();
+          return closed;
+        });
+      // This side learns of a drop when its own socket closes, which can be after the proxy's: a
+      // request sent before then fails on the dead channel without dialling, so it is sent again.
+      const answered = Effect.gen(function* () {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if ((yield* Effect.promise(() => m.get())) === 200) return true;
+        }
+        return false;
+      });
+      yield* drop(0);
+      expect(yield* answered).toBe(true);
+      yield* drop(1);
+      expect(yield* answered).toBe(true);
+      const offered = m.tap.upgrades.map((upgrade) => /t3-mesh-ticket:/iu.test(upgrade));
+      expect(offered).toEqual([false, true, false]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a stream the responder opens with any kind but control carries no notice", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const identity = generateMeshIdentityKeyPair();
+      const key = yield* certified(identity, box.environmentId);
+      const certificate = yield* key.certificateRecord;
+      // A responder of its own, as another build could be: it opens an http stream saying "drain",
+      // then a control stream, and reports whether the channel was still open for the second.
+      const outcome = Promise.withResolvers<"open" | "closed">();
+      const server = NodeNet.createServer((socket) => {
+        socket.on("error", () => {});
+        socket.once("close", () => outcome.resolve("closed"));
+        const split = createMeshRecordReader();
+        let upgraded = false;
+        let buffered = Buffer.alloc(0);
+        let channel: MeshChannel | undefined;
+        socket.on("data", (chunk: Buffer) => {
+          if (!upgraded) {
+            buffered = Buffer.concat([buffered, chunk]);
+            const end = buffered.indexOf("\r\n\r\n");
+            if (end === -1) return;
+            upgraded = true;
+            socket.write(
+              "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: t3-mesh\r\n\r\n",
+            );
+            socket.write(certificate);
+            chunk = buffered.subarray(end + 4);
+          }
+          for (const record of split.push(chunk)) {
+            if (channel !== undefined) {
+              channel.receive(record);
+              continue;
+            }
+            const accepted = acceptMeshInitiator({
+              staticKey: key.staticKey,
+              first: record,
+              features: 0,
+            });
+            socket.write(accepted.reply);
+            const responder = createMeshChannel({
+              transport: accepted.transport,
+              features: accepted.features,
+              role: "responder",
+              write: (framed) => socket.write(framed),
+              onClose: () => socket.destroy(),
+            });
+            channel = responder;
+            const quiet = { data: () => {}, end: () => {}, credit: () => {} };
+            responder.open("http", new TextEncoder().encode("drain"), {
+              ...quiet,
+              reset: () => {
+                responder.open("control", new TextEncoder().encode("noop"), {
+                  ...quiet,
+                  reset: () => outcome.resolve("open"),
+                });
+              },
+            });
+          }
+        });
+      });
+      yield* Effect.acquireRelease(
+        Effect.promise(
+          () => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)),
+        ),
+        () => Effect.sync(() => server.close()),
+      );
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      const a = yield* linking;
+      const entry = yield* entryFor(box, identity, `http://127.0.0.1:${port}/`);
+      yield* a.channels.setRoutes(() => [entry]);
+      yield* a.channels.open(entry.fingerprint, "Box");
+      expect(yield* Effect.promise(() => outcome.promise)).toBe("open");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
