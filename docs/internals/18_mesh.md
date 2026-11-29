@@ -90,6 +90,14 @@ for one never verifies as another.
   discovery off, logged, and retried at the next interval, never the server down. A host with no
   IPv6 stack carries on with IPv4 alone. The `meshDiscovery` capability says the server can do this,
   so clients can offer the switch; the setting says whether it is on.
+- **What the host must allow.** macOS gives a process the multicast sends and receives only with
+  local network access: otherwise each send fails with `EHOSTUNREACH`, which discovery warns about,
+  and nothing sent to the group arrives. Command-line tools run from Terminal or over SSH have it,
+  launchd agents do not get it automatically
+  ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)),
+  and a tmux session that outlives the SSH session that started it has been seen without it. A
+  firewall that denies inbound traffic drops announcements until UDP on the discovery port is
+  allowed, and can drop a machine's own looped-back multicast, which nothing reports.
 - **Announced IPv6 addresses.** The addresses announced are those the server's direct endpoints
   list. For IPv6 those are the unique-local addresses (`fc00::/7`) an eligible interface holds,
   listed when the server is bound to `::` or to that address in any spelling, since an IPv4 wildcard

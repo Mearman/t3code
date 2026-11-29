@@ -425,6 +425,8 @@ export const layerUdp = (options: UdpOptions = {}) =>
         let known: ReadonlyArray<MeshInterface> = [];
         // Targets already reported unusable, so a failure that persists is logged once.
         const reported = new Set<string>();
+        // Targets whose sends are failing, so each such run is logged once.
+        const refusing = new Set<string>();
         const accept = (bytes: Uint8Array, source: string) => {
           if (acceptsDiscoverySource(source, known)) Queue.offerUnsafe(inbox, { bytes, source });
         };
@@ -538,6 +540,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
           }
           for (const sender of gone) yield* closeQuietly(sender.socket);
           for (const key of reported) if (!wantedKeys.has(key)) reported.delete(key);
+          for (const key of refusing) if (!wantedKeys.has(key)) refusing.delete(key);
           let tentative = false;
           for (const target of wanted.filter((candidate) => !current.has(candidate.key))) {
             const joinCause = tryJoin(target);
@@ -588,16 +591,27 @@ export const layerUdp = (options: UdpOptions = {}) =>
           Effect.forkScoped,
         );
 
-        const sendOn = (socket: DatagramSocket, family: Family, bytes: Uint8Array) =>
-          Effect.callback<void>((resume) => {
-            socket.send(bytes, port, groups[family], (error) => {
-              resume(
-                error === null
-                  ? Effect.void
-                  : Effect.logDebug("Mesh discovery send failed", { cause: error.message }),
-              );
-            });
-          });
+        // Warns: a host that refuses every send, as macOS does without local network access,
+        // otherwise leaves discovery on and silent.
+        const sendOn = (socket: DatagramSocket, target: Target, bytes: Uint8Array) =>
+          Effect.callback<Error | null>((resume) => {
+            socket.send(bytes, port, groups[target.family], (error) =>
+              resume(Effect.succeed(error)),
+            );
+          }).pipe(
+            Effect.flatMap((error) => {
+              if (error === null) {
+                refusing.delete(target.key);
+                return Effect.void;
+              }
+              if (refusing.has(target.key)) return Effect.void;
+              refusing.add(target.key);
+              return Effect.logWarning("Mesh discovery could not send on an interface", {
+                address: scoped(target.via),
+                code: `${errorCode(error)}`,
+              });
+            }),
+          );
 
         return {
           broadcast: Effect.fn("MeshDiscoveryTransport.broadcast")(function* (build) {
@@ -606,7 +620,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
               open.values(),
               ({ socket, target }) => {
                 const bytes = build(target.via);
-                return bytes === undefined ? Effect.void : sendOn(socket, target.family, bytes);
+                return bytes === undefined ? Effect.void : sendOn(socket, target, bytes);
               },
               { concurrency: "unbounded", discard: true },
             );
