@@ -33,16 +33,28 @@ const MeshHttpErrorReason = Schema.Literals([
 ]);
 export type MeshHttpErrorReason = typeof MeshHttpErrorReason.Type;
 
-/** An HTTP/1.1 message could not be built, parsed or exchanged. */
+/** A response's status line and fields, as the parser read them. */
+const MeshHttpResponseHead = Schema.Struct({
+  version: Schema.Literals(["1.0", "1.1"]),
+  status: Schema.Number,
+  reason: Schema.String,
+  headers: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+});
+
+/**
+ * An HTTP/1.1 message could not be built, parsed or exchanged. `head` is set when the parser read a response's status line and fields and refused only the framing they declare (both framings, a repeated or over-bound content-length): the answer is known though its body cannot be read.
+ */
 export class MeshHttpError extends Schema.TaggedError<MeshHttpError>()("MeshHttpError", {
   reason: MeshHttpErrorReason,
   detail: Schema.String,
+  head: Schema.optional(MeshHttpResponseHead),
 }) {
   override get message(): string {
     return `${this.detail} (${this.reason})`;
   }
 }
 
+const isMeshHttpError = Schema.is(MeshHttpError);
 const invalidInput = (detail: string) => new MeshHttpError({ reason: "invalid_input", detail });
 
 /** `bound` as given, after checking it is a whole number of bytes. */
@@ -543,12 +555,18 @@ export function createHttpResponseParser(options: {
     const headers = fieldLines.map(parseField);
     const head = { version, status, reason: match[3] ?? "", headers } as const;
     const bodiless = status < 200 || options.requestMethod === "HEAD" || hasNoBody(status);
-    // Validated for every response, so a conflicting pair is refused even where it is ignored; a response with no body names the entity's length, which the body bound never limits.
-    const declared = declaredFraming(
-      headers,
-      version,
-      bodiless ? Number.POSITIVE_INFINITY : maxBodyBytes,
-    );
+    // Validated for every response, so a conflicting pair is refused even where it is ignored; a response with no body names the entity's length, which the body bound never limits. A refusal carries the head, which is sound even when its framing is not.
+    let declared: ReturnType<typeof declaredFraming>;
+    try {
+      declared = declaredFraming(
+        headers,
+        version,
+        bodiless ? Number.POSITIVE_INFINITY : maxBodyBytes,
+      );
+    } catch (error) {
+      if (!isMeshHttpError(error)) throw error;
+      throw new MeshHttpError({ reason: error.reason, detail: error.detail, head });
+    }
     if (status === 101) {
       if (!options.upgradeRequested) throw malformed("A 101 answered a request with no upgrade.");
       return { head, framing: { type: "none" }, interim: false, upgrade: true };

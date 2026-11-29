@@ -303,6 +303,8 @@ async function exchange(
       );
     }
     await sending;
+    // An abort or a failure while the request was still going out has reset the stream, which is not one to hand over.
+    if (failure !== undefined) throw failure;
     const rest: Array<Uint8Array> = [];
     for (const event of queue.splice(0)) if (event.type === "rest") rest.push(event.data);
     settled();
