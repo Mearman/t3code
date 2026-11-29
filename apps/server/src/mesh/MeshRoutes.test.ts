@@ -50,6 +50,18 @@ import {
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
 
+/**
+ * The bounds these tests size their fixtures by, as a deployment relies on them. Fixtures never read
+ * the constants themselves: a mutated bound would size a fixture by it (a million addresses is a
+ * million listeners), so each is pinned here instead and its own tests then fail.
+ */
+const STATED = {
+  rememberedAddresses: 4,
+  maxCandidates: 16,
+  maxMachines: 256,
+  probeBurst: 4,
+};
+
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
 const other = descriptorOf("environment-other", "Other");
@@ -187,6 +199,15 @@ const endChannel = (tap: Tap) =>
     yield* settlesWithin(closed, SETTLE_MS);
   });
 
+it("states the bounds a deployment relies on", () => {
+  expect({
+    rememberedAddresses: MeshChannels.MESH_REMEMBERED_ADDRESSES,
+    maxCandidates: MESH_ROUTE_MAX_CANDIDATES,
+    maxMachines: MeshChannels.MESH_MAX_MACHINES,
+    probeBurst: MESH_ROUTE_PROBE_BURST,
+  }).toEqual(STATED);
+});
+
 it.effect("reopens a channel at the route that worked, not at one that failed", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -268,7 +289,7 @@ it.effect("prices the open route fully even while other routes take the whole bu
       const live = yield* tapTo(b.url);
       // As many other routes as the burst, all announced from the start, so each round has more
       // routes due than the budget earns.
-      const others = yield* Effect.forEach(Array.from({ length: MESH_ROUTE_PROBE_BURST }), () =>
+      const others = yield* Effect.forEach(Array.from({ length: STATED.probeBurst }), () =>
         tapTo(b.url),
       );
       const entry = yield* entryFor(box, identity, live.url, ...others.map((tap) => tap.url));
@@ -290,7 +311,7 @@ it.effect("spends the handshake budget on the other routes, not on the open chan
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine(LONG_LIVED);
       const live = yield* tapTo(b.url);
-      const others = yield* Effect.forEach(Array.from({ length: MESH_ROUTE_PROBE_BURST }), () =>
+      const others = yield* Effect.forEach(Array.from({ length: STATED.probeBurst }), () =>
         tapTo(b.url),
       );
       const entry = yield* entryFor(box, identity, live.url, ...others.map((tap) => tap.url));
@@ -684,21 +705,20 @@ it.effect("measures a machine's routes within its budget, however often networks
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine();
       const live = yield* tapTo(b.url);
-      const dark = yield* Effect.forEach(
-        Array.from({ length: MESH_ROUTE_MAX_CANDIDATES * 2 }),
-        () => tapTo(b.url),
+      const dark = yield* Effect.forEach(Array.from({ length: STATED.maxCandidates * 2 }), () =>
+        tapTo(b.url),
       );
       for (const tap of dark) tap.goDark();
       const entry = yield* entryFor(box, identity, live.url, ...dark.map((tap) => tap.url));
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
 
-      for (let change = 0; change < MESH_ROUTE_MAX_CANDIDATES * 4; change++) {
+      for (let change = 0; change < STATED.maxCandidates * 4; change++) {
         yield* a.channels.networkChanged;
       }
       const dialled = dark.reduce((total, tap) => total + tap.connections(), 0);
       expect(dialled).toBeGreaterThan(0);
-      expect(dialled).toBeLessThanOrEqual(MESH_ROUTE_PROBE_BURST);
+      expect(dialled).toBeLessThanOrEqual(STATED.probeBurst);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -759,7 +779,7 @@ it.effect("keeps routing state for a bounded number of machines, dropping idle o
       }
       expect(dark.connections()).toBe(MESH_ROUTE_DOWN_AFTER_FAILURES);
       // As many other machines again as are kept: the first, idle and least recently used, goes.
-      for (let machine = 0; machine < MeshChannels.MESH_MAX_MACHINES; machine++) {
+      for (let machine = 0; machine < STATED.maxMachines; machine++) {
         const identity = generateMeshIdentityKeyPair();
         yield* remember(identity);
         yield* Effect.exit(askThrough(a, identity));
@@ -813,7 +833,7 @@ it.effect("keeps only the latest addresses that worked once their announcements 
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine();
       const taps = yield* Effect.forEach(
-        Array.from({ length: MeshChannels.MESH_REMEMBERED_ADDRESSES + 1 }),
+        Array.from({ length: STATED.rememberedAddresses + 1 }),
         () => tapTo(b.url),
       );
       let entries: ReadonlyArray<Effect.Success<ReturnType<typeof entryFor>>> = [];
@@ -844,9 +864,8 @@ it.effect("keeps a working channel open when its address lapses and newer ones w
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine(LONG_LIVED);
       const first = yield* tapTo(b.url);
-      const newer = yield* Effect.forEach(
-        Array.from({ length: MeshChannels.MESH_REMEMBERED_ADDRESSES }),
-        () => tapTo(b.url),
+      const newer = yield* Effect.forEach(Array.from({ length: STATED.rememberedAddresses }), () =>
+        tapTo(b.url),
       );
       let entries = [yield* entryFor(box, identity, first.url)];
       yield* a.channels.setRoutes(() => entries);

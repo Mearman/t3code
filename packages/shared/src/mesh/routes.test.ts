@@ -18,6 +18,12 @@ import {
 } from "./routes.ts";
 
 type Direct = MeshRouteCandidate & { readonly kind: MeshRouteKind };
+/**
+ * Routes a router keeps, stated as a deployment relies on it. Fixtures are sized by this, never by
+ * the constant, so a mutated bound fails the pin below instead of sizing a fixture by it.
+ */
+const STATED_MAX_CANDIDATES = 16;
+
 const route = (key: string): Direct => ({ key, kind: "direct" });
 const keys = (routes: ReadonlyArray<MeshRouteCandidate>) =>
   routes.map((candidate) => candidate.key);
@@ -75,6 +81,10 @@ const failUntilDown = (routes: ReturnType<typeof router>, key: string, nowMs: nu
 };
 
 describe("mesh route choice", () => {
+  it("states how many routes it keeps", () => {
+    expect(MESH_ROUTE_MAX_CANDIDATES).toBe(STATED_MAX_CANDIDATES);
+  });
+
   it("dials a route that completed its handshake before one that failed", () => {
     const routes = router();
     routes.update([route("dead"), route("live")], 0);
@@ -442,7 +452,7 @@ describe("mesh route choice", () => {
 
   it("asks for no more handshakes per machine than its budget, however often networks change", () => {
     const routes = router();
-    const many = Array.from({ length: MESH_ROUTE_MAX_CANDIDATES * 3 }, (_, index) =>
+    const many = Array.from({ length: STATED_MAX_CANDIDATES * 3 }, (_, index) =>
       route(`http://10.0.0.${index}:3773`),
     );
     routes.update(many, 0);
@@ -463,7 +473,7 @@ describe("mesh route choice", () => {
 
   it("lets requests dial within their own budget, and a down route only after its wait", () => {
     const routes = router();
-    const many = Array.from({ length: MESH_ROUTE_MAX_CANDIDATES }, (_, index) =>
+    const many = Array.from({ length: STATED_MAX_CANDIDATES }, (_, index) =>
       route(`http://10.0.1.${index}:3773`),
     );
     routes.update(many, 0);
@@ -539,7 +549,7 @@ describe("mesh route choice", () => {
 
   it("keeps the working route when more routes are known than it keeps", () => {
     const routes = router();
-    const extra = Array.from({ length: MESH_ROUTE_MAX_CANDIDATES }, (_, index) =>
+    const extra = Array.from({ length: STATED_MAX_CANDIDATES }, (_, index) =>
       route(`untried-${index}`),
     );
     routes.update([route("live")], 0);
