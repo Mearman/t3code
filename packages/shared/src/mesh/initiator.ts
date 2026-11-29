@@ -30,6 +30,8 @@ const MeshInitiatorFailure = Schema.Literals([
   "random_failed",
   /** Something on this side threw during the handshake: a primitive, the timer or the transport. */
   "internal",
+  /** The pinned identity key or the clock reading the caller gave is unusable; no other route or retry can cure it. */
+  "invalid_input",
 ]);
 export type MeshInitiatorFailure = typeof MeshInitiatorFailure.Type;
 
@@ -114,7 +116,7 @@ type Phase =
   | { readonly step: "done" };
 
 /**
- * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, and `drain` and `ticket` notices reach the caller. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport: until the channel is handed over, anything on this side that throws (a primitive, the timer, the transport, an unusable pinned key or clock reading) is `internal`. Hooks run in their own microtasks, so a hook that throws is the caller's error and never the responder's violation; that error, like one a caller's transport throws after the hand-over, is thrown from its microtask, which in Node is an uncaught exception that ends the process unless the caller handles `uncaughtException`.
+ * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, and `drain` and `ticket` notices reach the caller. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport: until the channel is handed over, anything on this side that throws (a primitive, the timer, the transport) is `internal`, and an unusable pinned key or clock reading is `invalid_input`. Hooks run in their own microtasks, so a hook that throws is the caller's error and never the responder's violation; that error, like one a caller's transport throws after the hand-over, is thrown from its microtask, which in Node is an uncaught exception that ends the process unless the caller handles `uncaughtException`.
  */
 export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshChannel> {
   const { transport } = options;
@@ -194,7 +196,7 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       // A pinned key of the wrong length or a clock reading that is not whole seconds is this side's input, not the responder's doing.
       if (!verified.ok && verified.reason === "invalid_input") {
         throw new MeshInitiatorError({
-          failure: "internal",
+          failure: "invalid_input",
           detail: "The pinned identity key or the clock reading is not usable.",
         });
       }
