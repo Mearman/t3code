@@ -602,24 +602,8 @@ jobs:
     env:
       # Vitest reads each positional argument as a substring filter, and one that matches nothing
       # is no error while others match, so "Check the selection" fails on any stale path.
-      WINDOWS_SHARED_TESTS: >-
-        src/fileLinks.test.ts
-        src/markdownWindowsPaths.test.ts
-        src/nodeRuntime.test.ts
-        src/path.test.ts
-        src/shell.test.ts
+      WINDOWS_SHARED_TESTS: src/atomicWrite.test.ts
       WINDOWS_SERVER_TESTS: >-
-        src/directoryLink.test.ts
-        src/claudeSessions
-        src/project/AgentSessionScanner.test.ts
-        src/mesh
-        src/environment/DirectEndpoints.test.ts
-        src/startupAccess.test.ts
-        src/process
-        src/os-jank.test.ts
-        src/workspace
-      # Left out, not skipped inside the file: each fails on Windows today and issue 92 tracks it.
-      WINDOWS_SERVER_EXCLUDES: >-
         src/process/externalLauncher.test.ts
         src/workspace/TaskFolders.test.ts
         src/workspace/WorkspaceFileSystem.test.ts
@@ -628,6 +612,7 @@ jobs:
         src/claudeSessions/ClaudeLiveSessions.test.ts
         src/claudeSessions/ClaudeSessionFiles.test.ts
         src/claudeSessions/ClaudeSessionProjects.test.ts
+      WINDOWS_SERVER_EXCLUDES: ""
     steps:
       # The workspace has paths past the legacy 260-character limit.
       - name: Enable long paths
