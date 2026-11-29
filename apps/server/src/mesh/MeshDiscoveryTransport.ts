@@ -21,7 +21,11 @@ import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { isPrivateNetworkAddress, isVirtualInterface } from "../startupAccess.ts";
+import {
+  isPrivateNetworkAddress,
+  isTunnelInterface,
+  isVirtualInterface,
+} from "../startupAccess.ts";
 
 /** An address and the netmask that defines the network it is on. */
 export interface MeshNetwork {
@@ -182,18 +186,6 @@ export const acceptsDiscoverySource = (
 
 type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
 
-// A tunnel has no link: nothing on it shares a network with this machine, so its IPv6 addresses
-// (a link-local one included) take no sender, join or source zone. Its IPv4 addresses stay, since
-// a tailnet is one more set of addresses that discovery covers. A tunnel is a device that has no
-// hardware address, or one named as such, whatever the platform calls it.
-const TUNNEL_NAME = /^(utun|tun|tap|tailscale|wg|ppp|ipsec|gif|stf|sit|ip6tnl|vti|wireguard)/i;
-const NO_HARDWARE_ADDRESS = "00:00:00:00:00:00";
-
-const isTunnel = (name: string, entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>) =>
-  TUNNEL_NAME.test(name) ||
-  (entries.length > 0 &&
-    entries.every((entry) => !entry.internal && entry.mac === NO_HARDWARE_ADDRESS));
-
 /** An address of an interface, with the name that groups the addresses of one interface. */
 export interface InterfaceAddress extends MeshInterface {
   readonly name: string;
@@ -212,7 +204,7 @@ export const realInterfaces = (
     isVirtualInterface(name, platform)
       ? []
       : entries
-          .filter((entry) => entry.family !== "IPv6" || !isTunnel(name, entries))
+          .filter((entry) => entry.family !== "IPv6" || !isTunnelInterface(name, entries))
           .map((entry): InterfaceAddress =>
             entry.family === "IPv6"
               ? {

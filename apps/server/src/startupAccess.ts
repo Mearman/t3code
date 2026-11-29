@@ -63,6 +63,23 @@ const LINUX_CONTAINER_INTERFACE = /^(ve-|vb-|vz-)/;
 export const isVirtualInterface = (name: string, platform: NodeJS.Platform): boolean =>
   VIRTUAL_INTERFACE.test(name) || (platform === "linux" && LINUX_CONTAINER_INTERFACE.test(name));
 
+const TUNNEL_NAME = /^(utun|tun|tap|tailscale|wg|ppp|ipsec|gif|stf|sit|ip6tnl|vti|wireguard)/i;
+const NO_HARDWARE_ADDRESS = "00:00:00:00:00:00";
+
+/**
+ * A tunnel (VPN, TUN device) has no link: nothing on it shares a network with this machine, so its
+ * IPv6 addresses are never announced and take no discovery socket. It is a device named as one or
+ * with no hardware address, whatever the platform calls it. Its IPv4 addresses are kept: a tailnet
+ * is one more set of addresses.
+ */
+export const isTunnelInterface = (
+  name: string,
+  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
+) =>
+  TUNNEL_NAME.test(name) ||
+  (entries.length > 0 &&
+    entries.every((entry) => !entry.internal && entry.mac === NO_HARDWARE_ADDRESS));
+
 /**
  * Loopback or private-range IPv4 (LAN, tailnet, CGNAT), not link-local, in
  * plain or IPv4-mapped IPv6 form.
