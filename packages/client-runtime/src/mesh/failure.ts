@@ -15,8 +15,14 @@ export const MeshTransportFailure = Schema.Literals([
   "random_failed",
   /** The platform's WebSocket cannot carry binary messages as `ArrayBuffer`s, so no channel can run over it. */
   "unsupported_socket",
-  /** The machine answered with a protocol fault: a responder close code, or a response that breaks HTTP or WebSocket framing. */
+  /** The machine answered with a protocol fault (a responder close code, text or a message over one record, a response that breaks HTTP or WebSocket framing), a reply without a feature list, or a refusal of the socket's route itself (no such route, the wrong protocol version, a bad accept key). */
   "incompatible",
+  /** The machine refused the request's credential (an upgrade answered 401 or 403): the bearer or its DPoP proof is no longer accepted, so it needs a fresh credential. */
+  "credential_refused",
+  /** The machine is too busy for the request (an upgrade answered 429 or 503); `retryAfterSeconds` says how long it asked the client to wait, when it said. */
+  "busy",
+  /** The machine failed the request itself (an upgrade answered 500 or another 5xx). */
+  "server_error",
   /** No route opened a channel: refused, dark or timed out before the handshake finished. */
   "unreachable",
   /** The channel or its stream ended before the request finished. */
@@ -26,10 +32,14 @@ export const MeshTransportFailure = Schema.Literals([
 ]);
 export type MeshTransportFailure = typeof MeshTransportFailure.Type;
 
-/** Why the mesh transport could not carry a request. `detail` never holds a ticket or a credential. */
+/** Why the mesh transport could not carry a request. `detail` never holds a ticket or a credential. `retryAfterSeconds` is set only on a `busy` failure whose answer carried a `retry-after` in delta seconds. */
 export class MeshTransportError extends Schema.TaggedError<MeshTransportError>()(
   "MeshTransportError",
-  { failure: MeshTransportFailure, detail: Schema.String },
+  {
+    failure: MeshTransportFailure,
+    detail: Schema.String,
+    retryAfterSeconds: Schema.optionalKey(Schema.Number),
+  },
 ) {
   override get message(): string {
     return `${this.detail} (${this.failure})`;
@@ -39,7 +49,7 @@ export class MeshTransportError extends Schema.TaggedError<MeshTransportError>()
 export const isMeshTransportError = Schema.is(MeshTransportError);
 
 /**
- * Whether the failure stands until something other than time changes: the user pairs again, fixes a clock or a setting, or the machine is updated. Only a failure that is not blocking may be retried into success.
+ * Whether the failure stands until something other than time changes: the user pairs again or brings a fresh credential, fixes a clock or a setting, or the machine is updated. Only a failure that is not blocking may be retried into success.
  */
 export function meshFailureIsBlocking(failure: MeshTransportFailure): boolean {
   switch (failure) {
@@ -51,10 +61,13 @@ export function meshFailureIsBlocking(failure: MeshTransportFailure): boolean {
     case "random_failed":
     case "unsupported_socket":
     case "incompatible":
+    case "credential_refused":
       return true;
     case "unreachable":
     case "closed":
     case "queue_full":
+    case "busy":
+    case "server_error":
       return false;
   }
 }

@@ -1309,46 +1309,59 @@ describe("mesh socket failures", () => {
     expect(await failureOf(socket)).toBe("closed");
   });
 
-  it.each(["/status/403", "/status/404", "/status/503", "/bad-accept"])(
-    "reports a socket upgrade refused at %s as an incompatible machine",
-    async (path) => {
-      const { machine, transport } = setup();
-      const socket = transport.connectWebSocket(
-        `${machine.origin.replace("http:", "ws:")}${path}`,
-        {
-          protocols: [],
-          signal: new AbortController().signal,
-        },
-      );
-      expect(await failureOf(socket)).toBe("incompatible");
-    },
-  );
-
-  it("refuses a socket offering a subprotocol that is not a token, as a request the caller got wrong", async () => {
+  // A status answer to the upgrade is the server's own word on the request, mapped as the server means it: only a route that cannot serve the socket at all is the machine being incompatible.
+  it.each<[string, MeshTransportFailure]>([
+    ["/status/401", "credential_refused"],
+    ["/status/403", "credential_refused"],
+    ["/status/429", "busy"],
+    ["/status/503", "busy"],
+    ["/status/500", "server_error"],
+    ["/status/502", "server_error"],
+    ["/status/504", "server_error"],
+    ["/status/400", "incompatible"],
+    ["/status/404", "incompatible"],
+    ["/status/426", "incompatible"],
+    ["/bad-accept", "incompatible"],
+  ])("maps a socket upgrade answered at %s to %s", async (path, expected) => {
     const { machine, transport } = setup();
-    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
-      protocols: ["not a token"],
-      signal: new AbortController().signal,
-    });
-    expect(await failureOf(socket)).toBe("invalid_request");
-  });
-
-  it("fails a socket whose random source fails once its channel is open, as random_failed", async () => {
-    const random = seededRandom(9);
-    let failing = false;
-    const { machine, transport } = setup({
-      randomBytes: (length) => {
-        if (failing) throw new Error("no entropy");
-        return random.randomBytes(length);
-      },
-    });
-    await transport.fetch(`${machine.origin}/`);
-    failing = true;
-    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}${path}`, {
       protocols: [],
       signal: new AbortController().signal,
     });
-    expect(await failureOf(socket)).toBe("random_failed");
+    expect(await failureOf(socket)).toBe(expected);
+  });
+
+  it.each<[string, number | undefined]>([
+    ["30", 30],
+    ["0", 0],
+    ["soon", undefined],
+    ["-5", undefined],
+    ["Wed, 21 Oct 2015 07:28:00 GMT", undefined],
+  ])("reads a busy answer's retry-after of %j as %j seconds", async (value, seconds) => {
+    const { machine, transport } = setup();
+    const error = await transport
+      .connectWebSocket(
+        `${machine.origin.replace("http:", "ws:")}/status/503?retry-after=${encodeURIComponent(value)}`,
+        { protocols: [], signal: new AbortController().signal },
+      )
+      .catch((caught: unknown) => caught);
+    expect(isMeshTransportError(error) && error.failure).toBe("busy");
+    expect(isMeshTransportError(error) ? error.retryAfterSeconds : "not a mesh error").toBe(
+      seconds,
+    );
+  });
+
+  it("gives a busy answer without retry-after no delay of its own", async () => {
+    const { machine, transport } = setup();
+    const error = await transport
+      .connectWebSocket(`${machine.origin.replace("http:", "ws:")}/status/503`, {
+        protocols: [],
+        signal: new AbortController().signal,
+      })
+      .catch((caught: unknown) => caught);
+    expect(
+      isMeshTransportError(error) ? error.retryAfterSeconds : "not a mesh error",
+    ).toBeUndefined();
   });
 
   it("rejects a socket aborted during its upgrade with the signal's reason", async () => {

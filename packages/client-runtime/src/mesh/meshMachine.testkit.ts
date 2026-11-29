@@ -242,13 +242,16 @@ async function serveStream(
   if (httpHeaderValues(head.headers, "upgrade")[0]?.toLowerCase() === "websocket") {
     // An upgrade to a path under /held is never answered; one under /status/<n> is refused with that status; /bad-accept gets a 101 with the wrong accept key.
     if (head.target.startsWith("/held")) return;
+    // `?retry-after=<value>` adds that header to the refusal.
     const status = /^\/status\/(\d{3})/u.exec(head.target)?.[1];
     if (status !== undefined) {
+      const retryAfter = /[?&]retry-after=([^&]*)/u.exec(head.target)?.[1];
       await stream.write(
         buildHttpResponseHead({
           status: Number(status),
           reason: "Refused",
-          headers: [],
+          headers:
+            retryAfter === undefined ? [] : [["retry-after", decodeURIComponent(retryAfter)]],
           framing: { type: "length", length: 0 },
         }),
       );

@@ -15,7 +15,7 @@ import { MeshHttpError } from "@t3tools/shared/mesh/http1";
 import { type MeshAbortSignal, sendMeshHttpRequest } from "@t3tools/shared/mesh/httpClient";
 import { meshIdentityFingerprintMatches } from "@t3tools/shared/mesh/identity";
 import { isMeshInitiatorError, openMeshInitiator } from "@t3tools/shared/mesh/initiator";
-import { MeshWebSocketError } from "@t3tools/shared/mesh/webSocket";
+import { MeshWebSocketError, type MeshWebSocketRefusal } from "@t3tools/shared/mesh/webSocket";
 import { connectMeshWebSocket, type MeshWebSocket } from "@t3tools/shared/mesh/webSocketClient";
 import {
   SOCKET_FRAME_PART_BYTES,
@@ -708,7 +708,29 @@ function httpFailure(error: unknown, signal: AbortSignal): unknown {
   }
 }
 
-/** The socket's failure as a fetch's would be: an abort rejects with the signal's reason, a stream that went away is transient, and only the upgrade's own refusal or a protocol fault is the machine being incompatible. */
+/** A `retry-after` in delta seconds (RFC 9110 section 10.2.3); an HTTP date or anything else leaves the wait to the caller's own backoff. */
+function retryAfterSeconds(headers: MeshWebSocketRefusal["headers"]): number | undefined {
+  const value = headers.find(([name]) => name === "retry-after")?.[1];
+  return value !== undefined && /^\d+$/u.test(value) ? Number(value) : undefined;
+}
+
+/** What a status answer to the socket's upgrade says, as the server means it: only a route that cannot serve the socket at all is the machine being incompatible. */
+function refusalFailure(answer: MeshWebSocketRefusal, detail: string): MeshTransportError {
+  const { status } = answer;
+  if (status === 401 || status === 403) return failed("credential_refused", detail);
+  if (status === 429 || status === 503) {
+    const seconds = retryAfterSeconds(answer.headers);
+    return new MeshTransportError({
+      failure: "busy",
+      detail,
+      ...(seconds === undefined ? {} : { retryAfterSeconds: seconds }),
+    });
+  }
+  if (status >= 500) return failed("server_error", detail);
+  return failed("incompatible", detail);
+}
+
+/** The socket's failure, by its cause: an abort rejects with the signal's reason, a stream that went away is transient, a status answer maps by its status (`refusalFailure`), and a failed handshake check or a protocol fault is the machine being incompatible. */
 function webSocketFailure(error: unknown, signal: MeshQueueSignal): unknown {
   if (isMeshTransportError(error)) return error;
   if (!isMeshWebSocketError(error)) return error;
@@ -718,6 +740,9 @@ function webSocketFailure(error: unknown, signal: MeshQueueSignal): unknown {
     case "random_failed":
       return failed("random_failed", error.detail);
     case "handshake_failed":
+      return error.answer === undefined
+        ? failed("incompatible", error.detail)
+        : refusalFailure(error.answer, error.detail);
     case "protocol_error":
     case "invalid_payload":
     case "message_too_big":
