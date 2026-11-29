@@ -607,7 +607,7 @@ describe("building HTTP/1.1 responses", () => {
   });
 });
 
-describe("what the inspection found in the codec", () => {
+describe("framing edge cases a lenient reader gets wrong", () => {
   const ok = (headers: string, body = "") => bytes(`HTTP/1.1 200 OK\r\n${headers}\r\n${body}`);
 
   it.each([
