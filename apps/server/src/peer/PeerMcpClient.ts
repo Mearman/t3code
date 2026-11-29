@@ -6,6 +6,7 @@ import {
   type OrchestrationV2LinkedSender,
   type RuntimeMode,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -16,6 +17,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -42,17 +44,28 @@ export class PeerMcpClient extends Context.Service<
   PeerMcpClient,
   {
     /** Calls `tool` on the peer and decodes its structured result with `success`. */
-    readonly call: <S extends Schema.Decoder<unknown>>(input: {
-      readonly environmentId: EnvironmentId;
-      readonly tool: string;
-      readonly arguments: Record<string, unknown>;
-      readonly limits: PeerCallLimits;
-      /** The thread here the call is made for, sent as `T3-Sender-Thread`. */
-      readonly sender?: OrchestrationV2LinkedSender;
-      readonly success: S;
-    }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    readonly call: <S extends Schema.Decoder<unknown>>(
+      input: PeerCallInput<S> & { readonly environmentId: EnvironmentId },
+    ) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    /**
+     * Calls as `call` does, at an address resolved by the caller, and records no outcome on the
+     * link: a check of a route the link does not use yet says nothing about the link's own.
+     */
+    readonly callAt: <S extends Schema.Decoder<unknown>>(
+      resolved: PeerLinks.ResolvedPeerLink,
+      input: PeerCallInput<S>,
+    ) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerMcpClient") {}
+
+export interface PeerCallInput<S extends Schema.Decoder<unknown>> {
+  readonly tool: string;
+  readonly arguments: Record<string, unknown>;
+  readonly limits: PeerCallLimits;
+  /** The thread here the call is made for, sent as `T3-Sender-Thread`. */
+  readonly sender?: OrchestrationV2LinkedSender;
+  readonly success: S;
+}
 
 const ToolCallResponse = Schema.Struct({
   result: Schema.optional(
@@ -189,141 +202,162 @@ const make = Effect.gen(function* () {
     (effect, { url }) => Effect.timeout(effect, PeerLinks.probeTimeout(url)),
   );
 
+  const callResolved = Effect.fn("PeerMcpClient.callResolved")(function* <
+    S extends Schema.Decoder<unknown>,
+  >(resolved: PeerLinks.ResolvedPeerLink, input: PeerCallInput<S>) {
+    const limitHeader = {
+      [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
+    };
+    const senderHeader =
+      input.sender === undefined
+        ? {}
+        : {
+            [McpInvocationContext.SENDER_THREAD_HEADER]: [
+              input.sender.environmentId,
+              input.sender.threadId,
+              // Whole code points, so a cut never leaves half an emoji for encodeURIComponent.
+              Array.from(input.sender.title).slice(0, SENDER_TITLE_MAX_LENGTH).join(""),
+            ]
+              // encodeURIComponent throws on an unpaired surrogate, which a title can hold.
+              .map((part) => encodeURIComponent(part.toWellFormed()))
+              .join("/"),
+          };
+    const sessionKey = `${resolved.link.environmentId} ${resolved.url}`;
+    const callOnce = (sessionId: string) =>
+      post(
+        resolved.url,
+        resolved.token,
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: input.tool, arguments: input.arguments },
+        },
+        {
+          ...limitHeader,
+          ...senderHeader,
+          "mcp-session-id": sessionId,
+          "mcp-protocol-version": PROTOCOL_VERSION,
+        },
+      );
+    const existing = (yield* Ref.get(sessions)).get(sessionKey);
+    const sessionId = existing ?? (yield* openSession(resolved, limitHeader));
+    // The initialized session outlives a tool request, including a long wait or cancellation.
+    if (existing === undefined) {
+      yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, sessionId));
+    }
+    let response = yield* callOnce(sessionId);
+    if (response.status === 404) {
+      const renewed = yield* openSession(resolved, limitHeader);
+      yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, renewed));
+      response = yield* callOnce(renewed);
+    }
+    if (response.status === 401) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+      });
+    }
+    if (response.status === 403) return yield* linkedEnvironmentsOffThere;
+    if (response.status !== 200) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: `The linked environment answered HTTP ${response.status}.`,
+      });
+    }
+    yield* recordLinkExpiry(resolved.link, response.headers);
+    const body = yield* decodeToolCallResponse(
+      responseJson(response.headers["content-type"], yield* response.text),
+    ).pipe(
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "The linked environment answered in an unexpected shape.",
+          }),
+      ),
+    );
+    if (body.error !== undefined) {
+      return Result.fail(
+        new OrchestratorMcpFailure({ code: "invalid_request", message: body.error.message }),
+      );
+    }
+    if (body.result === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "The linked environment returned no result.",
+      });
+    }
+    const text = body.result.content.map((part) => part.text ?? "").join("");
+    if (body.result.isError === true) {
+      // A refusal keeps the peer's own code, so the agent sees why it was refused.
+      const refused = decodeFailure(text);
+      return Result.fail(
+        refused._tag === "Some"
+          ? new OrchestratorMcpFailure({
+              code: refused.value.code,
+              message: refused.value.message,
+            })
+          : new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: text || "The linked environment refused the call.",
+            }),
+      );
+    }
+    const success = Schema.fromJsonString(input.success);
+    return yield* Schema.decodeEffect(success)(text).pipe(
+      Effect.map(Result.succeed),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message:
+              "The linked environment's answer did not match this version. Update both environments.",
+          }),
+      ),
+    );
+  });
+
+  // The agent hears a dropped connection plainly; the transport's own message is for the log.
+  const settled = <A, R>(
+    effect: Effect.Effect<
+      Result.Result<A, OrchestratorMcpFailure>,
+      OrchestratorMcpFailure | HttpClientError.HttpClientError | Cause.TimeoutError,
+      R
+    >,
+  ) =>
+    effect.pipe(
+      Effect.catchTags({
+        HttpClientError: () => Effect.fail(stoppedAnswering),
+        TimeoutError: () => Effect.fail(stoppedAnswering),
+      }),
+      Effect.flatMap(Effect.fromResult),
+    );
+
   const call: PeerMcpClient["Service"]["call"] = Effect.fn("PeerMcpClient.call")(
     function* (input) {
       const resolved = yield* links
         .resolve(input.environmentId)
         .pipe(Effect.mapError(fromLinkError));
-      const limitHeader = {
-        [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
-      };
-      const senderHeader =
-        input.sender === undefined
-          ? {}
-          : {
-              [McpInvocationContext.SENDER_THREAD_HEADER]: [
-                input.sender.environmentId,
-                input.sender.threadId,
-                // Whole code points, so a cut never leaves half an emoji for encodeURIComponent.
-                Array.from(input.sender.title).slice(0, SENDER_TITLE_MAX_LENGTH).join(""),
-              ]
-                // encodeURIComponent throws on an unpaired surrogate, which a title can hold.
-                .map((part) => encodeURIComponent(part.toWellFormed()))
-                .join("/"),
-            };
-      const sessionKey = `${input.environmentId} ${resolved.url}`;
-      const callOnce = (sessionId: string) =>
-        post(
-          resolved.url,
-          resolved.token,
-          {
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: { name: input.tool, arguments: input.arguments },
-          },
-          {
-            ...limitHeader,
-            ...senderHeader,
-            "mcp-session-id": sessionId,
-            "mcp-protocol-version": PROTOCOL_VERSION,
-          },
-        );
-      const existing = (yield* Ref.get(sessions)).get(sessionKey);
-      const sessionId = existing ?? (yield* openSession(resolved, limitHeader));
-      // The initialized session outlives a tool request, including a long wait or cancellation.
-      if (existing === undefined) {
-        yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, sessionId));
-      }
-      let response = yield* callOnce(sessionId);
-      if (response.status === 404) {
-        const renewed = yield* openSession(resolved, limitHeader);
-        yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, renewed));
-        response = yield* callOnce(renewed);
-      }
-      if (response.status === 401) {
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message:
-            "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
-        });
-      }
-      if (response.status === 403) return yield* linkedEnvironmentsOffThere;
-      if (response.status !== 200) {
-        return yield* new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: `The linked environment answered HTTP ${response.status}.`,
-        });
-      }
-      yield* recordLinkExpiry(resolved.link, response.headers);
-      const body = yield* decodeToolCallResponse(
-        responseJson(response.headers["content-type"], yield* response.text),
-      ).pipe(
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: "The linked environment answered in an unexpected shape.",
-            }),
-        ),
-      );
-      if (body.error !== undefined) {
-        return Result.fail(
-          new OrchestratorMcpFailure({ code: "invalid_request", message: body.error.message }),
-        );
-      }
-      if (body.result === undefined) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "The linked environment returned no result.",
-        });
-      }
-      const text = body.result.content.map((part) => part.text ?? "").join("");
-      if (body.result.isError === true) {
-        // A refusal keeps the peer's own code, so the agent sees why it was refused.
-        const refused = decodeFailure(text);
-        return Result.fail(
-          refused._tag === "Some"
-            ? new OrchestratorMcpFailure({
-                code: refused.value.code,
-                message: refused.value.message,
-              })
-            : new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: text || "The linked environment refused the call.",
-              }),
-        );
-      }
-      const success = Schema.fromJsonString(input.success);
-      return yield* Schema.decodeEffect(success)(text).pipe(
-        Effect.map(Result.succeed),
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message:
-                "The linked environment's answer did not match this version. Update both environments.",
-            }),
-        ),
-      );
+      return yield* callResolved(resolved, input);
     },
     (effect, input) =>
-      effect.pipe(
-        Effect.tapError((error) =>
-          links.recordOutcome(input.environmentId, { error: error.message }),
+      settled(
+        effect.pipe(
+          Effect.tapError((error) =>
+            links.recordOutcome(input.environmentId, { error: error.message }),
+          ),
+          // A refusal is still an answer: the link works, so only this call fails.
+          Effect.tap(() => links.recordOutcome(input.environmentId, { error: null })),
         ),
-        // A refusal is still an answer: the link works, so only this call fails.
-        Effect.tap(() => links.recordOutcome(input.environmentId, { error: null })),
-        // Recorded above with the transport's own message; the agent hears it plainly.
-        Effect.catchTags({
-          HttpClientError: () => Effect.fail(stoppedAnswering),
-          TimeoutError: () => Effect.fail(stoppedAnswering),
-        }),
-        Effect.flatMap(Effect.fromResult),
       ),
   );
 
-  return PeerMcpClient.of({ call });
+  const callAt: PeerMcpClient["Service"]["callAt"] = (resolved, input) =>
+    settled(callResolved(resolved, input));
+
+  return PeerMcpClient.of({ call, callAt });
 });
 
 export const layer = Layer.effect(PeerMcpClient, make);
