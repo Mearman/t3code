@@ -279,9 +279,7 @@ const registerDialer = Effect.gen(function* () {
         socket.on("error", () => {});
         // The inner handshake, bounded on the channels' clock: a relay that hands over a stream
         // and then carries nothing is given up on like one that never answered.
-        const cancelDeadline = clock.after(handshakeDeadline, () =>
-          socket.destroy(),
-        );
+        const cancelDeadline = clock.after(handshakeDeadline, () => socket.destroy());
         try {
           return await openMeshInitiator({
             transport: meshSocketTransport(socket, head),

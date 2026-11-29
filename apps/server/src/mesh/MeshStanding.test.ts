@@ -517,7 +517,10 @@ it.live("a relay that never answers a hello gives its place to the next within t
         keepsRelays: { ...KEEPS, maxRelays: 1, answerDeadline: Duration.millis(300) },
       });
       // A0 takes C's channel and never decides its hello.
-      const a0 = yield* machine("a0", { relayEnabled: true, inbound: { hello: () => Effect.never } });
+      const a0 = yield* machine("a0", {
+        relayEnabled: true,
+        inbound: { hello: () => Effect.never },
+      });
       const b = yield* machine("b", { relayEnabled: true });
       const toC = yield* cuttableTo(c.served.url);
       yield* trust(b, c, toC.url);

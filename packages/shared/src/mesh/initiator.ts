@@ -305,7 +305,9 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
             },
             end: () =>
               callHook(() =>
-                hello.answered(frames.length === 1 && frames[0]?.length === 1 && frames[0][0] === TAKEN),
+                hello.answered(
+                  frames.length === 1 && frames[0]?.length === 1 && frames[0][0] === TAKEN,
+                ),
               ),
             reset: () => callHook(() => hello.answered(false)),
             credit: () => {},

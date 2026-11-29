@@ -661,10 +661,7 @@ export class MeshChannelPaths extends Context.Service<
      * Takes a channel the identity of `fingerprint` keeps here, proved, as a route to it, closing
      * any it kept before. The returned function drops it again, once it has closed.
      */
-    readonly adoptInbound: (
-      fingerprint: string,
-      channel: MeshChannel,
-    ) => Effect.Effect<() => void>;
+    readonly adoptInbound: (fingerprint: string, channel: MeshChannel) => Effect.Effect<() => void>;
     /** Closes every channel taken by `adoptInbound`, as when this machine stops relaying. */
     readonly closeInbound: Effect.Effect<void>;
   }

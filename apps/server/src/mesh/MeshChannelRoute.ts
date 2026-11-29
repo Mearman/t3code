@@ -335,15 +335,15 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   // channel admitted elsewhere holds no slot here, so none can take it.
   const provisional: Provisional | undefined =
     pools !== undefined && input.authenticated
-    ? {
-        source: input.clientAddress,
-        evict: () => {
-          input.release();
-          input.release = () => {};
-          closeNow();
-        },
-      }
-    : undefined;
+      ? {
+          source: input.clientAddress,
+          evict: () => {
+            input.release();
+            input.release = () => {};
+            closeNow();
+          },
+        }
+      : undefined;
   if (provisional !== undefined) pools?.provisional.add(provisional);
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {

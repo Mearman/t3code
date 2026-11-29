@@ -478,20 +478,22 @@ it.live("a relayed channel ends when relaying is turned off or the caller is unl
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.live("a private-network target ends the relayed channels it holds when relaying is turned off", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const c = yield* machine("c", { privateNetworkOnly: true, relayEnabled: true });
-      const b = yield* machine("b", { relayEnabled: true });
-      const a = yield* machine("a");
-      yield* trust(b, c);
-      yield* trust(a, b);
-      // B goes on relaying, so only C ending the channel closes it, as it closes what C keeps.
-      const closed = Deferred.await(yield* liveChannelThrough(a, b, c));
-      yield* c.served.settings.updateSettings({ meshRelayEnabled: false });
-      yield* closed;
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+it.live(
+  "a private-network target ends the relayed channels it holds when relaying is turned off",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const c = yield* machine("c", { privateNetworkOnly: true, relayEnabled: true });
+        const b = yield* machine("b", { relayEnabled: true });
+        const a = yield* machine("a");
+        yield* trust(b, c);
+        yield* trust(a, b);
+        // B goes on relaying, so only C ending the channel closes it, as it closes what C keeps.
+        const closed = Deferred.await(yield* liveChannelThrough(a, b, c));
+        yield* c.served.settings.updateSettings({ meshRelayEnabled: false });
+        yield* closed;
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.live("a relay releases a caller's slot when its relayed channel ends", () =>
@@ -690,38 +692,40 @@ it.live("a machine says it relays only while relaying and linking are both on", 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.live("a relayed channel that stops answering keepalives reports the route through its relay", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      let silent = false;
-      const c = yield* machine("c");
-      // Once silenced, B carries nothing either way, as a relay gone dark does.
-      const b = yield* machine("b", {
-        relayEnabled: true,
-        relayClient: relayingThrough([], () => (chunk) => (silent ? new Uint8Array(0) : chunk)),
-      });
-      const a = yield* machine("a");
-      // Read from before anything is linked, so the report cannot come before the reader.
-      const failure = yield* Context.get(a.context, MeshChannels.MeshChannels).routeFailures.pipe(
-        Stream.take(1),
-        Stream.runCollect,
-        Effect.forkScoped,
-      );
-      yield* trust(b, c);
-      yield* trust(a, b);
-      yield* trust(a, c, NO_ROUTE);
-      silent = true;
-      for (let tick = 0; tick <= MESH_KEEPALIVE_MAX_MISSES + 1; tick += 1) {
-        for (const each of a.relayedTicks) each();
-      }
-      const [reported] = yield* Fiber.join(failure);
-      // The route that failed is the relay's, not the target's addresses, which never answered.
-      expect(reported).toEqual({
-        fingerprint: c.fingerprint,
-        url: `relay:${b.fingerprint.replaceAll("-", "").toUpperCase()}`,
-      });
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+it.live(
+  "a relayed channel that stops answering keepalives reports the route through its relay",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let silent = false;
+        const c = yield* machine("c");
+        // Once silenced, B carries nothing either way, as a relay gone dark does.
+        const b = yield* machine("b", {
+          relayEnabled: true,
+          relayClient: relayingThrough([], () => (chunk) => (silent ? new Uint8Array(0) : chunk)),
+        });
+        const a = yield* machine("a");
+        // Read from before anything is linked, so the report cannot come before the reader.
+        const failure = yield* Context.get(a.context, MeshChannels.MeshChannels).routeFailures.pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* trust(b, c);
+        yield* trust(a, b);
+        yield* trust(a, c, NO_ROUTE);
+        silent = true;
+        for (let tick = 0; tick <= MESH_KEEPALIVE_MAX_MISSES + 1; tick += 1) {
+          for (const each of a.relayedTicks) each();
+        }
+        const [reported] = yield* Fiber.join(failure);
+        // The route that failed is the relay's, not the target's addresses, which never answered.
+        expect(reported).toEqual({
+          fingerprint: c.fingerprint,
+          url: `relay:${b.fingerprint.replaceAll("-", "").toUpperCase()}`,
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.live("a relayed channel at its target is given no ticket when a credential shows on it", () =>
