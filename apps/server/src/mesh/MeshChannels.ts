@@ -17,7 +17,6 @@ import {
   type MeshHandshake,
   startMeshInitiator,
 } from "@t3tools/shared/mesh/channel";
-import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/mux";
 import { MESH_KEEPALIVE_INTERVAL_MS } from "@t3tools/shared/mesh/keepalive";
 import {
   decodeMeshIdentityKey,
@@ -37,7 +36,13 @@ import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
-import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
+import {
+  meshChannelFull,
+  meshStreamFreed,
+  MeshStreamReset,
+  MeshStreamSocket,
+  wakeMeshStreamWaiters,
+} from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
 
@@ -396,6 +401,8 @@ const makeMeshChannels = (options: {
       uncache();
       void opening.then(({ channel }) => {
         draining.add(channel);
+        // Requests waiting for one of its streams go to a fresh channel instead.
+        wakeMeshStreamWaiters(channel);
         if (channel.streams === 0) channel.close();
       });
     };
@@ -431,37 +438,37 @@ const makeMeshChannels = (options: {
         outgoing.body === null ? undefined : new Uint8Array(await outgoing.arrayBuffer());
       const live = await connect(fingerprint);
       try {
-        return await sendOn(live.channel, outgoing, body);
+        return await sendOn(fingerprint, live.channel, outgoing, body);
       } catch (error) {
         // A refused stream never reached a listener: it crossed the drain notice, which this side
         // read first and which retired the channel, so it goes once more on a fresh one. Any
         // other reset may follow a request the responder acted on, so it is never sent again.
         if (!isMeshStreamReset(error) || error.code !== "refused") throw error;
-        return sendOn((await connect(fingerprint)).channel, outgoing, body);
+        return sendOn(fingerprint, (await connect(fingerprint)).channel, outgoing, body);
       }
     };
 
   // Channels told to drain: each is closed by this side once its last stream ends.
   const draining = new WeakSet<MeshChannel>();
-  // Requests waiting for one of a full channel's streams to end.
-  const waiting = new WeakMap<MeshChannel, Array<() => void>>();
-  const wake = (channel: MeshChannel) => {
-    const waiters = waiting.get(channel) ?? [];
-    waiting.delete(channel);
-    for (const resume of waiters) resume();
-  };
-  const sendOn = async (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) => {
+  const sendOn = async (
+    fingerprint: string,
+    first: MeshChannel,
+    outgoing: Request,
+    body: Uint8Array | undefined,
+  ) => {
+    const { signal } = outgoing;
+    let channel = first;
     // At the cap both sides share, a request waits for a stream to end rather than fail, so this
     // side never meets the responder's cap and a refusal it gets always means a drain.
-    while (!channel.closed && channel.streams >= MESH_MAX_STREAMS) {
-      await new Promise<void>((resume) => {
-        waiting.set(channel, [...(waiting.get(channel) ?? []), resume]);
-      });
+    while (true) {
+      signal.throwIfAborted();
+      // A channel that drained or closed while the request waited never carried it, so the
+      // request moves to a fresh one.
+      if (channel.closed || draining.has(channel)) channel = (await connect(fingerprint)).channel;
+      if (!meshChannelFull(channel)) break;
+      await meshStreamFreed(channel, signal);
     }
-    // A request waits only while every stream is taken, and each of those wakes it as it closes,
-    // the channel closing included.
     return send(channel, outgoing, body, () => {
-      wake(channel);
       if (draining.has(channel) && channel.streams === 0) channel.close();
     });
   };
