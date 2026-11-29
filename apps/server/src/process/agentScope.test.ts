@@ -210,7 +210,8 @@ const launchCodex = (
     }),
   );
 
-describe("AgentScope service", () => {
+// The service drives systemd, so it has no Windows form to test.
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("AgentScope service", () => {
   it.effect("launches through sh from PATH when the host has no /bin/sh", () =>
     Effect.gen(function* () {
       const withScopes = yield* withFakeSystemd(({ scope }) =>
