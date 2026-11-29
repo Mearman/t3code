@@ -39,19 +39,17 @@ describe("makeAdmissionRate", () => {
     expect(rate.take("192.168.1.5")).toBe(false);
   });
 
-  it("never lets a clock that steps backwards drain a bucket", () => {
+  it("a source gains nothing from a clock that steps backwards, and refills a refill later", () => {
     let t = Duration.toMillis(Duration.hours(2));
     const rate = makeAdmissionRate(limits, () => t);
-    expect(rate.take("192.168.1.5")).toBe(true);
+    expect(takes(() => rate.take("192.168.1.5"), 10)).toBe(limits.admissionBurst);
     // An NTP correction or a resumed machine: the clock goes back an hour.
     t -= Duration.toMillis(Duration.hours(1));
-    expect(takes(() => rate.take("192.168.1.5"), 10)).toBe(limits.admissionBurst - 1);
-    // Back where it was, no time has passed since the last take, so nothing has refilled.
-    t += Duration.toMillis(Duration.hours(1));
     expect(rate.take("192.168.1.5")).toBe(false);
-    // A refill after the latest time seen refills one token.
+    // One refill after the step, measured from the stepped-back time, refills one token.
     t += Duration.toMillis(limits.admissionRefill);
     expect(rate.take("192.168.1.5")).toBe(true);
+    expect(rate.take("192.168.1.5")).toBe(false);
     // A newcomer after the step has its whole burst.
     expect(takes(() => rate.take("192.168.1.9"), 10)).toBe(limits.admissionBurst);
   });
@@ -134,22 +132,22 @@ describe("a full table of sources", () => {
     expect(rate.take("192.0.2.1")).toBe(false);
   });
 
-  it("never lets a clock that steps backwards drain the shared bucket", () => {
+  it("the shared bucket gains nothing from a clock that steps backwards, and refills a refill later", () => {
     let t = Duration.toMillis(Duration.hours(2));
     const rate = makeAdmissionRate(
       { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
       () => t,
     );
-    for (const source of sources(MAX_RATED_SOURCES)) expect(rate.take(source)).toBe(true);
-    expect(rate.take("192.0.2.1")).toBe(true);
+    // Every tracked source spends its whole burst, so none refills before the shared bucket does.
+    for (const source of sources(MAX_RATED_SOURCES)) {
+      for (let index = 0; index < BURST; index += 1) expect(rate.take(source)).toBe(true);
+    }
+    for (let index = 0; index < BURST; index += 1) expect(rate.take(`192.0.2.${index}`)).toBe(true);
     t -= Duration.toMillis(Duration.hours(1));
-    expect(rate.take("192.0.2.2")).toBe(true);
-    expect(rate.take("192.0.2.3")).toBe(false);
-    // Back where it was, no time has passed, so the shared bucket is still empty.
-    t += Duration.toMillis(Duration.hours(1));
-    expect(rate.take("192.0.2.4")).toBe(false);
+    expect(rate.take("192.0.2.98")).toBe(false);
     t += Duration.toMillis(Duration.seconds(2));
-    expect(rate.take("192.0.2.5")).toBe(true);
+    expect(rate.take("192.0.2.99")).toBe(true);
+    expect(rate.take("192.0.2.100")).toBe(false);
   });
 
   it("refills the shared bucket while the tracked sources still refill", () => {

@@ -1326,3 +1326,23 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+both("a wall clock stepped backwards never stops a source's admissions past one refill", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const refill = DEFAULTS.anonymous.admissionRefill;
+      const b = yield* machine({
+        limits: { anonymous: { ...DEFAULTS.anonymous, admissionBurst: 1 } },
+      });
+      const first = yield* open(b);
+      expect(first.channel).toBeDefined();
+      first.socket.destroy();
+      yield* Effect.promise(() => first.closed);
+      expect((yield* open(b)).status).toContain(" 503 ");
+      yield* stepWallClockBack;
+      expect((yield* open(b)).status).toContain(" 503 ");
+      yield* TestClock.adjust(refill);
+      expect((yield* open(b)).channel).toBeDefined();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

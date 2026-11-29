@@ -150,10 +150,10 @@ export const makeAdmissionRate = (
   const buckets = new Map<string, Bucket>();
   let untracked: Bucket = { tokens: limits.admissionBurst, at: now() };
   const refillMillis = Duration.toMillis(limits.admissionRefill);
-  // The clock may step backwards (an NTP correction, a resumed machine): time that seems to run backwards refills nothing and drains nothing, and a bucket's time only moves forwards.
+  // `now` must be monotonic: the time between takes is what refills a bucket, so a clock that stepped back and then returned would count the return as refill. Elapsed time is clamped at zero, so a take after a backwards step refills nothing and stores the earlier time, and later refills count from that take.
   const tokensAt = (bucket: Bucket, t: number) =>
     Math.min(limits.admissionBurst, bucket.tokens + Math.max(0, t - bucket.at) / refillMillis);
-  /** Spends one token if the bucket holds one, and records it as of `t`. */
+  /** Spends one token if the bucket holds one, and records it as of `at`. */
   const spend = (tokens: number, at: number): [boolean, Bucket] =>
     tokens >= 1 ? [true, { tokens: tokens - 1, at }] : [false, { tokens, at }];
   return {
@@ -167,7 +167,7 @@ export const makeAdmissionRate = (
           leastRecent.done !== true &&
           tokensAt(leastRecent.value[1], t) < limits.admissionBurst
         ) {
-          const [admitted, next] = spend(tokensAt(untracked, t), Math.max(untracked.at, t));
+          const [admitted, next] = spend(tokensAt(untracked, t), t);
           untracked = next;
           return admitted;
         }
@@ -175,9 +175,7 @@ export const makeAdmissionRate = (
       }
       buckets.delete(source);
       const [admitted, next] =
-        bucket === undefined
-          ? spend(limits.admissionBurst, t)
-          : spend(tokensAt(bucket, t), Math.max(bucket.at, t));
+        bucket === undefined ? spend(limits.admissionBurst, t) : spend(tokensAt(bucket, t), t);
       buckets.set(source, next);
       return admitted;
     },
@@ -678,7 +676,8 @@ export const layer = Layer.unwrap(
       provisional: new Set(),
       anonymous: makeChannelAdmissions(limits.anonymous),
       authenticated: makeChannelAdmissions(limits.authenticated),
-      rate: makeAdmissionRate(limits.anonymous, () => clock.currentTimeMillisUnsafe()),
+      // Monotonic, so a wall-clock step (an NTP correction, a resumed machine) never reaches the rate.
+      rate: makeAdmissionRate(limits.anonymous, () => monotonicMillis(clock)),
       origins,
       tickets: makeTickets(limits.ticketLifetime, () => monotonicMillis(clock)),
       key,
