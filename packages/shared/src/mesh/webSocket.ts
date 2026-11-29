@@ -191,7 +191,7 @@ function decodeUtf8(bytes: Uint8Array, what: string): string {
 }
 
 /**
- * Reads frames from bytes in any split, reassembling fragmented messages and passing control frames through as they come. `role` is the reader's side: a client refuses masked frames and a server unmasked ones. A frame over `maxFrameBytes` is refused from its header; no payload is held beyond the bytes that have arrived. Each piece is copied as it arrives into a message buffer that grows by doubling, within the message bound, so what the reader holds stays within twice the counted bytes (or the first buffer's size) and no view of a pushed chunk is kept once `push` returns. Throws `MeshWebSocketError` with the close code the connection fails with; once it has thrown or read a close, the reader takes nothing more. Bounds that are not whole numbers of bytes are refused as `invalid_input`.
+ * Reads frames from bytes in any split, reassembling fragmented messages and passing control frames through as they come. `role` is the reader's side: a client refuses masked frames and a server unmasked ones. A frame over `maxFrameBytes` is refused from its header; no payload is held beyond the bytes that have arrived. Each piece is copied as it arrives into a message buffer that grows by doubling, within the message bound and, once the final frame has begun, within the message's exact length, so what the reader holds stays within twice the counted bytes, a whole frame is delivered in a buffer of its own size, and no view of a pushed chunk is kept once `push` returns. Throws `MeshWebSocketError` with the close code the connection fails with; once it has thrown or read a close, the reader takes nothing more. Bounds that are not whole numbers of bytes are refused as `invalid_input`.
  */
 export function createWebSocketFrameReader(options: {
   readonly role: "client" | "server";
@@ -302,13 +302,14 @@ export function createWebSocketFrameReader(options: {
   };
 
   /**
-   * Room in the message buffer for `needed` bytes. It doubles, so a message built from many small fragments costs each byte under three copies in all, and never grows past the message bound, which `needed` is already within.
+   * Room in the message buffer for `needed` bytes. It doubles, so a message built from many small fragments costs each byte under two copies in all. While the final frame arrives the message's length is known exactly, so growth stops there and a whole frame is delivered in a buffer of its own size; before then it stops at the message bound. Growth follows the bytes that arrive, so a header alone allocates nothing.
    */
-  const reserve = (whole: NonNullable<typeof message>, needed: number) => {
+  const reserve = (whole: NonNullable<typeof message>, needed: number, final: boolean) => {
     if (needed <= whole.buffer.length) return;
+    const limit = final ? whole.bytes : maxMessageBytes;
     let capacity = Math.max(whole.buffer.length, MESSAGE_FIRST_BYTES);
     while (capacity < needed) capacity *= 2;
-    const grown = new Uint8Array(Math.min(capacity, maxMessageBytes));
+    const grown = new Uint8Array(Math.min(capacity, limit));
     grown.set(whole.buffer.subarray(0, whole.received));
     whole.buffer = grown;
   };
@@ -323,7 +324,7 @@ export function createWebSocketFrameReader(options: {
     } else {
       const whole = message;
       if (whole === undefined) return;
-      reserve(whole, whole.received + piece.length);
+      reserve(whole, whole.received + piece.length, current.fin);
       target = whole.buffer.subarray(whole.received, whole.received + piece.length);
       whole.received += piece.length;
     }
