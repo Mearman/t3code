@@ -2,6 +2,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import { vi } from "vite-plus/test";
 
+import { countCopies } from "./copies.testkit.ts";
+
 import type { HttpResponseHead } from "./http1.ts";
 import {
   checkWebSocketHandshake,
@@ -402,9 +404,6 @@ describe("opcodes", () => {
   });
 });
 
-const lengthOf = (value: unknown) =>
-  value instanceof Uint8Array || Array.isArray(value) ? value.length : 0;
-
 describe("what a server can make the frame reader hold", () => {
   it("holds no more than the bytes that have arrived, whatever length a header declares", () => {
     const reader = createWebSocketFrameReader({ role: "client" });
@@ -414,27 +413,18 @@ describe("what a server can make the frame reader hold", () => {
     expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(1024 * 1024);
   });
 
-  it("copies a fragmented message's payload in once, plus under once more across its growth", () => {
+  it("copies a fragmented message's payload in once, plus at most once more across its growth", () => {
     const part = new Uint8Array(10_000).fill(5);
     const input = joined(
       serverFrame({ opcode: 2, fin: false, payload: part }),
       serverFrame({ opcode: 0, fin: false, payload: part }),
       serverFrame({ opcode: 0, payload: part }),
     );
-    const set = vi.spyOn(Uint8Array.prototype, "set");
-    const slice = vi.spyOn(Uint8Array.prototype, "slice");
-    try {
-      const events = createWebSocketFrameReader({ role: "client" }).push(input);
-      expect(events).toMatchObject([{ type: "binary" }]);
-      const copied =
-        set.mock.calls.reduce((total, [source]) => total + lengthOf(source), 0) +
-        slice.mock.results.reduce((total, result) => total + lengthOf(result.value), 0);
-      // In once as each piece arrives; the doublings copy what came before, which sums to under the payload; the frame headers add a few bytes each.
-      expect(copied).toBeLessThan(2 * 3 * part.length);
-    } finally {
-      set.mockRestore();
-      slice.mockRestore();
-    }
+    // In once as each piece arrives; each growth at least doubles, so what the growths copy sums to at most the payload; the frame headers add a few bytes each.
+    const { result: events } = countCopies(2 * 3 * part.length + 64, () =>
+      createWebSocketFrameReader({ role: "client" }).push(input),
+    );
+    expect(events).toMatchObject([{ type: "binary" }]);
   });
 
   it("counts no control frame against the message bound", () => {
@@ -510,13 +500,13 @@ describe("how much the frame reader holds for a message", () => {
     ["one frame read a byte at a time", false],
     ["one-byte fragments", true],
   ])(
-    "grows the message buffer by doubling for %s, copying each byte under three times",
+    "grows the message buffer by doubling for %s, copying each byte in once plus at most once more",
     (_name, fragmented) => {
       const reader = createWebSocketFrameReader({ role: "client" });
       const total = 64 * 1024;
-      const set = vi.spyOn(Uint8Array.prototype, "set");
-      const slice = vi.spyOn(Uint8Array.prototype, "slice");
-      try {
+      // The header bytes go through `set` too, two to ten per frame; the payload goes in once, and each growth at least doubles, so what the growths copy sums to at most the payload.
+      const headers = fragmented ? 2 * total : 10;
+      countCopies(headers + 2 * total, () => {
         if (fragmented) {
           reader.push(Uint8Array.of(0x02, 1, 0));
           for (let index = 1; index < total - 1; index += 1)
@@ -526,16 +516,7 @@ describe("how much the frame reader holds for a message", () => {
           reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0));
           for (let index = 0; index < total; index += 1) reader.push(Uint8Array.of(index & 0xff));
         }
-        const copied =
-          set.mock.calls.reduce((sum, [source]) => sum + lengthOf(source), 0) +
-          slice.mock.results.reduce((sum, result) => sum + lengthOf(result.value), 0);
-        // The header bytes go through `set` too, two to ten per frame; the payload goes in once, and the doublings copy what came before, which sums to under the payload.
-        const headers = fragmented ? 2 * total : 10;
-        expect(copied - headers).toBeLessThan(2 * total);
-      } finally {
-        set.mockRestore();
-        slice.mockRestore();
-      }
+      });
     },
   );
 
@@ -543,15 +524,10 @@ describe("how much the frame reader holds for a message", () => {
     const reader = createWebSocketFrameReader({ role: "client" });
     const total = 256 * 1024;
     reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0, 4, 0, 0));
-    const set = vi.spyOn(Uint8Array.prototype, "set");
-    try {
+    // One copy in as each byte arrives, plus at most one more per byte across all the doublings.
+    countCopies(2 * total + 64 * 20, () => {
       for (let index = 0; index < total; index += 1) reader.push(Uint8Array.of(index & 0xff));
-      const copied = set.mock.calls.reduce((sum, [source]) => sum + lengthOf(source), 0);
-      // One copy in as each byte arrives, plus at most one more per byte across all the doublings.
-      expect(copied).toBeLessThanOrEqual(2 * total + 64 * 20);
-    } finally {
-      set.mockRestore();
-    }
+    });
   });
 });
 
@@ -594,6 +570,27 @@ describe("the size of what a message is delivered in", () => {
       expect(event.data.buffer.byteLength).toBe(1);
     }
   });
+
+  it.each([
+    ["one byte then an empty final frame", [0x02, 1, 9, 0x80, 0], 1],
+    ["two one-byte fragments", [0x02, 1, 9, 0x80, 1, 8], 2],
+    ["an empty first frame then one byte", [0x02, 0, 0x80, 1, 9], 1],
+  ])(
+    "delivers a small fragmented message, %s, in a buffer within twice its bytes",
+    (_name, wire, counted) => {
+      const reader = createWebSocketFrameReader({ role: "client" });
+      const count = 512;
+      const read = new Uint8Array(wire.length * count);
+      for (let index = 0; index < count; index += 1) read.set(wire, wire.length * index);
+      const events = reader.push(read);
+      expect(events).toHaveLength(count);
+      for (const event of events) {
+        if (event.type !== "binary") throw new Error("not binary");
+        expect(event.data.length).toBe(counted);
+        expect(event.data.buffer.byteLength).toBeLessThanOrEqual(2 * counted);
+      }
+    },
+  );
 
   it("delivers a single frame read in pieces in a buffer of exactly its size", () => {
     const reader = createWebSocketFrameReader({ role: "client" });

@@ -60,7 +60,7 @@ const MeshWebSocketRefusal = Schema.Struct({
 export type MeshWebSocketRefusal = typeof MeshWebSocketRefusal.Type;
 
 /**
- * A WebSocket handshake, frame or call failed; `closeCode` is what the connection fails with. `answer` is set exactly when the server answered the upgrade with an HTTP status other than 101 (`handshake_failed`), so a caller can tell a refused credential (401), a fault (500) or a busy machine (503, with its `retry-after`) from a peer that cannot speak WebSocket.
+ * A WebSocket handshake, frame or call failed; `closeCode` is what the connection fails with. `answer` is set exactly when the server answered the upgrade with an HTTP status other than 101 whose status line and fields the parser could read (`handshake_failed`), including an answer whose body framing it refuses, so a caller can tell a refused credential (401), a fault (500) or a busy machine (503, with its `retry-after`) from a peer that cannot speak WebSocket.
  */
 export class MeshWebSocketError extends Schema.TaggedError<MeshWebSocketError>()(
   "MeshWebSocketError",
@@ -173,9 +173,6 @@ function checkBound(bound: number | undefined, fallback: number, name: string): 
     throw invalidInput(`${name} is a whole number of bytes.`);
   return bound;
 }
-
-/** The smallest buffer to grow a message into first, so short messages are not resized often. */
-const MESSAGE_FIRST_BYTES = 256;
 
 export type WebSocketEvent =
   | { readonly type: "text"; readonly data: string }
@@ -314,14 +311,12 @@ export function createWebSocketFrameReader(options: {
   };
 
   /**
-   * Room in the message buffer for `needed` bytes. It doubles, so a message built from many small fragments costs each byte under two copies in all. While the final frame arrives the message's length is known exactly, so growth stops there and a whole frame is delivered in a buffer of its own size; before then it stops at the message bound. Growth follows the bytes that arrive, so a header alone allocates nothing.
+   * Room in the message buffer for `needed` bytes: at least `needed`, and twice what it held when that is more, so a message built from many small fragments costs each byte at most two copies in all and the buffer never holds more than twice the bytes that arrived. While the final frame arrives the message's length is known exactly, so growth stops there and a whole frame is delivered in a buffer of its own size; before then it stops at the message bound. Growth follows the bytes that arrive, so a header alone allocates nothing.
    */
   const reserve = (whole: NonNullable<typeof message>, needed: number, final: boolean) => {
     if (needed <= whole.buffer.length) return;
     const limit = final ? whole.bytes : maxMessageBytes;
-    let capacity = Math.max(whole.buffer.length, MESSAGE_FIRST_BYTES);
-    while (capacity < needed) capacity *= 2;
-    const grown = new Uint8Array(Math.min(capacity, limit));
+    const grown = new Uint8Array(Math.min(Math.max(needed, 2 * whole.buffer.length), limit));
     grown.set(whole.buffer.subarray(0, whole.received));
     whole.buffer = grown;
   };
