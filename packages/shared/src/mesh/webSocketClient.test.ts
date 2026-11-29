@@ -123,7 +123,7 @@ async function connected(
     headers: [["authorization", "Bearer t"]],
     ...options,
   });
-  return { socket, far: await far, request: await handshake, source };
+  return { socket, far: await far, request: await handshake, source, link };
 }
 
 describe("a WebSocket client over a byte stream", () => {
@@ -499,6 +499,35 @@ describe("what the inspection found in the WebSocket client", () => {
     controller.abort();
     expect(await closing).toEqual({ type: "close", code: 1006, reason: "", clean: false });
     expect(await far.outcome()).toBe("reset_by_peer");
+  });
+
+  it("bounds a close by its signal when it is aborted after the close frame is out", async () => {
+    const { socket, far, link } = await connected();
+    const controller = new AbortController();
+    let sent: () => void = () => {};
+    const written = new Promise<void>((resolve) => (sent = resolve));
+    const closing = socket.close(1000, "", { signal: controller.signal });
+    void far.next().then(() => sent());
+    await written;
+    // The frame has reached the server, so close is now waiting on its answer alone.
+    await link.drain();
+    controller.abort();
+    expect(await closing).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+    expect(await far.outcome()).toBe("reset_by_peer");
+  });
+
+  it("ends a close at once on a signal already aborted, sending nothing", async () => {
+    const { socket, far } = await connected();
+    const controller = new AbortController();
+    controller.abort();
+    expect(await socket.close(1000, "", { signal: controller.signal })).toEqual({
+      type: "close",
+      code: 1006,
+      reason: "",
+      clean: false,
+    });
+    expect(await far.outcome()).toBe("reset_by_peer");
+    expect(far.frames).toEqual([]);
   });
 
   it("resolves a close when the stream ends without the server's close", async () => {
