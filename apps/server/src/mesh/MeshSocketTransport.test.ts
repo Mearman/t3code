@@ -14,6 +14,18 @@ describe("the Node socket transport", () => {
     }
   });
 
+  it("hands over every byte that arrived before a socket error, then fails the read", async () => {
+    const socket = new NodeStream.PassThrough();
+    const transport = meshSocketTransport(socket, Uint8Array.of(1));
+    socket.emit("data", Uint8Array.of(2));
+    socket.emit("error", new Error("reset by peer"));
+    expect([await transport.read(), await transport.read()]).toEqual([
+      Uint8Array.of(1),
+      Uint8Array.of(2),
+    ]);
+    await expect(transport.read()).rejects.toThrow("reset by peer");
+  });
+
   it("draws fresh bytes from Node's CSPRNG, as many as asked", () => {
     const first = nodeMeshCrypto.randomBytes(32);
     const second = nodeMeshCrypto.randomBytes(32);
