@@ -25,6 +25,7 @@ import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { releaseRepositoryDefine } from "../../scripts/lib/release-repository";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
+import type { MeshResponderOptions, MeshResponderProbe } from "./test/meshChannelResponder.ts";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
@@ -166,10 +167,14 @@ const browserTestProject = {
           await page.mouse.up();
         },
         // Imported on use, so loading this config never loads the mesh responder.
-        startMeshResponder: async () =>
-          (await import("./test/meshChannelResponder.ts")).startMeshResponder(),
+        startMeshResponder: async (_context, options?: MeshResponderOptions) =>
+          (await import("./test/meshChannelResponder.ts")).startMeshResponder(options),
         stopMeshResponder: async () =>
           (await import("./test/meshChannelResponder.ts")).stopMeshResponder(),
+        meshResponderCloseCodes: async () =>
+          (await import("./test/meshChannelResponder.ts")).meshResponderCloseCodes(),
+        probeMeshResponder: async (_context, probe: MeshResponderProbe) =>
+          (await import("./test/meshChannelResponder.ts")).probeMeshResponder(probe),
       },
     },
   },
