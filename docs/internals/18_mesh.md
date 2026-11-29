@@ -97,7 +97,8 @@ for one never verifies as another.
   ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)),
   and a tmux session that outlives the SSH session that started it has been seen without it. A
   firewall that denies inbound traffic drops announcements until UDP on the discovery port is
-  allowed, and can drop a machine's own looped-back multicast, which nothing reports.
+  allowed, and can drop a machine's own looped-back multicast, which nothing reports. A real-socket
+  test therefore asserts joins and unicast delivery, never delivery to the group.
 - **Announced IPv6 addresses.** The addresses announced are those the server's direct endpoints
   list. For IPv6 those are the unique-local addresses (`fc00::/7`) an eligible interface holds,
   listed when the server is bound to `::` or to that address in any spelling, since an IPv4 wildcard
