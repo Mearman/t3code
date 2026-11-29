@@ -1023,3 +1023,21 @@ it.effect(
 it("states how many stalled attempts void a ticket", () => {
   expect(MESH_TICKET_MAX_FAILED_ATTEMPTS).toBe(STATED_TICKET_FAILED_ATTEMPTS);
 });
+
+it.effect("a ticket spent on a finished handshake admits nothing once that channel has gone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine({
+        limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
+      });
+      const bearer = yield* linkBearer(b);
+      const headers = yield* earnedTicket(b, bearer);
+      expect((yield* open(b)).channel).toBeDefined();
+      const used = yield* open(b, { headers });
+      expect(used.channel).toBeDefined();
+      used.socket.destroy();
+      yield* Effect.promise(() => used.closed);
+      expect((yield* open(b, { headers })).status).toContain(" 503 ");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
