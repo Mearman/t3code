@@ -181,19 +181,23 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
 - **Measured by reaching the identity.** A route is measured by opening the channel over it,
   certificate check and Noise handshake included, then closing it. A ping or an open port says
   nothing about whether the pinned identity answers there; a completed handshake says exactly that.
-  The route under the open channel is checked instead by one small request inside that channel,
-  which takes no handshake and no slot at the machine, and which a route gone dark under an open
-  connection fails. That check says only that the route works, since its time includes the machine
-  answering, and it counts as failed only when it goes unanswered: a stream the channel refuses,
-  full here or draining there, says nothing about the route. The open channel's route is still
-  priced by a handshake every few intervals, and after a network change, so a path that degrades
-  under a long-lived channel is left. A route's price is the median of its last three handshakes,
-  the oldest standing in for any not yet taken, so one slow or fast sample never moves it, in steady
-  state or after a network change; and each kind of route can add a standing cost, which is how a
-  relay route ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
+  The open channel is always checked too, by one small request inside it, which takes no handshake
+  and no slot at the machine and which a route gone dark under an open connection fails: only that
+  shows the channel itself works, where a handshake shows only that the address takes new ones. The
+  check says nothing about price, since its time includes the machine answering, and counts as
+  failed only when it goes unanswered: a stream the channel refuses, full here or draining there,
+  says nothing about the route. Prices come from handshakes alone. A route's price is the median of
+  its last three, and it is compared with another only once three back it, so neither a lone slow
+  first sample nor one outlier later moves the active route; a route already priced takes two
+  agreeing samples to change, a new one three. The open channel's route is priced first from the
+  budget, ahead of the others, while it is short of those three, after a network change and again
+  every few intervals, so a path that degrades under a long-lived channel is left. Each kind of
+  route can add a standing cost, which is how a relay route
+  ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
 - **Busy answers.** A machine that answers that it is full was reached, but anything that holds the
   address can answer that, so only a few busy answers in a row count as reaching it; after that each
-  counts as a failure.
+  counts as a failure. A busy answer shows only that the address answers, so it leaves failures
+  another check counted standing.
 - **No flapping.** A working route replaces the active one only when it is clearly cheaper, by a
   ratio and by an absolute margin, and not soon after the last switch. A channel replaced by a
   cheaper route carries its requests to the end before it closes.
