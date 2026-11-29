@@ -25,7 +25,7 @@ export interface MeshWebSocketOptions {
   readonly headers?: HttpHeaders;
   /** Subprotocols offered, in preference order. */
   readonly protocols?: ReadonlyArray<string>;
-  /** Bounds on what the server sends; see `WEBSOCKET_DEFAULT_MAX_*`. */
+  /** Bounds on what the server sends, in place of the reader's default bounds. */
   readonly maxFrameBytes?: number;
   readonly maxMessageBytes?: number;
   /** Messages longer than this go as fragments of at most this many bytes; unset, one frame each. */

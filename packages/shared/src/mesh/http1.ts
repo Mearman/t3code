@@ -11,7 +11,7 @@ export const HTTP_MAX_CHUNK_LINE_BYTES = 1024;
 /** 1xx responses (other than 101) skipped before the final response. */
 export const HTTP_MAX_INTERIM_RESPONSES = 8;
 /** The body bound a parser applies unless the caller sets its own. */
-export const HTTP_DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024;
+const HTTP_DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024;
 // 13 hex digits are 52 bits, the largest a JavaScript number counts exactly; leading zeros aside.
 const MAX_CHUNK_SIZE_DIGITS = 13;
 
@@ -75,8 +75,6 @@ export type HttpBodyFraming =
 
 const CR = 0x0d;
 const LF = 0x0a;
-const SP = 0x20;
-const HTAB = 0x09;
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 // A field value's characters: HTAB, SP, VCHAR and obs-text (RFC 9110 section 5.5).
 const FIELD_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/u;
