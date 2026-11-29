@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { AuthMcpClientAccess } from "./auth.ts";
-import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, ForwardCompatibleArray, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const MESH_PRESENCE_MAX_LABEL_LENGTH = 128;
 export const MESH_PRESENCE_MAX_URLS = 8;
@@ -72,6 +72,50 @@ export const PeerLinkTrustDiscoveredInput = Schema.Struct({
   access: AuthMcpClientAccess,
 });
 export type PeerLinkTrustDiscoveredInput = typeof PeerLinkTrustDiscoveredInput.Type;
+
+/** Which links a move onto the mesh covers: one linked machine, or every one. */
+export const PeerLinkMeshMigrationScope = Schema.Union([
+  Schema.TaggedStruct("one", { environmentId: EnvironmentId }),
+  Schema.TaggedStruct("all", {}),
+]);
+export type PeerLinkMeshMigrationScope = typeof PeerLinkMeshMigrationScope.Type;
+
+/** Moving links onto the mesh channel. A dry run changes nothing and sends no credential. */
+export const PeerLinkMigrateToMeshInput = Schema.Struct({
+  scope: PeerLinkMeshMigrationScope,
+  dryRun: Schema.Boolean,
+});
+export type PeerLinkMigrateToMeshInput = typeof PeerLinkMigrateToMeshInput.Type;
+
+export const PeerLinkMeshMigrationOutcome = Schema.Literals([
+  "migrated",
+  "would_migrate",
+  "already_on_mesh",
+  "not_heard",
+  "identity_mismatch",
+  "verification_failed",
+]);
+export type PeerLinkMeshMigrationOutcome = typeof PeerLinkMeshMigrationOutcome.Type;
+
+/** What happened to one link. Every outcome but `migrated` leaves the link as it was. */
+export const PeerLinkMeshMigration = Schema.Struct({
+  environmentId: EnvironmentId,
+  label: Schema.String,
+  outcome: PeerLinkMeshMigrationOutcome,
+  /** Why, in a sentence, naming any machine only as printable text. */
+  message: Schema.String,
+  /** The identity the link moved, or would move, to. */
+  fingerprint: Schema.optionalKey(Schema.String),
+  /** The tunnel addresses dropped from the link, or that a dry run would drop. */
+  droppedUrls: Schema.Array(Schema.String),
+});
+export type PeerLinkMeshMigration = typeof PeerLinkMeshMigration.Type;
+
+export const PeerLinkMigrateToMeshResult = Schema.Struct({
+  // A newer server's outcome is dropped rather than failing the whole answer.
+  results: ForwardCompatibleArray(PeerLinkMeshMigration),
+});
+export type PeerLinkMigrateToMeshResult = typeof PeerLinkMigrateToMeshResult.Type;
 
 /**
  * A linking environment asks the one it is about to send a pairing code to for proof that it

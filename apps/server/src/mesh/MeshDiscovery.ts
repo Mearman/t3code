@@ -5,6 +5,8 @@ import {
   MeshAnnouncedUrl,
   type PeerLink,
   type PeerLinkError,
+  type PeerLinkMigrateToMeshInput,
+  type PeerLinkMigrateToMeshResult,
   type PeerLinkTrustDiscoveredInput,
 } from "@t3tools/contracts";
 import {
@@ -33,6 +35,7 @@ import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -48,6 +51,7 @@ import {
   writeDiscoveredFile,
 } from "./discoveredEnvironments.ts";
 import * as MeshChannels from "./MeshChannels.ts";
+import { migrateToMesh } from "./meshMigration.ts";
 import * as MeshDiscoveryTransport from "./MeshDiscoveryTransport.ts";
 import * as MeshIdentity from "./MeshIdentity.ts";
 
@@ -58,6 +62,10 @@ export class MeshDiscovery extends Context.Service<
     readonly discovered: Effect.Effect<ReadonlyArray<DiscoveredEnvironment>, PeerLinkError>;
     /** Links a discovered environment with a pairing code from it, at the approved identity. */
     readonly trust: (input: PeerLinkTrustDiscoveredInput) => Effect.Effect<PeerLink, PeerLinkError>;
+    /** Moves tunnel links whose machines are heard onto the mesh channel, once it is verified. */
+    readonly migrate: (
+      input: PeerLinkMigrateToMeshInput,
+    ) => Effect.Effect<PeerLinkMigrateToMeshResult, PeerLinkError>;
   }
 >()("t3/mesh/MeshDiscovery") {}
 
@@ -100,6 +108,7 @@ const make = Effect.gen(function* () {
   const endpoints = yield* DirectEndpoints.DirectEndpoints;
   const links = yield* PeerLinks.PeerLinks;
   const channels = yield* MeshChannels.MeshChannels;
+  const mcp = yield* PeerMcpClient.PeerMcpClient;
   const config = yield* ServerConfig.ServerConfig;
   const self = yield* environment.getEnvironmentId;
   const heard = yield* Ref.make<ReadonlyMap<string, DiscoveredEntry>>(new Map());
@@ -310,6 +319,13 @@ const make = Effect.gen(function* () {
       return yield* trustDiscovered({ active: yield* active, entries: yield* entries }, input, {
         links,
         channels,
+      });
+    }),
+    migrate: Effect.fn("MeshDiscovery.migrateLinks")(function* (input) {
+      return yield* migrateToMesh({ active: yield* active, entries: yield* entries }, input, {
+        links,
+        channels,
+        mcp,
       });
     }),
   });

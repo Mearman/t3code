@@ -129,7 +129,7 @@ export const listedDiscovered = Effect.fn("MeshDiscovery.listed")(function* (
 });
 
 /** The entries heard within the time-to-live before `now`. */
-const presentAt = (entries: ReadonlyArray<DiscoveredEntry>, now: DateTime.Utc) =>
+export const presentAt = (entries: ReadonlyArray<DiscoveredEntry>, now: DateTime.Utc) =>
   entries.filter((entry) =>
     DateTime.isGreaterThan(DateTime.addDuration(entry.lastSeenAt, MESH_DISCOVERED_TTL), now),
   );
@@ -187,6 +187,21 @@ export const toDiscoveredEnvironment = (entry: DiscoveredEntry): DiscoveredEnvir
   lastSeenAt: entry.lastSeenAt,
 });
 
+/** The entry heard as `environmentId` with the identity of `fingerprint`, if any. */
+export const heardWith = (
+  entries: ReadonlyArray<DiscoveredEntry>,
+  environmentId: string,
+  fingerprint: string,
+) =>
+  entries.find((candidate) => {
+    const key = decodeMeshIdentityKey(candidate.identityKey);
+    return (
+      candidate.environmentId === environmentId &&
+      key !== undefined &&
+      meshIdentityFingerprintMatches(key, fingerprint)
+    );
+  });
+
 /**
  * Trusting a discovered environment: refused while discovery is off or for an entry not present
  * at that fingerprint. Otherwise the encrypted channel to that identity opens first, and the link,
@@ -205,14 +220,7 @@ export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
   }
   // Only what is still present: an entry past its time-to-live may name addresses since reused.
   const entries = presentAt(discovery.entries, yield* DateTime.now);
-  const entry = entries.find((candidate) => {
-    const key = decodeMeshIdentityKey(candidate.identityKey);
-    return (
-      candidate.environmentId === input.environmentId &&
-      key !== undefined &&
-      meshIdentityFingerprintMatches(key, input.fingerprint)
-    );
-  });
+  const entry = heardWith(entries, input.environmentId, input.fingerprint);
   if (entry === undefined) {
     return yield* new PeerLinkError({
       reason: "unknown_link",

@@ -65,6 +65,13 @@ describe("RPC authorization scopes", () => {
     );
   });
 
+  it("moves a link onto the mesh only with what linking takes", () => {
+    // Moving a link changes where its token goes, dry run or not.
+    expect(requiredScopeForRpcMethod(WS_METHODS.peerLinksMigrateToMesh)).toBe(
+      requiredScopeForRpcMethod(WS_METHODS.peerLinksLink),
+    );
+  });
+
   it("lets only a session that operates threads approve sending a feedback report", () => {
     // Guest links have no RPC session, and read-only sessions lack this scope.
     expect(requiredScopeForRpcMethod(WS_METHODS.agentFeedbackAnswerRequest)).toBe(

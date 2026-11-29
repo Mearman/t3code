@@ -16,7 +16,12 @@ import {
   McpAppToolInfoInput,
   McpAppUpdateModelContextInput,
 } from "./mcpApps.ts";
-import { DiscoveredEnvironment, PeerLinkTrustDiscoveredInput } from "./meshDiscovery.ts";
+import {
+  DiscoveredEnvironment,
+  PeerLinkMigrateToMeshInput,
+  PeerLinkMigrateToMeshResult,
+  PeerLinkTrustDiscoveredInput,
+} from "./meshDiscovery.ts";
 import {
   PeerLink,
   PeerLinkClientPairingInput,
@@ -629,6 +634,7 @@ export const WS_METHODS = {
   peerLinksPairLink: "peerLinks.pairLink",
   peerLinksDiscovered: "peerLinks.discovered",
   peerLinksTrustDiscovered: "peerLinks.trustDiscovered",
+  peerLinksMigrateToMesh: "peerLinks.migrateToMesh",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1078,6 +1084,13 @@ const WsPeerLinksDiscoveredRpc = Rpc.make(WS_METHODS.peerLinksDiscovered, {
 const WsPeerLinksTrustDiscoveredRpc = Rpc.make(WS_METHODS.peerLinksTrustDiscovered, {
   payload: PeerLinkTrustDiscoveredInput,
   success: PeerLink,
+  error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+/** Moves links made over a tunnel onto the mesh channel, keeping each link's credentials. */
+const WsPeerLinksMigrateToMeshRpc = Rpc.make(WS_METHODS.peerLinksMigrateToMesh, {
+  payload: PeerLinkMigrateToMeshInput,
+  success: PeerLinkMigrateToMeshResult,
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
 });
 
@@ -2611,6 +2624,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksPairLinkRpc,
   WsPeerLinksDiscoveredRpc,
   WsPeerLinksTrustDiscoveredRpc,
+  WsPeerLinksMigrateToMeshRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
   WsServerSearchAcpRegistryRpc,
