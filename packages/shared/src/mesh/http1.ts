@@ -42,7 +42,7 @@ const MeshHttpResponseHead = Schema.Struct({
 });
 
 /**
- * An HTTP/1.1 message could not be built, parsed or exchanged. `head` is set when the parser read a response's status line and fields and refused only the framing they declare (both framings, a repeated or over-bound content-length): the answer is known though its body cannot be read.
+ * An HTTP/1.1 message could not be built, parsed or exchanged. `head` is set when the parser read a final response's status line and fields (any status but an interim 1xx) and then refused that response: the framing its fields declare (both framings, a repeated or over-bound content-length), its body (a malformed or over-bound chunk, a body past the bound) or a stream that ends inside it. The answer is known though its body cannot be read.
  */
 export class MeshHttpError extends Schema.TaggedError<MeshHttpError>()("MeshHttpError", {
   reason: MeshHttpErrorReason,
@@ -333,9 +333,13 @@ interface ParsedHead<Head> {
   readonly upgrade: boolean;
 }
 
+/**
+ * `carry` attaches the final head the parser has read to every refusal that follows it, which the response parser uses for `MeshHttpError.head`; the request parser's refusals carry nothing.
+ */
 function createParser<Head>(
   readHead: (lines: ReadonlyArray<string>) => ParsedHead<Head>,
   maxBodyBytes: number,
+  carry: (error: MeshHttpError, head: Head) => MeshHttpError,
 ): HttpMessageParser<Head> {
   let block = createLineBlock({
     maxBytes: HTTP_MAX_HEAD_BYTES,
@@ -354,6 +358,8 @@ function createParser<Head>(
     | { readonly type: "done" } = { type: "head" };
   let bodyBytes = 0;
   let failed = false;
+  /** The final head read, once there is one: every later refusal is of the message it opens. */
+  let answered: Head | undefined;
 
   const countBody = (length: number) => {
     bodyBytes += length;
@@ -417,6 +423,7 @@ function createParser<Head>(
             if (interim > HTTP_MAX_INTERIM_RESPONSES) throw tooLarge("Too many interim responses.");
             continue;
           }
+          answered = parsed.head;
           events.push({ type: "head", head: parsed.head });
           if (parsed.upgrade) {
             phase = { type: "done" };
@@ -507,7 +514,7 @@ function createParser<Head>(
       return run();
     } catch (error) {
       failed = true;
-      throw error;
+      throw answered !== undefined && isMeshHttpError(error) ? carry(error, answered) : error;
     }
   };
 
@@ -546,7 +553,8 @@ export function createHttpResponseParser(options: {
     HTTP_DEFAULT_MAX_BODY_BYTES,
     "maxBodyBytes",
   );
-  return createParser(([start, ...fieldLines]): ParsedHead<HttpResponseHead> => {
+  const readHead = (lines: ReadonlyArray<string>): ParsedHead<HttpResponseHead> => {
+    const [start, ...fieldLines] = lines;
     if (start === undefined) throw malformed("The message has no start line.");
     const match = RESPONSE_LINE.exec(start);
     if (match === null) throw malformed("The status line is not HTTP/1.x with a status code.");
@@ -555,7 +563,7 @@ export function createHttpResponseParser(options: {
     const headers = fieldLines.map(parseField);
     const head = { version, status, reason: match[3] ?? "", headers } as const;
     const bodiless = status < 200 || options.requestMethod === "HEAD" || hasNoBody(status);
-    // Validated for every response, so a conflicting pair is refused even where it is ignored; a response with no body names the entity's length, which the body bound never limits. A refusal carries the head, which is sound even when its framing is not.
+    // Validated for every response, so a conflicting pair is refused even where it is ignored; a response with no body names the entity's length, which the body bound never limits. A final response's refusal carries the head, which is sound even when its framing is not; an interim one is not the answer, so its refusal carries none.
     let declared: ReturnType<typeof declaredFraming>;
     try {
       declared = declaredFraming(
@@ -564,8 +572,8 @@ export function createHttpResponseParser(options: {
         bodiless ? Number.POSITIVE_INFINITY : maxBodyBytes,
       );
     } catch (error) {
-      if (!isMeshHttpError(error)) throw error;
-      throw new MeshHttpError({ reason: error.reason, detail: error.detail, head });
+      if (!isMeshHttpError(error) || (status < 200 && status !== 101)) throw error;
+      throw withHead(error, head);
     }
     if (status === 101) {
       if (!options.upgradeRequested) throw malformed("A 101 answered a request with no upgrade.");
@@ -574,7 +582,12 @@ export function createHttpResponseParser(options: {
     if (status < 200) return { head, framing: { type: "none" }, interim: true, upgrade: false };
     const framing: Framing = bodiless ? { type: "none" } : (declared ?? { type: "close" });
     return { head, framing, interim: false, upgrade: false };
-  }, maxBodyBytes);
+  };
+  return createParser(readHead, maxBodyBytes, withHead);
+}
+
+function withHead(error: MeshHttpError, head: HttpResponseHead): MeshHttpError {
+  return new MeshHttpError({ reason: error.reason, detail: error.detail, head });
 }
 
 /**
@@ -588,7 +601,8 @@ export function createHttpRequestParser(options: {
     HTTP_DEFAULT_MAX_BODY_BYTES,
     "maxBodyBytes",
   );
-  return createParser(([start, ...fieldLines]): ParsedHead<HttpRequestHead> => {
+  const readHead = (lines: ReadonlyArray<string>): ParsedHead<HttpRequestHead> => {
+    const [start, ...fieldLines] = lines;
     if (start === undefined) throw malformed("The message has no start line.");
     const match = REQUEST_LINE.exec(start);
     const method = match?.[1];
@@ -605,5 +619,6 @@ export function createHttpRequestParser(options: {
     }
     const framing = declaredFraming(headers, version, maxBodyBytes) ?? { type: "none" };
     return { head: { version, method, target, headers }, framing, interim: false, upgrade: false };
-  }, maxBodyBytes);
+  };
+  return createParser(readHead, maxBodyBytes, (error) => error);
 }

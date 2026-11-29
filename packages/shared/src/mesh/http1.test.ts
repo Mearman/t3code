@@ -115,6 +115,90 @@ const response = (options: { readonly method?: string; readonly upgrade?: boolea
   });
 const request = () => createHttpRequestParser({});
 
+/** The status of the head a response parser's refusal of `input` carries, whole and at every split; all must agree. */
+function refusedHeadStatus(input: Uint8Array, eof = false) {
+  const statusOf = (cuts: ReadonlyArray<number>) => {
+    try {
+      feed(response(), input, cuts, eof);
+    } catch (error) {
+      return isMeshHttpError(error) ? (error.head?.status ?? "no head") : error;
+    }
+    return "no error";
+  };
+  const whole = statusOf([]);
+  for (let cut = 0; cut <= input.length; cut += 1) expect(statusOf([cut])).toEqual(whole);
+  return whole;
+}
+
+describe("the head a response parser's refusal carries", () => {
+  it.each([
+    [
+      "both framings",
+      "HTTP/1.1 503 Busy\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+      false,
+    ],
+    [
+      "a chunk size that is not hex",
+      "HTTP/1.1 503 Busy\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+      false,
+    ],
+    [
+      "a chunk size past the body bound",
+      "HTTP/1.1 503 Busy\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffff\r\n",
+      false,
+    ],
+    [
+      "a bare LF after a chunk's data",
+      "HTTP/1.1 503 Busy\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n",
+      false,
+    ],
+    [
+      "a stream that ends inside the body",
+      "HTTP/1.1 503 Busy\r\nContent-Length: 5\r\n\r\nab",
+      true,
+    ],
+  ])("carries a final response's head on %s", (_name, input, eof) => {
+    expect(refusedHeadStatus(bytes(input), eof)).toBe(503);
+  });
+
+  it.each([
+    [
+      "a 100 with both framings",
+      "HTTP/1.1 100 Continue\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ],
+    [
+      "a 103 with a repeated content-length",
+      "HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+    ],
+    ["a malformed field", "HTTP/1.1 503 Busy\r\nBad Field: x\r\n\r\n"],
+  ])("carries no head on %s, which is not a final response the parser read", (_name, input) => {
+    expect(refusedHeadStatus(bytes(input))).toBe("no head");
+  });
+
+  it("carries a 101's head when its framing is refused, as the final response the parser read", () => {
+    const input = bytes(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    const statusOf = (cuts: ReadonlyArray<number>) => {
+      try {
+        feed(response({ upgrade: true }), input, cuts, false);
+      } catch (error) {
+        return isMeshHttpError(error) ? (error.head?.status ?? "no head") : error;
+      }
+      return "no error";
+    };
+    for (let cut = 0; cut <= input.length; cut += 1) expect(statusOf([cut])).toBe(101);
+  });
+
+  it("carries no head for a refusal of the response after an interim one", () => {
+    expect(
+      refusedHeadStatus(
+        bytes("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 Busy\r\nBad Field: x\r\n\r\n"),
+      ),
+    ).toBe("no head");
+  });
+});
+
 describe("building HTTP/1.1 requests", () => {
   it("writes the method, target, Host, the caller's headers and the framing header", () => {
     const head = buildHttpRequestHead({
