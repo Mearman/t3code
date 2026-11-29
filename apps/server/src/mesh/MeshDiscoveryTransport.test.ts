@@ -16,7 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import type { LinuxBridges } from "../startupAccess.ts";
+import { type LinuxBridges, NO_LINUX_BRIDGES, realInterfaceGroups } from "../startupAccess.ts";
 
 import {
   acceptsDiscoverySource,
@@ -60,13 +60,15 @@ describe("discovery source filter", () => {
 
 /**
  * Options for a transport on real sockets. The kernel picks each receiver's port as it binds, since
- * a port chosen beforehand can be taken before then, and `port` says which it picked.
+ * a port chosen beforehand can be taken before then, and `port` says which it picked. Bridge facts
+ * are left out so the transport reads the interfaces these tests chose, whatever sysfs says.
  */
 const realSockets = () => {
   const receivers = new Map<NodeDgram.SocketType, NodeDgram.Socket>();
   return {
     options: {
       port: 0,
+      readBridges: () => Effect.succeed(NO_LINUX_BRIDGES),
       createSocket: (socketOptions: NodeDgram.SocketOptions) => {
         const socket = NodeDgram.createSocket(socketOptions);
         if (socketOptions.reuseAddr === true) receivers.set(socketOptions.type, socket);
@@ -82,18 +84,28 @@ const realSockets = () => {
 };
 
 const sendFrom = (address: string, to: string, port: number, text: string) =>
-  Effect.callback<void>((resume) => {
-    const socket = NodeDgram.createSocket("udp4");
-    socket.bind({ address, port: 0 }, () => {
-      socket.send(Buffer.from(text), port, to, () => socket.close(() => resume(Effect.void)));
-    });
+  Effect.callback<void, Error>((resume) => {
+    const socket = NodeDgram.createSocket(address.includes(":") ? "udp6" : "udp4");
+    const done = (error: Error | null) =>
+      socket.close(() => resume(error === null ? Effect.void : Effect.fail(error)));
+    socket.once("error", done);
+    socket.bind({ address, port: 0 }, () => socket.send(Buffer.from(text), port, to, done));
   });
 
-/** This machine's first IPv4 address on a real network, as the test host has one. */
+/** This machine's first IPv4 address the transport reads from, as the test host has one. */
 const hostInterface = () => {
-  for (const [name, entries = []] of Object.entries(NodeOS.networkInterfaces())) {
-    const found = entries.find((entry) => entry.family === "IPv4" && !entry.internal);
-    if (found !== undefined) return { name, entry: found };
+  // A tunnel does not loop a datagram to its own address back, so none is chosen.
+  for (const { name, entries, tunnel } of realInterfaceGroups(
+    NodeOS.networkInterfaces(),
+    "linux",
+  )) {
+    const found = entries.find(
+      (entry) =>
+        entry.family === "IPv4" &&
+        !entry.internal &&
+        acceptsDiscoverySource(entry.address, [entry]),
+    );
+    if (!tunnel && found !== undefined) return { name, entry: found };
   }
   throw new Error("The test host has no IPv4 interface on a real network.");
 };
@@ -1444,27 +1456,51 @@ describe("UDP discovery transport over IPv6", () => {
   const host = ipv6Host();
   // Skipped, visibly, where this host has no IPv6 link the transport would use.
   it.live.skipIf(host === undefined)(
-    "hears a link-local datagram sent to the group, in the zone it arrived in",
+    "joins the group on a real socket, and reads a link-local datagram in the zone it arrived in",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
           if (host === undefined) return yield* Effect.die("unreachable: skipped without a host");
           const platform = yield* HostProcess.Platform;
           const scope = scopedAddress(host, platform);
+          const marker = hostInterface();
+          const listed: Interfaces = Object.fromEntries(
+            Object.entries(NodeOS.networkInterfaces()).filter(
+              ([name]) => name === host.name || name === marker.name,
+            ),
+          );
           const sockets = realSockets();
-          const { received } = yield* openWith(sockets.options);
-          const port = sockets.port("udp6");
-          yield* Effect.callback<void, Error>((resume) => {
-            const socket = NodeDgram.createSocket({ type: "udp6", ipv6Only: true });
-            socket.once("error", (error) => resume(Effect.fail(error)));
-            socket.bind({ address: scope, port: 0 }, () => {
-              socket.setMulticastInterface(scope);
-              socket.setMulticastLoopback(true);
-              socket.send(Buffer.from("over v6"), port, "ff02::5433", (error) =>
-                socket.close(() => resume(error === null ? Effect.void : Effect.fail(error))),
-              );
-            });
+          const joins: Array<string> = [];
+          const loopbackRead = yield* Deferred.make<void>();
+          const { received } = yield* openWith({
+            ...sockets.options,
+            networkInterfaces: () => listed,
+            createSocket: (socketOptions) => {
+              const socket = sockets.options.createSocket(socketOptions);
+              socket.on("message", (_message, remote) => {
+                if (remote.address === "::1") Deferred.doneUnsafe(loopbackRead, Effect.void);
+              });
+              const add = socket.addMembership.bind(socket);
+              socket.addMembership = (group, address) => {
+                add(group, address);
+                joins.push(`${group} ${address}`);
+              };
+              return socket;
+            },
           });
+          expect(joins).toContain(`${GROUP6} ${scope}`);
+          // To the interface's own address, not the group: delivery of a group datagram is the host's policy, which macOS local network privacy and a firewall that denies inbound both refuse.
+          yield* sendFrom(scope, scope, sockets.port("udp6"), "over v6");
+          // One socket reads in order, so once this loopback datagram is read the one above has been too, or was never delivered. The transport drops it for its source.
+          yield* sendFrom("::1", "::1", sockets.port("udp6"), "after it");
+          yield* Deferred.await(loopbackRead);
+          // Queued behind the datagram under test, so it comes out first only if that one was dropped.
+          yield* sendFrom(
+            marker.entry.address,
+            marker.entry.address,
+            sockets.port("udp4"),
+            "marker",
+          );
           expect(yield* Queue.take(received)).toEqual({ text: "over v6", source: scope });
         }),
       ),
