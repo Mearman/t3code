@@ -1279,7 +1279,9 @@ it.effect("a request waiting for a stream on a channel that drains is sent on a 
       yield* TestClock.adjust(m.anonymous.lifetime);
       yield* Effect.promise(() => notice);
       expect(yield* Effect.promise(() => waiting)).toBe(200);
-      expect(m.tap.clients).toHaveLength(2);
+      // The drained channel, its streams still held, and the fresh one; route measuring's own
+      // channels close once their handshake is timed.
+      expect(openClients(m.tap)).toHaveLength(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
