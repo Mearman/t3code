@@ -27,24 +27,25 @@ so a signature for one never verifies as another.
   own sockets, so a network with no IPv4 is discovered over IPv6 and the reverse. IPv6 is joined
   once per interface by scope (the interface name, or its index on Windows, where the socket layer
   reads a name as scope zero) and sent from that interface's link-local address, never one per
-  address, since several senders on one link would each replace the last announcement heard; IPv4
-  has one sender per subnet of an interface, from an address in it, because a peer reads an
+  address, since several IPv6 senders on one link would each replace the last announcement heard;
+  IPv4 has one sender per subnet of an interface, from an address in it, because a peer reads an
   announcement only from a source on its own subnet. A tunnel is any interface with no hardware
   address or a tunnel name (`utun`, `tun`, `tailscale`, `wg` and the like), on every platform. Every
   tunnel carries an IPv6 link-local address that names no network, so IPv6 on it takes no sender,
   join or source zone. Its IPv4 addresses are kept: one is configured on purpose, and a tailnet is
   one more set of addresses. VPNs that present a virtual Ethernet adapter with a hardware address
-  and a generic name (Windows TAP, AnyConnect, GlobalProtect) are not recognised, and ZeroTier is a
-  real multicast network. On start it first sends a query, which others answer (at most once per
-  spacing) so it fills its list without waiting an interval. Group memberships are tracked in a
-  ledger, because a leave by an address that no longer resolves can take another interface's
-  membership (the kernel reads the zone as scope zero for IPv6 on Linux, and matches the group on a
-  null interface for IPv4 on macOS). After any leave every membership still wanted is rejoined, a
-  join the interface already holds counts as joined, and a missing one is retried at the next poll.
-  On Windows the join, send and leave by interface index follow libuv's parsing of the zone
-  (`src/win/util.c` copies a hardware address only when its length is 6, so Wintun and Teredo read
-  as all zeros, which is why the no-address rule is also applied there); they have not been run on a
-  Windows host.
+  and a generic name (Windows TAP, AnyConnect, GlobalProtect) are not recognised, and ZeroTier
+  (`zt*`) is skipped by name, which is only right on Linux: macOS names it `feth*` and Windows
+  "ZeroTier One", where it is treated as a LAN. On start it first sends a query, which others answer
+  (at most once per spacing) so it fills its list without waiting an interval. Group memberships are
+  tracked in a ledger, because a leave by an address that no longer resolves can take another
+  interface's membership (libuv's `if_nametoindex` returns 0 for it, so Linux reads the zone as
+  scope zero for IPv6, and macOS matches the group on a null interface for IPv4). After any leave
+  every membership still wanted is rejoined, a join the interface already holds counts as joined,
+  and a missing one is retried at the next poll. On Windows the join, send and leave by interface
+  index follow libuv's parsing of the zone (`src/win/util.c` copies a hardware address only when its
+  length is 6, so Wintun and Teredo read as all zeros, which is why the no-address rule is also
+  applied there); they have not been run on a Windows host.
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
@@ -86,17 +87,24 @@ so a signature for one never verifies as another.
 - **Announced IPv6 addresses.** The addresses announced are those the server's direct endpoints
   list. For IPv6 those are the unique-local addresses (`fc00::/7`) an interface holds, listed when
   the server is bound to `::` or to that address in any spelling, since an IPv4 wildcard socket
-  takes no IPv6 connection. The service default binds `::` where the host has IPv6 on a network and
-  `0.0.0.0` otherwise, and its private-network gate serves IPv6 loopback and unique-local peers as
-  well as private IPv4 ones, so an IPv6-only network is discovered and linked without an explicit
-  host. Global addresses are never listed, as public IPv4 ones are not: the credential travels over
-  plain http. A network with only global IPv6 addresses is therefore heard and listed but announces
-  no address. Tunnel, container, bridge-port, isolated-bridge and peer-to-peer interfaces contribute
-  no IPv6 address; an explicit tailnet IPv6 bind is still a direct endpoint but is held by a tunnel,
-  so discovery never announces it. On Linux the kernel's flags (`/proc/net/if_inet6`) exclude
-  temporary, deprecated and tentative addresses, so the stable one is listed. Node's data does not
-  say so on macOS or Windows, so there a held temporary address can be listed until the interface
-  drops it. A presence is link-scoped (hop limit 1, `ff02`) and already carries the stable
+  takes no IPv6 connection. The service default binds `::` only when a real, non-tunnel interface
+  holds a stable unique-local address at start, and `0.0.0.0` otherwise (a `::` listener completes
+  TCP handshakes with any routable IPv6 peer before the gate closes them, so a host with only
+  link-local or global addresses keeps the IPv4 listener; a unique-local address that arrives later
+  needs a restart), and its private-network gate serves IPv6 loopback and unique-local peers as well
+  as private IPv4 ones, so an IPv6-only network is discovered and linked without an explicit host.
+  Global addresses are never listed, as public IPv4 ones are not: the credential travels over plain
+  http. A network with only global IPv6 addresses is therefore heard and listed but announces no
+  address. Tunnel, container, bridge-port, isolated-bridge and peer-to-peer interfaces contribute no
+  IPv6 address; an explicit tailnet IPv6 bind is still a direct endpoint but is held by a tunnel, so
+  discovery never announces it. An explicit IPv4 bind is listed as asked, even on an isolated
+  bridge, while an explicit unique-local IPv6 bind needs an eligible interface to hold it. A service
+  on `::` keeps `http://127.0.0.1` as its local origin, so saved browser state is unaffected; an
+  explicit `::` bind still uses `http://[::1]`. The IPv6-only pairing address is the first stable
+  unique-local address of a non-tunnel interface. On Linux the kernel's flags (`/proc/net/if_inet6`)
+  exclude temporary, deprecated and tentative addresses, so the stable one is listed. Node's data
+  does not say so on macOS or Windows, so there a held temporary address can be listed until the
+  interface drops it. A presence is link-scoped (hop limit 1, `ff02`) and already carries the stable
   environment id and key, so a temporary address adds no stable identifier. Tailscale's IPv6 range
   is tagged tailnet only on a tunnel interface, since any host on a link can advertise that range.
   VPNs that present a normal-looking adapter, and overlay or container networks whose names are not
