@@ -62,7 +62,7 @@ anything.
 - [16 · Performance regression checks](./internals/16_performance-regressions.md)
 - [17 · Scripts](./internals/17_scripts.md)
 - [18 · Mesh: discovery, trust and routes](./internals/18_mesh.md)
-- [19 · Mesh clients](./internals/19_mesh_clients.md)
+- [19 · Mesh clients](./internals/19_mesh-clients.md)
 
 ### Runbooks
 
