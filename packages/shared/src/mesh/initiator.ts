@@ -296,13 +296,17 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       phase = { step: "open", channel };
       const { hello } = options;
       if (hello !== undefined) {
-        let taken = false;
+        // Taken only by the one taken byte, alone in the stream's only data frame.
+        const frames: Array<Uint8Array> = [];
         channel.end(
           channel.open("control", hello.statement(established.transport.handshakeHash), {
             data: (bytes) => {
-              taken = bytes.length === 1 && bytes[0] === TAKEN;
+              frames.push(bytes);
             },
-            end: () => callHook(() => hello.answered(taken)),
+            end: () =>
+              callHook(() =>
+                hello.answered(frames.length === 1 && frames[0]?.length === 1 && frames[0][0] === TAKEN),
+              ),
             reset: () => callHook(() => hello.answered(false)),
             credit: () => {},
           }),
