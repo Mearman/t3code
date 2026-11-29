@@ -361,8 +361,23 @@ unless the owner enables them ([#67](https://github.com/Mearman/t3code/issues/67
 
 ## Migration from tunnel links
 
-Links made with a pairing code over an ssh tunnel to loopback keep working throughout. A fleet moves
-by trusting each discovered machine at its fingerprint while the tunnel link stands, letting the
-link gain the mesh route beside its loopback URL, checking a thread over it, then dropping the
-tunnel URL and the tunnel. After that, provisioning only starts the server with linked environments
-on and approves fingerprints ([#70](https://github.com/Mearman/t3code/issues/70)).
+Links made with a pairing code over an ssh tunnel to loopback keep working throughout.
+`t3 environment migrate` (and `peerLinks.migrateToMesh`, which takes what linking takes) moves
+one link or all of them, and is safe to run again.
+
+- **Same credentials.** A link session's token is not bound to the origin it was issued at, so
+  the link keeps its token, access and dates and only its addresses change. No pairing code is
+  needed, and none is sent.
+- **Which identity.** The link's stored key, or else the key its machine proves over the tunnel
+  now. The tunnel is this machine's trusted route to it, so that proof binds the key to the linked
+  machine. The machine must be heard with that key; heard with another, nothing is sent.
+- **Verified first.** With the tunnel link untouched, the channel opens to that identity, the
+  machine answers and proves it inside the channel, and a thread read with the link's own token
+  succeeds there. Only then does one transaction replace the loopback addresses with the mesh
+  origin and store the key and the heard addresses. Any failure, or a link changed meanwhile,
+  leaves the link as it was. A dry run stops before the channel.
+- **Outside T3.** The ssh tunnel itself is left running for whatever started it to stop.
+- **Known limit.** Migration and trust need the machine to be heard, and discovery does not cross
+  routed networks, so machines that share only a tailnet keep their links, and `peerOrigin` keeps
+  accepting plain http to a tailnet address until they can link through the channel without being
+  heard ([#89](https://github.com/Mearman/t3code/issues/89)).

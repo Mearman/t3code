@@ -60,6 +60,9 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
    the relay, socket URLs (outside short-lived tickets), the access read model,
    or error messages. A token sent to an address that has not answered as the
    expected environment, or a token paired over HTTPS sent over plain HTTP.
+   Moving a tunnel link onto the mesh sends its token only inside the channel
+   to the identity the link stored or its machine proved over the tunnel, and
+   no pairing code at all; anything else is this finding.
 7. **Impersonation and egress.** Another process or the relay impersonating an
    environment; endpoint discovery, previews, or webhooks used to reach
    arbitrary hosts (SSRF).
