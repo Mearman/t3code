@@ -9,16 +9,12 @@ import {
   PeerLinkError,
   printableText,
 } from "@t3tools/contracts";
+import { MESH_MAX_STREAMS, type MeshChannel } from "@t3tools/shared/mesh/channel";
 import {
-  createMeshChannel,
-  createMeshRecordReader,
-  MESH_FEATURE_KEEPALIVE,
-  MESH_MAX_STREAMS,
-  type MeshChannel,
-  type MeshHandshake,
-  startMeshInitiator,
-} from "@t3tools/shared/mesh/channel";
-import { MESH_KEEPALIVE_INTERVAL_MS } from "@t3tools/shared/mesh/keepalive";
+  isMeshInitiatorError,
+  type MeshInitiatorFailure,
+  openMeshInitiator,
+} from "@t3tools/shared/mesh/initiator";
 import {
   decodeMeshIdentityKey,
   meshIdentityFingerprint,
@@ -37,6 +33,7 @@ import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
+import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
@@ -120,7 +117,17 @@ export interface MeshRouteFailure {
   readonly url: string;
 }
 
-const decoder = new TextDecoder();
+// An impostor and a certificate past its date both mean this identity was not reached.
+const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFailure => {
+  switch (failure) {
+    case "identity_refused":
+    case "certificate_expired":
+      return "identity_refused";
+    case "closed":
+    case "random_failed":
+      return "unreachable";
+  }
+};
 
 /** Opens the channel at one address, or fails with why not. Nothing but the handshake is sent. */
 const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHooks) =>
@@ -159,87 +166,32 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       );
     });
     request.on("upgrade", (_response, socket, head) => {
+      // Bounds the handshake too; an open channel may then sit idle.
       socket.setTimeout(Duration.toMillis(MESH_DIAL_TIMEOUT), () => {
         socket.destroy();
         fail("unreachable");
       });
-      const split = createMeshRecordReader();
-      let finish: ((second: Uint8Array) => MeshHandshake) | undefined;
-      let channel: MeshChannel | undefined;
-      let stopKeepalive: (() => void) | undefined;
-      const onRecord = (record: Uint8Array) => {
-        if (channel !== undefined) {
-          channel.receive(record);
-          return;
-        }
-        if (finish === undefined) {
-          const started = startMeshInitiator({
-            certificateRecord: record,
-            identityPublicKey: route.identityPublicKey,
-            environmentId: route.environmentId,
-            nowSeconds,
-          });
-          if (!started.ok) {
-            socket.destroy();
-            return fail("identity_refused");
-          }
-          finish = started.finish;
-          socket.write(started.first);
-          return;
-        }
-        let handshake: MeshHandshake;
-        try {
-          handshake = finish(record);
-          channel = createMeshChannel({
-            transport: handshake.transport,
-            role: "initiator",
-            features: handshake.features,
-            // Unbounded, unlike the responder's outbox: stream data waits on the peer's credit, a
-            // PING here closes the channel, and the only other replies the peer can provoke are
-            // refusals of its OPENs, capped at MESH_MAX_REFUSED_STREAMS before the channel closes.
-            write: (bytes) => {
-              socket.write(bytes);
-            },
-            onMissed: () => hooks.onMissed(url),
-            // The responder opens no streams of its own but these notices, all refused once read.
-            accept: (_streamId, kind, head) => {
-              if (kind !== "control") return undefined;
-              const notice = decoder.decode(head);
-              if (notice === "drain") hooks.onDrain();
-              else if (notice.startsWith("ticket ")) hooks.onTicket(notice.slice("ticket ".length));
-              return undefined;
-            },
-            onClose: () => {
-              stopKeepalive?.();
-              socket.destroy();
-              if (channel !== undefined) hooks.onClosed(channel);
-            },
-          });
-        } catch {
-          // Only the holder of the certified static key can answer the first message.
-          socket.destroy();
-          return fail("identity_refused");
-        }
-        settled = true;
-        socket.setTimeout(0);
-        // A route that stops carrying bytes never closes the socket, so silence is noticed here,
-        // and only when the responder offered keepalives: an earlier build would refuse a PING.
-        const live = channel;
-        if ((handshake.features & MESH_FEATURE_KEEPALIVE) !== 0) {
-          stopKeepalive = hooks.every(MESH_KEEPALIVE_INTERVAL_MS, () => live.keepaliveTick());
-        }
-        resolve({ channel });
-      };
-      const onBytes = (chunk: Uint8Array) => {
-        for (const record of split.push(chunk)) onRecord(record);
-      };
-      socket.on("data", onBytes);
       socket.on("error", () => {});
-      socket.on("close", () => {
-        channel?.close();
-        fail("unreachable");
-      });
-      if (head.length > 0) onBytes(head);
+      openMeshInitiator({
+        transport: meshSocketTransport(socket, head),
+        identityPublicKey: route.identityPublicKey,
+        environmentId: route.environmentId,
+        nowSeconds,
+        crypto: nodeMeshCrypto,
+        every: hooks.every,
+        onDrain: hooks.onDrain,
+        onTicket: hooks.onTicket,
+        onMissed: () => hooks.onMissed(url),
+        onClose: (channel) => hooks.onClosed(channel),
+      }).then(
+        (channel) => {
+          settled = true;
+          socket.setTimeout(0);
+          resolve({ channel });
+        },
+        (error: unknown) =>
+          fail(isMeshInitiatorError(error) ? initiatorFailure(error.failure) : "unreachable"),
+      );
     });
     request.end();
   });
