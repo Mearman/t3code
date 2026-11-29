@@ -58,14 +58,28 @@ describe("discovery source filter", () => {
   });
 });
 
-/** A free UDP port on this machine. */
-const freePort = Effect.callback<number>((resume) => {
-  const socket = NodeDgram.createSocket("udp4");
-  socket.bind(0, "127.0.0.1", () => {
-    const { port } = socket.address();
-    socket.close(() => resume(Effect.succeed(port)));
-  });
-});
+/**
+ * Options for a transport on real sockets. The kernel picks each receiver's port as it binds, since
+ * a port chosen beforehand can be taken before then, and `port` says which it picked.
+ */
+const realSockets = () => {
+  const receivers = new Map<NodeDgram.SocketType, NodeDgram.Socket>();
+  return {
+    options: {
+      port: 0,
+      createSocket: (socketOptions: NodeDgram.SocketOptions) => {
+        const socket = NodeDgram.createSocket(socketOptions);
+        if (socketOptions.reuseAddr === true) receivers.set(socketOptions.type, socket);
+        return socket;
+      },
+    },
+    port: (type: NodeDgram.SocketType) => {
+      const receiver = receivers.get(type);
+      if (receiver === undefined) throw new Error(`The transport opened no ${type} receiver.`);
+      return receiver.address().port;
+    },
+  };
+};
 
 const sendFrom = (address: string, to: string, port: number, text: string) =>
   Effect.callback<void>((resume) => {
@@ -104,10 +118,11 @@ describe("UDP discovery transport", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const host = hostInterface();
-        const port = yield* freePort;
+        const sockets = realSockets();
         // Only the real interface is listed, so loopback is not one of this machine's networks.
         const only: Interfaces = { [host.name]: [host.entry] };
-        const { received } = yield* openWith({ port, networkInterfaces: () => only });
+        const { received } = yield* openWith({ ...sockets.options, networkInterfaces: () => only });
+        const port = sockets.port("udp4");
         yield* sendFrom("127.0.0.1", "127.0.0.1", port, "from loopback");
         yield* sendFrom(host.entry.address, host.entry.address, port, "from the network");
         expect(yield* Queue.take(received)).toEqual({
@@ -122,13 +137,13 @@ describe("UDP discovery transport", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const host = hostInterface();
-        const port = yield* freePort;
+        const { options } = realSockets();
         const ttls: Array<number> = [];
         yield* openWith({
-          port,
+          ...options,
           networkInterfaces: () => ({ [host.name]: [host.entry] }),
           createSocket: (socketOptions) => {
-            const socket = NodeDgram.createSocket(socketOptions);
+            const socket = options.createSocket(socketOptions);
             const setTtl = socket.setMulticastTTL.bind(socket);
             socket.setMulticastTTL = (ttl) => {
               ttls.push(ttl);
@@ -146,7 +161,7 @@ describe("UDP discovery transport", () => {
   it.live("does not report a network change on every poll for an interface it cannot join", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const port = yield* freePort;
+        const { options } = realSockets();
         const polled = yield* Deferred.make<void>();
         let polls = 0;
         // An address no interface here has: joining the group on it fails.
@@ -164,11 +179,11 @@ describe("UDP discovery transport", () => {
         };
         let senderSockets = 0;
         const { changes } = yield* openWith({
-          port,
+          ...options,
           pollInterval: "10 millis",
           createSocket: (socketOptions) => {
             if (socketOptions.reuseAddr !== true) senderSockets += 1;
-            return NodeDgram.createSocket(socketOptions);
+            return options.createSocket(socketOptions);
           },
           networkInterfaces: () => {
             polls += 1;
@@ -202,7 +217,7 @@ describe("UDP discovery transport", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const host = hostInterface();
-        const port = yield* freePort;
+        const sockets = realSockets();
         const holding = yield* Deferred.make<void>();
         const gate = yield* Deferred.make<void>();
         const done = yield* Deferred.make<void>();
@@ -211,7 +226,7 @@ describe("UDP discovery transport", () => {
         const transport = yield* MeshDiscoveryTransport.pipe(
           Effect.provide(
             udpLayer({
-              port,
+              ...sockets.options,
               receiveBuffer,
               networkInterfaces: () => ({ [host.name]: [host.entry] }),
             }),
@@ -230,6 +245,7 @@ describe("UDP discovery transport", () => {
             }),
           onNetworkChange: Effect.void,
         });
+        const port = sockets.port("udp4");
         yield* sendFrom(host.entry.address, host.entry.address, port, "hold");
         // The handler is busy now, so what follows waits in the inbox of four.
         yield* Deferred.await(holding);
@@ -250,21 +266,29 @@ describe("UDP discovery transport", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const host = hostInterface();
-        const port = yield* freePort;
+        const { options } = realSockets();
         const calls: Array<string> = [];
         let present = true;
         let netmask = host.entry.netmask;
-        const changed = yield* Queue.unbounded<void>();
+        const reads = yield* Queue.unbounded<void>();
+        // The read after the next one starts only when the next one's whole sync has ended.
+        const synced = Queue.clear(reads).pipe(
+          Effect.andThen(Queue.take(reads)),
+          Effect.andThen(Queue.take(reads)),
+        );
+        const changes = yield* Ref.make(0);
         const vias: Array<string> = [];
         const transport = yield* MeshDiscoveryTransport.pipe(
           Effect.provide(
             udpLayer({
-              port,
+              ...options,
               pollInterval: "10 millis",
-              networkInterfaces: () =>
-                present ? { [host.name]: [{ ...host.entry, netmask }] } : {},
+              networkInterfaces: () => {
+                Queue.offerUnsafe(reads, undefined);
+                return present ? { [host.name]: [{ ...host.entry, netmask }] } : {};
+              },
               createSocket: (socketOptions) => {
-                const socket = NodeDgram.createSocket(socketOptions);
+                const socket = options.createSocket(socketOptions);
                 const role = socketOptions.reuseAddr === true ? "receiver" : "sender";
                 const add = socket.addMembership.bind(socket);
                 const drop = socket.dropMembership.bind(socket);
@@ -286,35 +310,39 @@ describe("UDP discovery transport", () => {
             }),
           ),
         );
+        // Opening runs the first sync before it returns.
         const session = yield* transport.open({
           onDatagram: () => Effect.void,
-          onNetworkChange: Queue.offer(changed, undefined).pipe(Effect.asVoid),
+          onNetworkChange: Ref.update(changes, (count) => count + 1),
         });
         const via = session.broadcast((interfaceVia) => {
           vias.push(interfaceVia.netmask);
           return undefined;
         });
-        yield* Queue.take(changed);
         expect(calls).toEqual([`join ${host.entry.address}`]);
+        expect(yield* Ref.get(changes)).toBe(1);
 
         present = false;
-        yield* Queue.take(changed);
+        yield* synced;
         expect(calls).toEqual([
           `join ${host.entry.address}`,
           `leave ${host.entry.address}`,
           "close sender",
         ]);
+        expect(yield* Ref.get(changes)).toBe(2);
 
         // Back with another netmask: announcements follow the new subnet.
         netmask = "255.255.255.255";
         present = true;
-        yield* Queue.take(changed);
+        yield* synced;
+        expect(yield* Ref.get(changes)).toBe(3);
         yield* via;
         expect(vias).toEqual(["255.255.255.255"]);
 
         // The same address with a new netmask, never absent: the sender is replaced.
         netmask = "255.255.0.0";
-        yield* Queue.take(changed);
+        yield* synced;
+        expect(yield* Ref.get(changes)).toBe(4);
         yield* via;
         expect(vias).toEqual(["255.255.255.255", "255.255.0.0"]);
       }),
@@ -1422,9 +1450,10 @@ describe("UDP discovery transport over IPv6", () => {
         Effect.gen(function* () {
           if (host === undefined) return yield* Effect.die("unreachable: skipped without a host");
           const platform = yield* HostProcess.Platform;
-          const port = yield* freePort;
           const scope = scopedAddress(host, platform);
-          const { received } = yield* openWith({ port });
+          const sockets = realSockets();
+          const { received } = yield* openWith(sockets.options);
+          const port = sockets.port("udp6");
           yield* Effect.callback<void, Error>((resume) => {
             const socket = NodeDgram.createSocket({ type: "udp6", ipv6Only: true });
             socket.once("error", (error) => resume(Effect.fail(error)));
