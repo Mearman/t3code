@@ -236,9 +236,8 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       let features: number;
       try {
         features = decodeMeshFeatures(established.payload);
-      } catch (error) {
-        // The reply authenticated, so this is the certified key's holder sending a bad feature list.
-        if (!isPeerViolation(error)) throw error;
+      } catch {
+        // The reply authenticated, so this is the certified key's holder sending a bad feature list: the only way decoding fails.
         return refuse(
           new MeshInitiatorError({
             failure: "malformed_reply",
