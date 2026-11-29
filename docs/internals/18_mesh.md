@@ -296,8 +296,9 @@ pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/me
   session there; the target holds all of B's callers to B's own share and each named caller to a
   smaller share within it, so one caller cannot take the slots of the others behind B. A name is
   only B's word, so this holds for an honest relay: a session naming callers of its own gains no
-  slots by it. A source is a link session, since a relay knows a linked machine by nothing more
-  stable (a channel's initiator is anonymous until it proves a hello); relinking does not revoke
+  slots by it. A source is a link session, since nothing B has verified ties a session to a machine (a
+  session records only the label and client details the linking side sent, and a channel's
+  initiator is anonymous until it proves a hello); relinking does not revoke
   the old session at B, so a machine that keeps its old tokens holds one allowance per session,
   bounded by the pairing codes B's owner issues and by B's total cap. Keying on the caller rather
   than the session is [#101](https://github.com/Mearman/t3code/issues/101). The target ends a relayed channel when B's session there ends, and counts it as a
