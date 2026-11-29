@@ -89,7 +89,10 @@ const bytesOf = (data: RawData): Uint8Array =>
       ? new Uint8Array(data)
       : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 
-const pipeOf = (socket: WebSocket): MeshRecordPipe => {
+/**
+ * The record pipe over an open WebSocket. Records waiting to be read past the high-water mark pause the socket, and reading them back under it resumes it, so a channel that reads slowly holds a bounded number of inbound bytes.
+ */
+export const meshWebSocketRecordPipe = (socket: WebSocket): MeshRecordPipe => {
   const split = createMeshRecordReader();
   const ready: Array<Uint8Array> = [];
   let readyBytes = 0;
@@ -168,7 +171,7 @@ export const acceptMeshWebSocket = (request: NodeHttp.IncomingMessage, socket: N
     socket.once("close", refused);
     server.handleUpgrade(request, socket, NO_HEAD, (upgraded) => {
       socket.off("close", refused);
-      resume(Effect.succeed(pipeOf(upgraded)));
+      resume(Effect.succeed(meshWebSocketRecordPipe(upgraded)));
     });
   });
 

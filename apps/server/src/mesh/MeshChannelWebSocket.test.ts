@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Raw clients speak to the route over sockets.
+import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 
 import { NodeHttpServer } from "@effect/platform-node";
@@ -384,11 +385,29 @@ describe("message boundaries", () => {
         expect(channel.closed).toBe(false);
         // Past the stream window, so records keep arriving after the socket pauses for a whole-record message.
         const body = "x".repeat(MESH_STREAM_WINDOW_BYTES * 2);
-        const answer = yield* requestOver(
-          channel,
-          `POST /test/echo HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+        // Node's HTTP client over a stream socket waits for credit, as a real client does.
+        const echoed = yield* Effect.promise(
+          () =>
+            new Promise<unknown>((resolve, reject) => {
+              const stream = new MeshStreamSocket(channel);
+              stream.attach(channel.open("http", new Uint8Array(0), stream.handlers));
+              const request = NodeHttp.request(
+                {
+                  method: "POST",
+                  path: "/test/echo",
+                  headers: { "content-type": "text/plain" },
+                  createConnection: () => stream,
+                },
+                (response) => {
+                  const parts: Array<Buffer> = [];
+                  response.on("data", (part: Buffer) => parts.push(part));
+                  response.on("end", () => resolve(JSON.parse(Buffer.concat(parts).toString())));
+                },
+              );
+              request.on("error", reject);
+              request.end(body);
+            }),
         );
-        const echoed: unknown = JSON.parse(answer.slice(answer.indexOf("\r\n\r\n") + 4));
         expect(echoed).toEqual({ method: "POST", body });
         expect(raw.received()).toBeGreaterThan(before + 3);
       }),
