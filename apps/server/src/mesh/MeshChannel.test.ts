@@ -733,6 +733,10 @@ const holdingTap = (url: string) =>
       }),
   );
 
+/** The proxy's connections still open, as the initiator left them. */
+const openClients = (tap: { readonly clients: ReadonlyArray<NodeNet.Socket> }) =>
+  tap.clients.filter((client) => !client.destroyed);
+
 /** A machine whose channels end only by their lifetime, through a holding proxy. */
 const drainingMachine = Effect.gen(function* () {
   const identity = generateMeshIdentityKeyPair();
@@ -783,8 +787,10 @@ it.effect(
         yield* Effect.promise(() => refusal);
         m.tap.hold(false);
         expect(yield* Effect.promise(() => answered)).toBe(200);
-        expect(m.tap.clients).toHaveLength(2);
         yield* Effect.promise(() => closing);
+        // One new channel carries it. Route measuring may open others across the clock's jump, but
+        // each closes once its handshake is timed, so only the request's is still open.
+        expect(openClients(m.tap)).toHaveLength(1);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -803,7 +809,8 @@ it.effect("a request sent after the drain notice goes straight to a new channel"
       // The empty drained channel is closed by this side, so nothing new is sent on it.
       yield* Effect.promise(() => closing);
       expect(yield* Effect.promise(() => m.get())).toBe(200);
-      expect(m.tap.clients).toHaveLength(2);
+      // One new channel carries it; measuring channels close once their handshake is timed.
+      expect(openClients(m.tap)).toHaveLength(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
