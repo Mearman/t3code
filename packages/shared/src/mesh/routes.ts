@@ -83,6 +83,13 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
   dialPlan(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
   /** A measurement over `key` completed after `rttMs`. */
   succeeded(key: string, rttMs: number, nowMs: number): void;
+  /**
+   * `key` still reaches the machine, by a check that is not comparable with a handshake (a request
+   * inside its open channel): it keeps the route working but leaves its round trip as it was.
+   */
+  alive(key: string, nowMs: number): void;
+  /** Whether `key`'s round trip predates the last network change, so needs a handshake again. */
+  isStale(key: string): boolean;
   /** A measurement over `key` did not complete. */
   failed(key: string, nowMs: number): void;
   /** The machine answered over `key` that it is full: reached, up to a limit in a row. */
@@ -243,6 +250,16 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       route.busy = 0;
       route.stale = false;
       choose(nowMs);
+    },
+    alive(key, nowMs) {
+      const route = routes.get(key);
+      if (route === undefined) return;
+      route.failures = 0;
+      route.busy = 0;
+      choose(nowMs);
+    },
+    isStale(key) {
+      return routes.get(key)?.stale === true;
     },
     failed(key, nowMs) {
       const route = routes.get(key);
