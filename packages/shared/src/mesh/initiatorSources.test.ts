@@ -5,7 +5,7 @@ import * as NodeModule from "node:module";
 import { describe, expect, it } from "@effect/vitest";
 
 // The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, and every random byte it uses comes from the function the platform passes in. Comments are stripped first, so prose may name what the code must not use.
-const INITIATOR_MODULES = ["initiator.ts", "transport.ts", "crypto.ts"];
+const INITIATOR_MODULES = ["initiator.ts", "transport.ts", "crypto.ts", "channelWebSocket.ts"];
 const BUILTINS = new Set(NodeModule.builtinModules);
 const SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"']+)["']/gu;
 const FORBIDDEN: ReadonlyArray<readonly [string, RegExp]> = [
