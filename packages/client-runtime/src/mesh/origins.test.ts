@@ -35,6 +35,7 @@ function meshWorld(answer?: Parameters<typeof fakeMeshNetwork>[1]) {
     nowSeconds: clock.nowSeconds,
     every: clock.every,
     tickets: memoryTickets().store,
+    onTicketStoreFailure: () => {},
     identities: (fingerprint) =>
       fingerprint === machine.fingerprint
         ? {

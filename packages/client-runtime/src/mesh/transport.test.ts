@@ -24,6 +24,7 @@ import {
   MESH_SOCKET_CLOSE_TIMEOUT_MS,
   type MeshClientTransportOptions,
   type MeshStoredTicket,
+  type MeshTicketStore,
 } from "./transport.ts";
 
 const ROUTE = "ws://192.0.2.10:3773/.well-known/t3/mesh-channel";
@@ -40,6 +41,8 @@ function setup(
     readonly answer?: Parameters<typeof fakeMeshNetwork>[1];
     readonly served?: Parameters<typeof fakeMeshNetwork>[2];
     readonly pinned?: boolean;
+    /** Replaces the memory store's calls, keeping its contents. */
+    readonly store?: (memory: MeshTicketStore) => MeshTicketStore;
   } = {},
 ) {
   const machine = input.machine ?? meshMachine();
@@ -58,6 +61,7 @@ function setup(
     ),
   );
   const random = seededRandom();
+  const storeFailures: Array<unknown> = [];
   const options: MeshClientTransportOptions = {
     webSocket: network.webSocket,
     crypto:
@@ -66,7 +70,8 @@ function setup(
         : { ...random.crypto, randomBytes: input.randomBytes },
     nowSeconds: clock.nowSeconds,
     every: clock.every,
-    tickets: tickets.store,
+    tickets: input.store === undefined ? tickets.store : input.store(tickets.store),
+    onTicketStoreFailure: (error) => storeFailures.push(error),
     identities: (fingerprint) =>
       input.pinned === false || fingerprint !== machine.fingerprint
         ? undefined
@@ -77,7 +82,7 @@ function setup(
           },
   };
   const transport = createMeshClientTransport(options);
-  return { machine, network, clock, tickets, random, transport };
+  return { machine, network, clock, tickets, random, storeFailures, transport };
 }
 
 const failureOf = async (work: Promise<unknown>): Promise<MeshTransportFailure> => {
@@ -264,17 +269,69 @@ describe("mesh fetch", () => {
     expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe(expected);
   });
 
-  it.each([
-    ["keeps binaryType blob", "fixed-binary-type"],
-    ["has no binaryType and delivers text", "no-binary-type"],
-  ] as const)("fails blocking when the platform socket %s", async (_name, socket) => {
+  it("fails blocking when the platform socket keeps binaryType other than arraybuffer", async () => {
     const { machine, network, transport } = setup({
       routes: [ROUTE, "ws://192.0.2.11/c"],
-      behaviour: (_url, served) => ({ kind: "serve", machine: served, socket }),
+      behaviour: (_url, served) => ({
+        kind: "serve",
+        machine: served,
+        socket: "fixed-binary-type",
+      }),
     });
     expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("unsupported_socket");
     // The platform's socket is this device's, so another route fails the same way.
     expect(network.sockets).toHaveLength(1);
+  });
+
+  // A peer that sends text is that route's fault, so the pinned machine's next route is still dialled.
+  it.each([
+    ["a WebSocket server at a hint address", { kind: "text" } as const],
+    ["a socket with no binaryType", "no-binary-type" as const],
+  ])("treats text from %s as that route's failure", async (_name, kind) => {
+    const hint = "ws://192.0.2.50/c";
+    const { machine, network, transport } = setup({
+      routes: [hint, ROUTE],
+      behaviour: (url, served) =>
+        url !== hint
+          ? { kind: "serve", machine: served }
+          : typeof kind === "string"
+            ? { kind: "serve", machine: served, socket: kind }
+            : kind,
+    });
+    expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    expect(network.sockets.map((socket) => socket.url)).toEqual([hint, ROUTE]);
+  });
+
+  it("reports only text-sending routes as incompatible", async () => {
+    const { machine, transport } = setup({ behaviour: () => ({ kind: "text" }) });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("incompatible");
+  });
+
+  it("reports a peer message over one record as incompatible", async () => {
+    const { machine, network, transport } = setup({ behaviour: () => ({ kind: "oversize" }) });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("incompatible");
+    expect(network.sockets[0]?.closes.map((close) => close.code)).toEqual([4009]);
+  });
+
+  it("reports no route as unreachable", async () => {
+    const { machine, network, transport } = setup({ routes: [] });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("unreachable");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("refuses a route with credentials before dialling", async () => {
+    const { machine, network, transport } = setup({ routes: ["ws://user:pass@192.0.2.10/c"] });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("invalid_request");
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("dials one route once when two spell the same URL", async () => {
+    const { machine, network, transport } = setup({
+      routes: ["ws://192.0.2.10:80/c", "ws://192.0.2.10/c"],
+      behaviour: () => ({ kind: "refuse" }),
+    });
+    await failureOf(transport.fetch(`${machine.origin}/`));
+    expect(network.sockets.map((socket) => socket.url)).toEqual(["ws://192.0.2.10/c"]);
   });
 
   it("cancels the open bound once the channel opens", async () => {
@@ -382,6 +439,25 @@ describe("mesh redirects", () => {
       expect(network.heard.map((exchange) => exchange.head.target)).toEqual(["/start"]);
     },
   );
+
+  it.each(["http://[", "http://", "//"])("drops the unparseable Location %j", async (location) => {
+    const { machine, transport } = setup({
+      answer: () => ({ status: 302, headers: [["location", location]] }),
+    });
+    expect((await transport.fetch(`${machine.origin}/`)).headers.get("location")).toBeNull();
+  });
+
+  it.each([301, 302, 303, 307, 308])(
+    "rejects a %i answer to a request with redirect: error, as fetch does",
+    async (status) => {
+      const { machine, transport } = setup({
+        answer: () => ({ status, headers: [["location", "/next"]] }),
+      });
+      await expect(
+        transport.fetch(`${machine.origin}/`, { redirect: "error" }),
+      ).rejects.toBeInstanceOf(TypeError);
+    },
+  );
 });
 
 describe("mesh channels", () => {
@@ -396,6 +472,94 @@ describe("mesh channels", () => {
     await expect(outcome).rejects.toThrow("left");
     await settle();
     expect(network.served[0]?.channel.streams).toBe(0);
+  });
+
+  it("rejects a queued request at once when it is aborted, freeing its place", async () => {
+    const { machine, network, transport } = setup({ answer: () => new Promise<never>(() => {}) });
+    const held = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`).catch(() => undefined),
+    );
+    while (network.heard.length < 32) await settle(1);
+    const controller = new AbortController();
+    const queued = transport.fetch(`${machine.origin}/queued`, { signal: controller.signal });
+    await settle();
+    controller.abort(new Error("left"));
+    await expect(queued).rejects.toThrow("left");
+    // Its place is free: a full queue is exactly the bound of others.
+    const others = Array.from({ length: MESH_QUEUED_STREAMS_MAX }, (_, index) =>
+      transport.fetch(`${machine.origin}/other${index}`).catch((error: unknown) => error),
+    );
+    await settle();
+    expect(await failureOf(transport.fetch(`${machine.origin}/over`))).toBe("queue_full");
+    transport.close();
+    await Promise.all([...held, ...others]);
+    expect(
+      (await Promise.all(others)).some(
+        (error) => isMeshTransportError(error) && error.failure === "queue_full",
+      ),
+    ).toBe(false);
+  });
+
+  it("rejects a queued socket at once when its signal aborts", async () => {
+    const { machine, network, transport } = setup({ answer: () => new Promise<never>(() => {}) });
+    const held = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`).catch(() => undefined),
+    );
+    while (network.heard.length < 32) await settle(1);
+    const controller = new AbortController();
+    const queued = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: controller.signal,
+    });
+    await settle();
+    controller.abort(new Error("left"));
+    await expect(queued).rejects.toThrow("left");
+    transport.close();
+    await Promise.all(held);
+  });
+
+  it("starts a queued request only when the client reads the server's close, as M30 orders it", async () => {
+    const { machine, network, transport } = setup();
+    const url = `${machine.origin.replace("http:", "ws:")}/ws`;
+    const sockets = [];
+    for (let index = 0; index < 32; index += 1) {
+      sockets.push(
+        await transport.connectWebSocket(url, {
+          protocols: [],
+          signal: new AbortController().signal,
+        }),
+      );
+    }
+    let settled = false;
+    const queued = transport.fetch(`${machine.origin}/queued`).finally(() => {
+      settled = true;
+    });
+    const [first] = sockets;
+    if (first === undefined) throw new Error("no socket");
+    await first.send("bye");
+    // The server's close and end have arrived; this side has not read them, so its stream is still open.
+    await settle();
+    expect(settled).toBe(false);
+    let event = await first.receive();
+    while (event.type !== "close") event = await first.receive();
+    expect((await queued).status).toBe(200);
+    expect(network.heard.at(-1)?.head.target).toBe("/queued");
+  });
+
+  it("sends a request once more when its channel takes no stream, and no more", async () => {
+    const { machine, network, transport } = setup({ served: { closeOnOpen: true } });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("closed");
+    expect(network.heard).toHaveLength(0);
+    expect(network.sockets).toHaveLength(2);
+  });
+
+  it("never sends again a request refused after its answer began", async () => {
+    const { machine, network, transport } = setup({
+      answer: () => ({ status: 200, refuseAfterHead: true, body: new Uint8Array([1]) }),
+    });
+    await failureOf(transport.fetch(`${machine.origin}/`));
+    expect(network.heard).toHaveLength(1);
+    expect(network.sockets).toHaveLength(1);
   });
 
   it("queues requests over the channel's stream limit on the same channel", async () => {
@@ -602,6 +766,93 @@ describe("mesh channels", () => {
 });
 
 describe("mesh tickets", () => {
+  it("keeps a ticket offered on an opening that failed, and offers it again", async () => {
+    const machine = meshMachine();
+    const { network, tickets, transport } = setup({
+      machine,
+      tickets: { [machine.fingerprint]: "t-1" },
+      behaviour: () => ({ kind: "refuse" }),
+    });
+    await failureOf(transport.fetch(`${machine.origin}/`));
+    await failureOf(transport.fetch(`${machine.origin}/`));
+    await settle();
+    expect(network.sockets.map((socket) => socket.protocols)).toEqual([
+      ["t3-mesh", "t3-mesh-ticket.t-1"],
+      ["t3-mesh", "t3-mesh-ticket.t-1"],
+    ]);
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-1");
+  });
+
+  it("spends a ticket offered on an earlier route of an opening another route completed", async () => {
+    const machine = meshMachine();
+    const second = "ws://192.0.2.11/c";
+    const { tickets, transport } = setup({
+      machine,
+      routes: [ROUTE, second],
+      tickets: { [machine.fingerprint]: "t-1" },
+      behaviour: (url, served) =>
+        url === ROUTE ? { kind: "refuse" } : { kind: "serve", machine: served },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    await settle();
+    expect(tickets.stored.has(machine.fingerprint)).toBe(false);
+  });
+
+  it("opens without a ticket when the store cannot load, and reports the failure", async () => {
+    const failure = new Error("storage gone");
+    const { machine, network, storeFailures, transport } = setup({
+      store: (memory) => ({ ...memory, load: () => Promise.reject(failure) }),
+    });
+    expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    expect(network.sockets[0]?.protocols).toEqual(["t3-mesh"]);
+    expect(storeFailures).toEqual([failure]);
+  });
+
+  it("reports a store that fails to save and keeps using it", async () => {
+    let saves = 0;
+    const { machine, network, storeFailures, tickets, transport } = setup({
+      store: (memory) => ({
+        ...memory,
+        save: (fingerprint, ticket) => {
+          saves += 1;
+          if (saves === 1) throw new Error("save threw");
+          return memory.save(fingerprint, ticket);
+        },
+      }),
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-2");
+    network.served[0]?.notice("ticket t-3");
+    await settle();
+    expect(storeFailures).toHaveLength(1);
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-3");
+  });
+
+  it("loads a ticket only after a save in flight has landed", async () => {
+    let releaseSave: () => void = () => {};
+    const saving = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const { machine, network, transport } = setup({
+      store: (memory) => ({
+        ...memory,
+        save: async (fingerprint, ticket) => {
+          await saving;
+          return memory.save(fingerprint, ticket);
+        },
+      }),
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-2");
+    network.served[0]?.notice("drain");
+    await settle();
+    const next = transport.fetch(`${machine.origin}/`);
+    await settle();
+    releaseSave();
+    await next;
+    expect(network.sockets[1]?.protocols).toEqual(["t3-mesh", "t3-mesh-ticket.t-2"]);
+  });
+
   it("offers no stored ticket that is not a subprotocol token", async () => {
     const machine = meshMachine();
     const { network, transport } = setup({

@@ -30,6 +30,7 @@ import {
 } from "./failure.ts";
 import {
   type MeshFetch,
+  type MeshQueueSignal,
   type MeshSocketOpener,
   meshTarget,
   requestUrl,
@@ -71,6 +72,8 @@ export interface MeshClientPlatform {
   /** Runs `tick` every `ms` until the returned cancel runs: keepalives, and the open and close bounds. */
   readonly every: (ms: number, tick: () => void) => () => void;
   readonly tickets: MeshTicketStore;
+  /** A ticket store call failed. The transport goes on without the ticket, since an opening without one is anonymous but correct, and tells the platform here, which may log or surface it. */
+  readonly onTicketStoreFailure: (error: unknown) => void;
 }
 
 export interface MeshClientTransportOptions extends MeshClientPlatform {
@@ -94,6 +97,9 @@ export const MESH_SOCKET_CLOSE_TIMEOUT_MS = 5_000;
 const RESPONDER_FAULT_CODES = new Set([1002, 1003, 1008, 1009]);
 const TICKET_SUBPROTOCOL = "t3-mesh-ticket.";
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
+/** The statuses fetch treats as redirects. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
 /** Requests waiting for a stream on one channel beyond this are refused: a caller that queues more is looping, and the queue would grow without bound. */
 export const MESH_QUEUED_STREAMS_MAX = 1024;
 const isMeshHttpError = Schema.is(MeshHttpError);
@@ -173,10 +179,13 @@ export function createMeshClientTransport(
   const opened = new Set<MeshChannel>();
   let closed = false;
   let ticketCalls: Promise<unknown> = Promise.resolve();
-  /** Runs ticket store calls one after another, so a ticket saved while an old one is being forgotten survives. */
-  const ticketCall = <A>(call: () => Promise<A>): Promise<A> => {
-    const result = ticketCalls.then(call);
-    ticketCalls = result.catch(() => {});
+  /** Runs ticket store calls one after another, so a ticket saved while an old one is being forgotten survives; a call that fails is reported and resolves undefined, and the next call still runs. */
+  const ticketCall = <A>(call: () => Promise<A>): Promise<A | undefined> => {
+    const result = ticketCalls.then(call).catch((error: unknown) => {
+      options.onTicketStoreFailure(error);
+      return undefined;
+    });
+    ticketCalls = result;
     return result;
   };
 
@@ -212,8 +221,16 @@ export function createMeshClientTransport(
         failed("unreachable", `The platform refused to open ${route}: ${String(error)}`),
       );
     }
-    // A platform that ignores this delivers text or Blobs, which the channel transport closes with 4003, reported below as unsupported_socket.
-    if ("binaryType" in socket) socket.binaryType = "arraybuffer";
+    // Read back, so a platform that cannot deliver ArrayBuffers is told apart from a peer that sends text, which is that route's fault.
+    if ("binaryType" in socket) {
+      socket.binaryType = "arraybuffer";
+      if (socket.binaryType !== "arraybuffer") {
+        socket.close(MeshWebSocketCloseCode.normal, "");
+        return Promise.resolve(
+          failed("unsupported_socket", "The platform's WebSocket gives no ArrayBuffer messages."),
+        );
+      }
+    }
     // The code this side closed with, which says whose fault the end was.
     let ownClose: number | undefined;
     const wire = meshWebSocketTransport({
@@ -248,9 +265,7 @@ export function createMeshClientTransport(
       onTicket: (issued) => {
         // A ticket that cannot be offered as a subprotocol token is of no use and is not kept.
         if (!TOKEN.test(issued)) return;
-        void ticketCall(() => options.tickets.save(fingerprint, { ticket: issued, route })).catch(
-          () => {},
-        );
+        void ticketCall(() => options.tickets.save(fingerprint, { ticket: issued, route }));
       },
       onMissed: () => {},
       onClose: (channel) => {
@@ -273,14 +288,12 @@ export function createMeshClientTransport(
             return failed(error.failure, error.detail);
           case "closed":
             if (timedOut) return failed("unreachable", `${route} did not open a channel in time.`);
-            if (ownClose === MeshWebSocketCloseCode.textMessage) {
-              return failed("unsupported_socket", "The platform's WebSocket delivered text.");
-            }
+            // This side closed for what the peer sent: text, or a message over one record.
             if (
-              ownClose === MeshWebSocketCloseCode.messageTooLarge ||
-              ownClose === MeshWebSocketCloseCode.violation
+              ownClose === MeshWebSocketCloseCode.textMessage ||
+              ownClose === MeshWebSocketCloseCode.messageTooLarge
             ) {
-              return failed("incompatible", `${route} broke the channel's framing.`);
+              return failed("incompatible", `${route} sent what a channel does not carry.`);
             }
             if (closeCode !== undefined && RESPONDER_FAULT_CODES.has(closeCode)) {
               return failed("incompatible", `${route} closed with ${closeCode}.`);
@@ -300,7 +313,8 @@ export function createMeshClientTransport(
     for (const route of identity.routes) {
       const dialled = dialledRoute(route);
       if (isMeshTransportError(dialled)) throw dialled;
-      routes.push(dialled);
+      // Two spellings of one URL (a default port written or not) are one dial.
+      if (!routes.includes(dialled)) routes.push(dialled);
     }
     const stored = await ticketCall(() => options.tickets.load(fingerprint));
     const ticket = stored !== undefined && TOKEN.test(stored.ticket) ? stored : undefined;
@@ -322,7 +336,7 @@ export function createMeshClientTransport(
             if ((await options.tickets.load(fingerprint))?.ticket === ticket.ticket) {
               await options.tickets.forget(fingerprint);
             }
-          }).catch(() => {});
+          });
         }
         return outcome;
       }
@@ -362,19 +376,33 @@ export function createMeshClientTransport(
     waiting.delete(channel);
     for (const wake of woken) wake();
   };
-  const slot = (channel: MeshChannel): Promise<void> => {
+  /** Waits for a slot on `channel`; an abort leaves the queue at once, giving up its place, and rejects with the signal's reason. */
+  const slot = (channel: MeshChannel, signal: MeshQueueSignal): Promise<void> => {
+    if (signal.aborted) return Promise.reject(signal.reason);
     const queue = waiting.get(channel) ?? new Set();
     if (queue.size >= MESH_QUEUED_STREAMS_MAX) {
       return Promise.reject(failed("queue_full", "Too many requests wait for this machine."));
     }
     waiting.set(channel, queue);
-    return new Promise((resolve) => queue.add(resolve));
+    return new Promise((resolve, reject) => {
+      const wake = () => {
+        signal.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        queue.delete(wake);
+        reject(signal.reason);
+      };
+      queue.add(wake);
+      signal.addEventListener("abort", abort);
+    });
   };
 
   /** Opens an `http` stream on `channel`, waiting for a slot while it is at its stream limit; `undefined` once the channel takes no more streams. */
   const openStream = async (
     channel: MeshChannel,
     handlers: ReturnType<typeof meshByteStream>["handlers"],
+    signal: MeshQueueSignal,
   ): Promise<number | undefined> => {
     while (true) {
       if (channel.closed) return undefined;
@@ -383,7 +411,7 @@ export function createMeshClientTransport(
       } catch (error) {
         if (!isStreamLimit(error)) return undefined;
       }
-      await slot(channel);
+      await slot(channel, signal);
     }
   };
 
@@ -393,6 +421,7 @@ export function createMeshClientTransport(
   const onStream = async <A>(
     fingerprint: string,
     identity: MeshPinnedIdentity,
+    signal: MeshQueueSignal,
     run: (stream: ByteStream) => Promise<A>,
   ): Promise<A> => {
     for (let attempt = 0; ; attempt += 1) {
@@ -435,7 +464,7 @@ export function createMeshClientTransport(
           slotFreed(channel);
         },
       };
-      const streamId = await openStream(channel, handlers);
+      const streamId = await openStream(channel, handlers, signal);
       if (streamId === undefined) {
         retire();
         if (attempt > 0) throw failed("closed", "The channel took no stream.");
@@ -456,8 +485,7 @@ export function createMeshClientTransport(
     // Checked before a `Request` is built, which would drop a written default port and throw on credentials.
     const target = meshTarget(requestUrl(input), "http:");
     if (isMeshTransportError(target)) throw target;
-    // The channel's answer goes back as it came: a redirect is the caller's to follow, never this transport's.
-    const request = new Request(input, { ...init, redirect: "manual" });
+    const request = new Request(input, init);
     if (request.credentials === "include") {
       throw failed(
         "invalid_request",
@@ -474,7 +502,7 @@ export function createMeshClientTransport(
         : new Uint8Array(await request.arrayBuffer());
     const signal = request.signal;
     if (signal.aborted) throw signal.reason;
-    const response = await onStream(target.fingerprint, identity, async (stream) => {
+    const response = await onStream(target.fingerprint, identity, signal, async (stream) => {
       const answer = await sendMeshHttpRequest(stream, {
         method: request.method,
         url: target.url.href,
@@ -492,6 +520,10 @@ export function createMeshClientTransport(
       }
       return { head: answer, bytes: joined(parts) };
     });
+    // The transport never follows a redirect: a follow-mode caller gets the 3xx to follow itself, and an error-mode caller gets fetch's network error.
+    if (request.redirect === "error" && REDIRECT_STATUSES.has(response.head.status)) {
+      throw new TypeError("The response redirects and the request forbids it.");
+    }
     const bodiless = request.method === "HEAD" || [204, 205, 304].includes(response.head.status);
     return new Response(bodiless ? null : response.bytes, {
       status: response.head.status,
@@ -515,7 +547,7 @@ export function createMeshClientTransport(
     upgradeUrl.protocol = "http:";
     // With frame parts on, the server sends no message over one part, so that is this socket's bound; without them the WebSocket client's own bound holds.
     const framed = target.url.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
-    const socket = await onStream(target.fingerprint, identity, (stream) =>
+    const socket = await onStream(target.fingerprint, identity, socketOptions.signal, (stream) =>
       connectMeshWebSocket(stream, {
         url: upgradeUrl.href,
         random: options.crypto.randomBytes,

@@ -18,11 +18,16 @@ export type WebSocketConstructor = (
 /** The shape of the platform's `fetch`, which `FetchHttpClient.Fetch` takes. */
 export type MeshFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+/** An abort signal with the reason an aborted request rejects with: the DOM's, or the one a `MeshSocket` makes. */
+export interface MeshQueueSignal extends MeshAbortSignal {
+  readonly reason: unknown;
+}
+
 /** What `routeMeshWebSockets` asks of the mesh transport, so this module needs none of its code. */
 export interface MeshSocketOpener {
   connectWebSocket(
     url: string,
-    options: { readonly protocols: ReadonlyArray<string>; readonly signal: MeshAbortSignal },
+    options: { readonly protocols: ReadonlyArray<string>; readonly signal: MeshQueueSignal },
   ): Promise<MeshWebSocket>;
 }
 
@@ -135,6 +140,10 @@ function abortSignal() {
   const listeners = new Set<() => void>();
   const signal = {
     aborted: false,
+    reason: new MeshTransportError({
+      failure: "closed",
+      detail: "The socket closed while connecting.",
+    }),
     addEventListener: (_type: "abort", listener: () => void) => void listeners.add(listener),
     removeEventListener: (_type: "abort", listener: () => void) => void listeners.delete(listener),
   };
@@ -166,7 +175,7 @@ export class MeshSocket implements Socket.WebSocketLike {
   #socket: MeshWebSocket | undefined;
   #pulling = false;
 
-  constructor(url: string, connect: (signal: MeshAbortSignal) => Promise<MeshWebSocket>) {
+  constructor(url: string, connect: (signal: MeshQueueSignal) => Promise<MeshWebSocket>) {
     this.url = url;
     const { signal, abort } = abortSignal();
     this.#abort = abort;

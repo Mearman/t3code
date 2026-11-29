@@ -89,6 +89,8 @@ export interface HttpAnswer {
   readonly body?: Uint8Array;
   /** The server ends its side only once this settles, after the whole response is out. */
   readonly endAfter?: Promise<void>;
+  /** After the head, the server refuses the stream, as a responder that drains mid-answer does. */
+  readonly refuseAfterHead?: boolean;
 }
 
 /** A served channel, with the knobs a test turns. */
@@ -114,7 +116,11 @@ export type RouteBehaviour =
   /** Nothing ever answers. */
   | { readonly kind: "dark" }
   /** The socket opens and the responder closes it at once with `code`. */
-  | { readonly kind: "close"; readonly code: number };
+  | { readonly kind: "close"; readonly code: number }
+  /** The socket opens and the peer sends one message over a whole record. */
+  | { readonly kind: "oversize" }
+  /** The socket opens and the peer sends a text message, as any WebSocket server at a stale address may. */
+  | { readonly kind: "text" };
 
 type Listener = (event: Socket.WebSocketEvent) => void;
 
@@ -168,6 +174,12 @@ class FakeSocket implements Socket.WebSocketLike {
       this.emit("message", { type: "message", data });
     });
   }
+  /** A text message from the peer, whatever `binaryType` says. */
+  deliverText(data: string) {
+    queueMicrotask(() => {
+      if (this.readyState === 1) this.emit("message", { type: "message", data });
+    });
+  }
   open() {
     queueMicrotask(() => {
       if (this.readyState !== 0) return;
@@ -190,6 +202,7 @@ async function serveStream(
   stream: ByteStream,
   answer: (exchange: HttpExchange) => HttpAnswer | Promise<HttpAnswer>,
   heard: Array<HttpExchange>,
+  refuse: () => void,
 ) {
   const parser = createHttpRequestParser({});
   let head: HttpRequestHead | undefined;
@@ -221,6 +234,7 @@ async function serveStream(
       framing: bodiless ? { type: "none" } : { type: "length", length: replyBody.length },
     }),
   );
+  if (reply.refuseAfterHead === true) return refuse();
   if (!bodiless && replyBody.length > 0) await stream.write(replyBody);
   await reply.endAfter;
   await stream.end().catch(() => {});
@@ -250,6 +264,14 @@ async function echoWebSocket(stream: ByteStream, head: HttpRequestHead, first: U
   while (true) {
     for (const event of chunk === undefined ? [] : reader.push(chunk)) {
       if (event.type === "text" && event.data === "mute") return;
+      if (event.type === "text" && event.data === "bye") {
+        // The server closes first and ends its side; the client ends its own only once it reads the close.
+        const payload = new Uint8Array(2);
+        new DataView(payload.buffer).setUint16(0, 1000);
+        await stream.write(encodeWebSocketFrame({ fin: true, opcode: "close", payload }));
+        await stream.end().catch(() => {});
+        return;
+      }
       if (event.type === "text") {
         const big = /^big:(\d+)$/u.exec(event.data);
         const payload =
@@ -287,6 +309,8 @@ export function fakeMeshNetwork(
     readonly refuseStreams?: boolean | ((channelIndex: number) => boolean);
     /** A ticket notice each channel sends as soon as its handshake is done. */
     readonly ticketOnOpen?: string;
+    /** Every channel closes in the same turn as its handshake reply, before any stream can open. */
+    readonly closeOnOpen?: boolean;
   } = {},
 ) {
   const sockets: Array<FakeSocket> = [];
@@ -321,7 +345,9 @@ export function fakeMeshNetwork(
             if (kind !== "http" || entry?.refuseStreams === true) return undefined;
             const stream = meshByteStream(responder);
             stream.attach(streamId);
-            void serveStream(stream.stream, answer, heard);
+            void serveStream(stream.stream, answer, heard, () =>
+              responder.reset(streamId, "refused"),
+            );
             return stream.handlers;
           },
           onClose: () => socket.drop(1000),
@@ -344,6 +370,7 @@ export function fakeMeshNetwork(
         };
         served.push(entry);
         if (behaviour.ticketOnOpen !== undefined) entry.notice(`ticket ${behaviour.ticketOnOpen}`);
+        if (behaviour.closeOnOpen === true) responder.close();
         for (const waiter of servedWaiters.splice(0)) waiter();
       }
     };
@@ -382,6 +409,14 @@ export function fakeMeshNetwork(
       case "close":
         socket.open();
         socket.drop(behaviour.code);
+        break;
+      case "oversize":
+        socket.open();
+        socket.deliver(new Uint8Array(2 + 65_535 + 1));
+        break;
+      case "text":
+        socket.open();
+        socket.deliverText('{"type":"hello"}');
         break;
     }
     return socket;
