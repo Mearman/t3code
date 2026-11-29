@@ -71,6 +71,15 @@ describe("mesh route choice", () => {
     expect(keys(routes.order())[0]).toBe("other");
   });
 
+  it("leaves a route reported down at once, without waiting for failed measurements", () => {
+    const routes = settled(2, 30);
+    routes.down("active", 1);
+    expect(routes.isWorking("active")).toBe(false);
+    expect(routes.active?.key).toBe("other");
+    // It waits out its reprobe like any down route.
+    expect(keys(routes.dueProbes(2))).not.toContain("active");
+  });
+
   it("moves to a clearly cheaper route found after the interfaces change", () => {
     const routes = router();
     routes.update([route("wifi"), route("ethernet")], 0);
@@ -320,7 +329,8 @@ describe("mesh route choice", () => {
     expect(dialled).toBeLessThanOrEqual(
       MESH_ROUTE_MAX_CANDIDATES + Math.floor(spanMs / MESH_ROUTE_DIAL_REFILL_MS),
     );
-    // One route alone, down: dialled again only once its wait has passed.
+    // One route alone: requests dial it until it is down, then as a last resort at most once a
+    // measuring interval, however many requests come.
     const single = router();
     single.update([route("dark")], 0);
     let dark = 0;
@@ -331,7 +341,10 @@ describe("mesh route choice", () => {
         single.failed(planned.key, nowMs);
       }
     }
-    expect(dark).toBe(MESH_ROUTE_DOWN_AFTER_FAILURES);
+    expect(dark).toBeLessThanOrEqual(
+      MESH_ROUTE_DOWN_AFTER_FAILURES + MESH_ROUTE_DOWN_REPROBE_MS / MESH_ROUTE_PROBE_INTERVAL_MS,
+    );
+    expect(dark).toBeLessThan(MESH_ROUTE_DOWN_REPROBE_MS / 1_000);
   });
 
   it("charges a request only for the routes it dials, not the ones it plans", () => {
@@ -344,6 +357,34 @@ describe("mesh route choice", () => {
     routes.succeeded("a", 5, 0);
     // The routes it never dialled are still due to be measured at once.
     expect(keys(routes.dueProbes(0)).toSorted()).toEqual(["b", "c"]);
+  });
+
+  it("dials a down route as a last resort, at most once per measuring interval", () => {
+    const routes = router();
+    routes.update([route("only")], 0);
+    routes.down("only", 0);
+    // Nothing else is left, so a request may try it, but not again within the interval...
+    expect(keys(routes.dialPlan(0))).toEqual(["only"]);
+    expect(routes.dialing("only", 0)).toBe(true);
+    expect(keys(routes.dialPlan(MESH_ROUTE_PROBE_INTERVAL_MS - 1))).toEqual([]);
+    expect(keys(routes.dialPlan(MESH_ROUTE_PROBE_INTERVAL_MS))).toEqual(["only"]);
+    // ...and never while another route is left to dial.
+    routes.update([route("only"), route("other")], MESH_ROUTE_PROBE_INTERVAL_MS);
+    expect(keys(routes.dialPlan(MESH_ROUTE_PROBE_INTERVAL_MS))).toEqual(["other"]);
+  });
+
+  it("lets a request try a route at once after its channel was found dead, not after a dial", () => {
+    const routes = router();
+    routes.update([route("only")], 0);
+    // A request dialled it and its channel opened; then that channel stopped answering.
+    expect(routes.dialing("only", 0)).toBe(true);
+    routes.succeeded("only", 5, 0);
+    routes.down("only", 1);
+    // Not a dial that failed, so the next request may try it straight away, and once.
+    expect(keys(routes.dialPlan(1))).toEqual(["only"]);
+    expect(routes.dialing("only", 1)).toBe(true);
+    routes.failed("only", 1);
+    expect(keys(routes.dialPlan(2))).toEqual([]);
   });
 
   it("keeps the working route when more routes are known than it keeps", () => {

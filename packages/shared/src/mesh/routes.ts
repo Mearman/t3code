@@ -43,6 +43,8 @@ interface RouteState<C extends MeshRouteCandidate> {
   failures: number;
   busy: number;
   askedAtMs: number | undefined;
+  /** When a request last dialled it, which paces a last-resort dial apart from measuring. */
+  dialedAtMs: number | undefined;
   /** Measured before the last network change, so its figures may describe another network. */
   stale: boolean;
   /** Due at once, as after a network change; cleared when it is asked for. */
@@ -76,7 +78,10 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    * nothing to measure, so they spend no budget; the rest spend the probe budget.
    */
   dueProbes(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
-  /** The routes a request may dial now, in order: down ones only once their wait has passed. */
+  /**
+   * The routes a request may dial now, in order: down ones only once their wait has passed, or,
+   * when every route is down and waiting, the one least recently tried, at most once an interval.
+   */
   dialPlan(nowMs: number): ReadonlyArray<C>;
   /**
    * A request is about to dial `key`: it spends the dial budget and counts as asking for the
@@ -94,6 +99,8 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
   isStale(key: string): boolean;
   /** A measurement over `key` did not complete. */
   failed(key: string, nowMs: number): void;
+  /** `key` stopped carrying traffic, as a channel's missed keepalives show: it is down now. */
+  down(key: string, nowMs: number): void;
   /** The machine answered over `key` that it is full: reached, up to a limit in a row. */
   busy(key: string, nowMs: number): void;
   /** The interfaces changed: every figure is suspect, and the next working one may switch. */
@@ -193,6 +200,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
                 failures: 0,
                 busy: 0,
                 askedAtMs: undefined,
+                dialedAtMs: undefined,
                 stale: false,
                 pending: false,
               }
@@ -229,14 +237,27 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       return picked;
     },
     dialPlan(nowMs) {
-      return order()
-        .filter((route) => !isDown(route) || waited(route, nowMs, MESH_ROUTE_DOWN_REPROBE_MS))
-        .map((route) => route.candidate);
+      const all = order();
+      const ready = all.filter(
+        (route) => !isDown(route) || waited(route, nowMs, MESH_ROUTE_DOWN_REPROBE_MS),
+      );
+      if (ready.length > 0) return ready.map((route) => route.candidate);
+      // Every route is down and waiting: a request may still try one, as the only way to reach
+      // the machine, but no more often than routes are measured, so a dead machine costs little.
+      const lastResort = all
+        .filter(
+          (route) =>
+            route.dialedAtMs === undefined ||
+            nowMs - route.dialedAtMs >= MESH_ROUTE_PROBE_INTERVAL_MS,
+        )
+        .sort((a, b) => (a.dialedAtMs ?? 0) - (b.dialedAtMs ?? 0))[0];
+      return lastResort === undefined ? [] : [lastResort.candidate];
     },
     dialing(key, nowMs) {
       const route = routes.get(key);
       if (route === undefined || !dials.take(nowMs)) return false;
       ask(route, nowMs);
+      route.dialedAtMs = nowMs;
       return true;
     },
     succeeded(key, rttMs, nowMs) {
@@ -265,6 +286,16 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     failed(key, nowMs) {
       const route = routes.get(key);
       if (route !== undefined) fail(route, nowMs);
+    },
+    down(key, nowMs) {
+      const route = routes.get(key);
+      if (route === undefined) return;
+      route.failures = MESH_ROUTE_DOWN_AFTER_FAILURES;
+      route.stale = false;
+      route.askedAtMs = nowMs;
+      // A channel found dead is not a dial that failed: a request may try the route once at once.
+      route.dialedAtMs = undefined;
+      choose(nowMs);
     },
     busy(key, nowMs) {
       const route = routes.get(key);
