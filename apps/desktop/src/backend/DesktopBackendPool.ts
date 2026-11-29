@@ -148,6 +148,21 @@ export class DesktopBackendRecoveryWorker extends Context.Service<
   Effect.Success<typeof makeRecovery>
 >()("@t3tools/desktop/backend/DesktopBackendPool/DesktopBackendRecoveryWorker") {}
 
+/**
+ * Reloads the main window at most once per page load: a reload already requested for the current
+ * page covers a renewed session or a recovered primary too.
+ */
+export const reloadMainOncePerPageLoad = Effect.fn("desktop.backendPool.reloadMain")(function* (
+  mainPage: Ref.Ref<DesktopState.MainPageState>,
+  desktopWindow: Pick<DesktopWindow.DesktopWindow["Service"], "runMainContentsCommand">,
+) {
+  const requested = yield* Ref.modify(mainPage, (page) => [
+    !page.reloadRequested,
+    { ...page, reloadRequested: true },
+  ]);
+  if (requested) yield* desktopWindow.runMainContentsCommand("reload");
+});
+
 /** The pool, using whatever recovery worker the context provides. */
 export const layerWithRecoveryWorker = Layer.effect(
   DesktopBackendPool,
@@ -159,7 +174,7 @@ export const layerWithRecoveryWorker = Layer.effect(
     const electronDialog = yield* ElectronDialog.ElectronDialog;
     const electronApp = yield* ElectronApp.ElectronApp;
     const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
-    const { primaryBackendStartup, databaseMigrationProgress, mainShowsPrimaryUnavailable } =
+    const { primaryBackendStartup, databaseMigrationProgress, mainPage } =
       yield* DesktopState.DesktopState;
     const recovery = yield* DesktopBackendRecoveryWorker;
     // Parent instance scopes to the pool so shutdown runs stop finalizers before the OS kills backends.
@@ -225,15 +240,16 @@ export const layerWithRecoveryWorker = Layer.effect(
     // A main window that gave up waiting for the primary loads again once it is ready.
     let primaryReadyUrl: string | undefined;
     let reloadMainOnReady = false;
+    const reloadMain = reloadMainOncePerPageLoad(mainPage, desktopWindow);
     const reloadStaleMain = Effect.fn("desktop.backendPool.reloadStaleMain")(function* (
       httpBaseUrl: URL,
     ) {
-      const showsUnavailable = yield* Ref.getAndSet(mainShowsPrimaryUnavailable, false);
+      const showsUnavailable = (yield* Ref.get(mainPage)).showsPrimaryUnavailable;
       const moved = primaryReadyUrl !== undefined && primaryReadyUrl !== httpBaseUrl.href;
       primaryReadyUrl = httpBaseUrl.href;
       if (!reloadMainOnReady && !moved && !showsUnavailable) return;
       reloadMainOnReady = false;
-      yield* desktopWindow.runMainContentsCommand("reload");
+      yield* reloadMain;
     });
 
     // Persist fatal Windows fallbacks; transient transport failures must preserve the user's WSL preference.
@@ -347,7 +363,7 @@ export const layerWithRecoveryWorker = Layer.effect(
             Effect.asVoid,
           ),
         // The renderer caches its token until it fails, so it loads again to take the new one.
-        onSessionRenewed: () => desktopWindow.runMainContentsCommand("reload"),
+        onSessionRenewed: () => reloadMain,
       });
 
     const instancesRef = yield* SynchronizedRef.make<
@@ -488,6 +504,10 @@ export const layerWithRecoveryWorker = Layer.effect(
   }),
 );
 
+export const layer = layerWithRecoveryWorker.pipe(
+  Layer.provide(Layer.effect(DesktopBackendRecoveryWorker, makeRecovery)),
+);
+
 export const layerTest = (
   instances: readonly DesktopBackendInstance[],
 ): Layer.Layer<DesktopBackendPool> =>
@@ -516,7 +536,3 @@ export const layerTest = (
       });
     }),
   );
-
-export const layer = layerWithRecoveryWorker.pipe(
-  Layer.provide(Layer.effect(DesktopBackendRecoveryWorker, makeRecovery)),
-);

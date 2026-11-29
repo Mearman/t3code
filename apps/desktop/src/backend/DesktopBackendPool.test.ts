@@ -13,6 +13,7 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
@@ -627,8 +628,24 @@ describe("DesktopBackendPool", () => {
       });
 
     const markShownByRenderer = Effect.gen(function* () {
-      const { mainShowsPrimaryUnavailable } = yield* DesktopState.DesktopState;
-      yield* Ref.set(mainShowsPrimaryUnavailable, true);
+      const { mainPage } = yield* DesktopState.DesktopState;
+      yield* Ref.update(mainPage, (page) => ({ ...page, showsPrimaryUnavailable: true }));
+    });
+
+    // What the main window does when its reload starts the next page.
+    const loadNextPage = Effect.gen(function* () {
+      const { mainPage } = yield* DesktopState.DesktopState;
+      yield* Ref.update(mainPage, DesktopState.nextMainPage);
+    });
+
+    const reportFailing = Effect.gen(function* () {
+      const { primaryBackendStartup } = yield* DesktopState.DesktopState;
+      yield* SubscriptionRef.set(primaryBackendStartup, {
+        _tag: "Failing",
+        reason: "The server using this T3 home is not answering.",
+        managedPolicy: false,
+        output: "",
+      });
     });
 
     it.effect("reloads a window that showed the primary unavailable before its first start", () =>
@@ -662,6 +679,41 @@ describe("DesktopBackendPool", () => {
       }),
     );
 
+    it.effect("leaves a working window alone when a primary reported failing recovers", () =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const readyRuns = yield* Queue.unbounded<void>();
+        const pool = restartablePool(events, readyRuns);
+        yield* Effect.gen(function* () {
+          yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+          yield* awaitReady(readyRuns);
+          yield* pool.crash;
+          yield* reportFailing;
+          yield* awaitReady(readyRuns);
+
+          assert.deepEqual(events, ["ready", "ready"]);
+        }).pipe(Effect.provide(pool.layer));
+      }),
+    );
+
+    it.effect("reloads a window once for one error page, not again after the next page loads", () =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const readyRuns = yield* Queue.unbounded<void>();
+        const pool = restartablePool(events, readyRuns);
+        yield* Effect.gen(function* () {
+          yield* markShownByRenderer;
+          yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+          yield* awaitReady(readyRuns);
+          yield* loadNextPage;
+          yield* pool.crash;
+          yield* awaitReady(readyRuns);
+
+          assert.deepEqual(events, ["reload", "ready", "ready"]);
+        }).pipe(Effect.provide(pool.layer));
+      }),
+    );
+
     it.effect(
       "reloads a window that gave up during an outage after the primary had been ready",
       () =>
@@ -679,6 +731,28 @@ describe("DesktopBackendPool", () => {
             assert.deepEqual(events, ["ready", "reload", "ready"]);
           }).pipe(Effect.provide(pool.layer));
         }),
+    );
+
+    it.effect("reloads the main window once per page, however many reasons arrive", () =>
+      Effect.gen(function* () {
+        const reloads: string[] = [];
+        const mainPage = yield* Ref.make<DesktopState.MainPageState>({
+          load: 0,
+          showsPrimaryUnavailable: true,
+          reloadRequested: false,
+        });
+        const reloadMain = DesktopBackendPool.reloadMainOncePerPageLoad(mainPage, {
+          runMainContentsCommand: (command) => Effect.sync(() => void reloads.push(command)),
+        });
+        // A recovered primary, then its renewed session, before the reload starts the next page.
+        yield* reloadMain;
+        yield* reloadMain;
+        assert.deepEqual(reloads, ["reload"]);
+        // A session renewed after the next page started still reaches that page.
+        yield* Ref.update(mainPage, DesktopState.nextMainPage);
+        yield* reloadMain;
+        assert.deepEqual(reloads, ["reload", "reload"]);
+      }),
     );
   });
 });

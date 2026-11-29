@@ -688,6 +688,43 @@ describe("DesktopWindow", () => {
       }),
   );
 
+  it.effect("starts a new main page on each main-frame load and when the window closes", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        createdWindowOptions: [],
+      });
+      yield* Effect.gen(function* () {
+        const { mainPage } = yield* DesktopState.DesktopState;
+        yield* (yield* DesktopWindow.DesktopWindow).createMain;
+        const navigate = fakeWindow.webContentsListeners.get("did-start-navigation");
+        const firstLoad = (yield* Ref.get(mainPage)).load;
+        yield* Ref.update(mainPage, (page) => ({ ...page, showsPrimaryUnavailable: true }));
+
+        navigate?.({ isMainFrame: true, isSameDocument: true });
+        navigate?.({ isMainFrame: false, isSameDocument: false });
+        assert.deepEqual(yield* Ref.get(mainPage), {
+          load: firstLoad,
+          showsPrimaryUnavailable: true,
+          reloadRequested: false,
+        });
+
+        navigate?.({ isMainFrame: true, isSameDocument: false });
+        assert.deepEqual(yield* Ref.get(mainPage), {
+          load: firstLoad + 1,
+          showsPrimaryUnavailable: false,
+          reloadRequested: false,
+        });
+
+        fakeWindow.windowListeners.get("closed")?.();
+        assert.equal((yield* Ref.get(mainPage)).load, firstLoad + 2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("leaves Cmd+W to the renderer and blocks repeated presses", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -1512,7 +1549,6 @@ describe("DesktopWindow", () => {
           Effect.andThen(Deferred.succeed(flushCompleted, undefined)),
           Effect.forkChild({ startImmediately: true }),
         );
-        yield* Effect.yieldNow;
         assert.isFalse(yield* Deferred.isDone(flushCompleted));
 
         yield* Deferred.succeed(allowWrite, undefined);
