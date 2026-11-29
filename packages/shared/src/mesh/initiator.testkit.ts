@@ -10,7 +10,7 @@ import {
   meshCertificateRecord,
   meshRecord,
 } from "./channel.ts";
-import { nobleMeshCrypto } from "./crypto.ts";
+import { type MeshCrypto, nobleMeshCrypto } from "./crypto.ts";
 import { generateMeshIdentityKeyPair, signMeshStaticKeyCertificate } from "./identity.ts";
 import { isMeshInitiatorError, type MeshInitiatorOptions, openMeshInitiator } from "./initiator.ts";
 import { encodeMeshFrame, type MeshFrame } from "./mux.ts";
@@ -183,6 +183,8 @@ export function serveResponder(
     readonly afterHandshake?: (responder: ServedResponder) => void;
     /** Answers the first message with bytes of a reply's shape that nothing derived. */
     readonly forgeReply?: boolean;
+    /** The responder's primitives and randomness; fresh randomness from the test runner when not given. */
+    readonly crypto?: MeshCrypto;
   },
 ) {
   const records = createMeshRecordReader();
@@ -217,7 +219,7 @@ export function serveResponder(
         try {
           accepted = acceptMeshInitiator({
             staticKey: options.staticKey,
-            crypto: testMeshCrypto,
+            crypto: options.crypto ?? testMeshCrypto,
             first: record,
             features: options.features,
           });

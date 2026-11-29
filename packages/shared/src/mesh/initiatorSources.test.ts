@@ -4,7 +4,9 @@ import * as NodeModule from "node:module";
 
 import { describe, expect, it } from "@effect/vitest";
 
-// The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, so nothing it imports, however indirectly, may use them. Its own modules also draw no randomness: every random byte comes from the function the platform passes in. Modules further down the graph hold the responder too, which still draws its own. Comments and string contents are stripped first, so prose and protocol names may mention what the code must not use.
+import { nobleRandomDraws } from "./nobleRandomness.testkit.ts";
+
+// The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, so nothing it imports, however indirectly, may use them. Every key either side of the channel draws comes from the function the platform passes in; only the two key generators kept for tests draw noble's own. Comments and string contents are stripped first, so prose and protocol names may mention what the code must not use.
 const ENTRY_MODULES = [
   "initiator.ts",
   "channelWebSocket.ts",
@@ -20,10 +22,6 @@ const PLATFORM: ReadonlyArray<readonly [string, RegExp]> = [
   ["a global object", /\bglobalThis\b|\bself\./u],
   ["the Web Crypto global", /(?<![\w.])crypto\s*\.\s*(?:getRandomValues|subtle|randomUUID)\b/u],
   ["require", /\brequire\s*\(/u],
-];
-const OWN_RANDOMNESS: readonly [string, RegExp] = [
-  "noble's own randomness",
-  /\brandom(?:Private|Secret)Key\b|\brandomNoisePrivateKey\b/u,
 ];
 
 const withoutComments = (source: string) =>
@@ -66,16 +64,6 @@ const violations = (source: string, checks: ReadonlyArray<readonly [string, RegE
 
 const GRAPH = importGraph(ENTRY_MODULES);
 
-/** The top-level function a line falls in, or "module scope". */
-const enclosingFunction = (lines: ReadonlyArray<string>, index: number) => {
-  for (const line of lines.slice(0, index + 1).toReversed()) {
-    const name = /^(?:export )?function (\w+)/u.exec(line)?.[1];
-    if (name !== undefined) return name;
-    if (line === "}") break;
-  }
-  return "module scope";
-};
-
 describe("the mesh initiator's import graph", () => {
   it("reaches the channel, the handshake and the primitives under them", () => {
     expect(GRAPH).toEqual(
@@ -87,19 +75,12 @@ describe("the mesh initiator's import graph", () => {
     expect(violations(read(file), PLATFORM)).toEqual({ nodeImports: [], forbidden: [] });
   });
 
-  it.each(ENTRY_MODULES)("%s draws no randomness itself", (file) => {
-    expect(violations(read(file), [OWN_RANDOMNESS]).forbidden).toEqual([]);
-  });
-
   it("draws noble's own randomness only in the test conveniences that make keys", () => {
     // Every key the channel draws on either side comes from the platform's function; the two generators are for tests, and the server's own check keeps production code off them.
-    const drawers = GRAPH.flatMap((file) => {
-      const code = withoutStrings(withoutComments(read(file))).split("\n");
-      return code.flatMap((line, index) =>
-        OWN_RANDOMNESS[1].test(line) ? [`${file}: ${enclosingFunction(code, index)}`] : [],
-      );
-    });
-    expect(drawers.toSorted()).toEqual([
+    const drawers = GRAPH.flatMap((file) =>
+      nobleRandomDraws(read(file)).map(({ inside }) => `${file}: ${inside}`),
+    );
+    expect([...new Set(drawers)].toSorted()).toEqual([
       "identity.ts: generateMeshIdentityKeyPair",
       "noiseCore.ts: generateNoiseKeyPair",
     ]);
@@ -122,15 +103,14 @@ describe("the mesh initiator's import graph", () => {
           'import "node:util";',
           "const scope = globalThis;",
           "const bytes = crypto.getRandomValues(new Uint8Array(32));",
-          "const key = x25519.utils.randomPrivateKey();",
           'const frame = "window";',
           "// globalThis and crypto.getRandomValues in a comment are fine.",
         ].join("\n"),
-        [...PLATFORM, OWN_RANDOMNESS],
+        PLATFORM,
       ),
     ).toEqual({
       nodeImports: ["fs", "node:util"],
-      forbidden: ["a global object", "the Web Crypto global", "noble's own randomness"],
+      forbidden: ["a global object", "the Web Crypto global"],
     });
   });
 });
