@@ -142,7 +142,6 @@ function parseCertificate(record: Uint8Array): unknown {
   }
 }
 
-
 // A source that fails, or gives other than the bytes asked for, is this side's fault: the handshake is refused without touching the initiator's bytes.
 function drawResponderKey(crypto: MeshCrypto): Uint8Array {
   let bytes: Uint8Array;
@@ -228,7 +227,7 @@ export interface MeshChannel {
    * quiet, `onMissed` and a close once too many go unanswered. Does nothing on a responder.
    */
   keepaliveTick(): void;
-  /** Opens a stream; throws `channel_closed` at once, writing nothing, once the channel has closed. */
+  /** Opens a stream; throws `channel_closed` at once, writing nothing, once the channel has closed or retired. */
   open(kind: MeshStreamKind, head: Uint8Array, handlers: MeshChannelStreamHandlers): number;
   /** Sends at most the stream's credit; see `MeshMux.send`. */
   send(streamId: number, data: Uint8Array): void;
@@ -245,13 +244,17 @@ export interface MeshChannel {
   readonly closed: boolean;
   /** Streams open in either direction. */
   readonly streams: number;
-  /** Open, with as many streams as the cap both ends share, so `open` would meet the peer's refusal. */
+  /** Open, with as many streams of this side's own as the cap allows each side, so `open` would meet the peer's refusal. The peer's streams count against its own cap, not this one. */
   readonly full: boolean;
+  /** Whether `retire` has run: this side opens no new stream here, though the streams it has go on. */
+  readonly retired: boolean;
+  /** Opens no new stream from now on, as after the responder's drain notice, and wakes every `whenStreamFreed` waiter so it moves to a fresh channel. */
+  retire(): void;
   /**
-   * Resolves when one of this channel's streams goes (all of them do when it closes), when `wakeStreamWaiters` runs, or when `signal` aborts. Others woken with the caller may take the room first, so the caller checks `full` again and opens in the same turn.
+   * Resolves when one of this side's streams goes (all of them do when it closes), when the channel retires, when `wakeStreamWaiters` runs, or once `signal` aborts (at once if it already has, or the channel has closed or retired), leaving nothing behind on the signal or the channel. Others woken with the caller may take the room first, so the caller checks `full` again and opens in the same turn.
    */
   whenStreamFreed(signal?: AbortSignal): Promise<void>;
-  /** Wakes every `whenStreamFreed` waiter, as a caller does when the channel stops taking streams, so they move on instead of waiting here. */
+  /** Wakes every `whenStreamFreed` waiter. */
   wakeStreamWaiters(): void;
 }
 
@@ -316,21 +319,30 @@ export function createMeshChannel(options: {
       writingKeepalive = false;
     }
   };
-  // Whatever waits for room, woken each time a stream's handlers go, so the count `full` reads has dropped.
-  let roomWaiters: Array<() => void> = [];
+  // This side's own open streams, the count the cap limits and `full` reads.
+  const ownStreams = new Set<number>();
+  let retired = false;
+  // Whatever waits for room, woken each time one of this side's streams goes.
+  const roomWaiters = new Set<() => void>();
   const wakeStreamWaiters = () => {
-    const waiters = roomWaiters;
-    roomWaiters = [];
+    const waiters = [...roomWaiters];
+    roomWaiters.clear();
     for (const resume of waiters) resume();
   };
   const forgetStream = (streamId: number) => {
-    if (handlers.delete(streamId)) wakeStreamWaiters();
+    handlers.delete(streamId);
+    if (ownStreams.delete(streamId)) wakeStreamWaiters();
+  };
+  // A stream both sides have ended no longer holds its slot in the mux, so it goes here too.
+  const forgetIfDone = (streamId: number) => {
+    if (!mux.isOpen(streamId)) forgetStream(streamId);
   };
   const close = (violation: unknown) => {
     if (closed) return;
     closed = true;
     const open = [...handlers.values()];
     handlers.clear();
+    ownStreams.clear();
     for (const stream of open) stream.reset("internal");
     wakeStreamWaiters();
     options.onClose(violation);
@@ -395,6 +407,7 @@ export function createMeshChannel(options: {
       case "data":
         return stream.data(event.data);
       case "end":
+        forgetIfDone(event.streamId);
         return stream.end();
       case "reset":
         forgetStream(event.streamId);
@@ -408,12 +421,25 @@ export function createMeshChannel(options: {
       return closed;
     },
     get full() {
-      return !closed && handlers.size >= MESH_MAX_STREAMS;
+      return !closed && ownStreams.size >= MESH_MAX_STREAMS;
+    },
+    get retired() {
+      return retired;
+    },
+    retire() {
+      retired = true;
+      wakeStreamWaiters();
     },
     whenStreamFreed: (signal) =>
-      new Promise<void>((resume) => {
-        roomWaiters.push(resume);
-        signal?.addEventListener("abort", () => resume(), { once: true });
+      new Promise<void>((resolve) => {
+        if (signal?.aborted === true || closed || retired) return resolve();
+        const resume = () => {
+          roomWaiters.delete(resume);
+          signal?.removeEventListener("abort", resume);
+          resolve();
+        };
+        roomWaiters.add(resume);
+        signal?.addEventListener("abort", resume, { once: true });
       }),
     wakeStreamWaiters,
     get streams() {
@@ -444,18 +470,24 @@ export function createMeshChannel(options: {
       if (!closed) liveness?.tick();
     },
     open(kind, head, streamHandlers) {
-      if (closed) {
+      if (closed || retired) {
         throw new MeshProtocolError({
           reason: "channel_closed",
-          detail: "The channel is closed; a new stream needs a fresh channel.",
+          detail: closed
+            ? "The channel is closed; a new stream needs a fresh channel."
+            : "The channel takes no new streams; a new stream needs a fresh channel.",
         });
       }
       const streamId = mux.open(kind, head);
       handlers.set(streamId, streamHandlers);
+      ownStreams.add(streamId);
       return streamId;
     },
     send: (streamId, data) => mux.send(streamId, data),
-    end: (streamId) => mux.end(streamId),
+    end(streamId) {
+      mux.end(streamId);
+      forgetIfDone(streamId);
+    },
     reset(streamId, code) {
       forgetStream(streamId);
       if (!closed) mux.reset(streamId, code);

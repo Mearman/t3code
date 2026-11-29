@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 
 import {
   createMeshChannel,
@@ -6,6 +7,7 @@ import {
   type MeshChannel,
   type MeshChannelStreamHandlers,
 } from "./channel.ts";
+import { reasonOf } from "./errors.testkit.ts";
 import { meshHandshakePair } from "./initiator.testkit.ts";
 import { MESH_MAX_STREAMS } from "./mux.ts";
 import { waitForMeshStream } from "./streamRoom.ts";
@@ -24,12 +26,16 @@ const unframe = (framed: Uint8Array) => {
   return record;
 };
 
-/** An initiator channel whose peer takes every stream; records reach each end in a later microtask. */
-function channelPair() {
+/**
+ * An initiator channel and its responder; records reach each end in a later microtask. With `endBack`, the responder ends each stream as soon as the initiator ends it, as an HTTP server does once it has answered.
+ */
+function channelPair(options: { readonly endBack?: boolean } = {}) {
   const pair = meshHandshakePair(0);
   let initiator: MeshChannel | undefined;
   let responder: MeshChannel | undefined;
   const responderStreams: Array<number> = [];
+  const peerEnded: Array<() => void> = [];
+  const acceptWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
   responder = createMeshChannel({
     ...pair.responder,
     role: "responder",
@@ -39,7 +45,16 @@ function channelPair() {
     },
     accept: (streamId) => {
       responderStreams.push(streamId);
-      return silent;
+      for (const waiter of acceptWaiters.filter((each) => each.count === responderStreams.length)) {
+        waiter.resolve();
+      }
+      return {
+        ...silent,
+        end: () => {
+          if (options.endBack === true) responder?.end(streamId);
+          for (const done of peerEnded.splice(0)) done();
+        },
+      };
     },
     onClose: () => {},
   });
@@ -52,14 +67,32 @@ function channelPair() {
     },
     onClose: () => {},
   });
-  return { initiator, responder, responderStreams };
+  /** Settles once the responder has read the next END. */
+  const peerReadEnd = () =>
+    new Promise<void>((resolve) => {
+      peerEnded.push(resolve);
+    });
+  /** Settles once the responder has taken `count` streams. */
+  const accepted = (count: number) =>
+    responderStreams.length >= count
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          acceptWaiters.push({ count, resolve });
+        });
+  return { initiator, responder, responderStreams, peerReadEnd, accepted };
 }
 
 const fill = (channel: MeshChannel) =>
   Array.from({ length: MESH_MAX_STREAMS }, () => channel.open("http", EMPTY, silent));
 
+const first = (ids: ReadonlyArray<number>) => {
+  const [id] = ids;
+  if (id === undefined) throw new Error("no stream");
+  return id;
+};
+
 describe("a channel's room for streams", () => {
-  it("is full at the cap both ends share, and not once a stream goes or the channel closes", () => {
+  it("is full at the cap on this side's own opens, and not once a stream goes or the channel closes", () => {
     const { initiator } = channelPair();
     const ids = Array.from({ length: MESH_MAX_STREAMS - 1 }, () =>
       initiator.open("http", EMPTY, silent),
@@ -67,29 +100,69 @@ describe("a channel's room for streams", () => {
     expect(initiator.full).toBe(false);
     initiator.open("http", EMPTY, silent);
     expect(initiator.full).toBe(true);
-    const [first] = ids;
-    if (first === undefined) throw new Error("no stream");
-    initiator.reset(first, "cancel");
+    initiator.reset(first(ids), "cancel");
     expect(initiator.full).toBe(false);
     initiator.open("http", EMPTY, silent);
     initiator.close();
     expect(initiator.full).toBe(false);
   });
 
+  it("is not full on a side holding the peer's streams, which its own cap does not count", async () => {
+    const pair = channelPair();
+    fill(pair.initiator);
+    await pair.accepted(MESH_MAX_STREAMS);
+    expect({ accepted: pair.responder.streams, full: pair.responder.full }).toEqual({
+      accepted: MESH_MAX_STREAMS,
+      full: false,
+    });
+  });
+
+  it.each([
+    ["this side ends first", false],
+    ["the peer ends first", true],
+  ] as const)(
+    "frees a stream both sides end cleanly, whichever ends first (%s)",
+    async (_order, peerFirst) => {
+      const pair = channelPair({ endBack: !peerFirst });
+      // The first stream reports when the peer's END reaches this side.
+      let peerEndArrived: () => void = () => {};
+      const peerEndRead = new Promise<void>((resolve) => {
+        peerEndArrived = resolve;
+      });
+      const id = pair.initiator.open("http", EMPTY, { ...silent, end: () => peerEndArrived() });
+      for (let more = 1; more < MESH_MAX_STREAMS; more += 1)
+        pair.initiator.open("http", EMPTY, silent);
+      await pair.accepted(MESH_MAX_STREAMS);
+      const freed = pair.initiator.whenStreamFreed();
+      if (peerFirst) {
+        pair.responder.end(id);
+        await peerEndRead;
+        expect(pair.initiator.full).toBe(true);
+        pair.initiator.end(id);
+      } else {
+        const peerRead = pair.peerReadEnd();
+        pair.initiator.end(id);
+        await peerRead;
+      }
+      await freed;
+      expect({ full: pair.initiator.full, streams: pair.initiator.streams }).toEqual({
+        full: false,
+        streams: MESH_MAX_STREAMS - 1,
+      });
+    },
+  );
+
   it("frees its waiters when a stream is reset here, reset by the peer, or the channel closes", async () => {
     const here = channelPair();
-    const [mine] = fill(here.initiator);
-    if (mine === undefined) throw new Error("no stream");
+    const mine = first(fill(here.initiator));
     const freedHere = here.initiator.whenStreamFreed();
     here.initiator.reset(mine, "cancel");
     await freedHere;
 
     const peer = channelPair();
     fill(peer.initiator);
-    // Let the OPENs reach the peer, then have it reset one.
-    await new Promise<void>((resolve) => queueMicrotask(resolve));
-    const [theirs] = peer.responderStreams;
-    if (theirs === undefined) throw new Error("no stream reached the peer");
+    await peer.accepted(MESH_MAX_STREAMS);
+    const theirs = first(peer.responderStreams);
     const freedByPeer = peer.initiator.whenStreamFreed();
     peer.responder.reset(theirs, "cancel");
     await freedByPeer;
@@ -111,56 +184,134 @@ describe("a channel's room for streams", () => {
     expect(initiator.full).toBe(true);
   });
 
-  it("frees a waiter whose signal aborts", async () => {
+  it("frees a waiter whose signal aborts, or had already aborted", async () => {
     const { initiator } = channelPair();
     fill(initiator);
     const abort = new AbortController();
     const freed = initiator.whenStreamFreed(abort.signal);
     abort.abort();
     await freed;
+    await initiator.whenStreamFreed(abort.signal);
+  });
+
+  it("leaves no listener on a waiter's signal once it is freed, however often it waits", async () => {
+    const { initiator } = channelPair();
+    fill(initiator);
+    const abort = new AbortController();
+    const added = vi.spyOn(abort.signal, "addEventListener");
+    const removed = vi.spyOn(abort.signal, "removeEventListener");
+    for (let wake = 0; wake < 12; wake += 1) {
+      const freed = initiator.whenStreamFreed(abort.signal);
+      initiator.wakeStreamWaiters();
+      await freed;
+    }
+    expect({ added: added.mock.calls.length, removed: removed.mock.calls.length }).toEqual({
+      added: 12,
+      removed: 12,
+    });
+  });
+});
+
+describe("a retired channel", () => {
+  it("opens no new stream, wakes its waiters, and keeps the streams it has", async () => {
+    const { initiator } = channelPair();
+    const ids = fill(initiator);
+    const freed = initiator.whenStreamFreed();
+    initiator.retire();
+    await freed;
+    expect({
+      retired: initiator.retired,
+      open: reasonOf(() => initiator.open("http", EMPTY, silent)),
+      streams: initiator.streams,
+      sent: (() => {
+        initiator.send(first(ids), Uint8Array.of(1));
+        return "sent";
+      })(),
+    }).toEqual({ retired: true, open: "channel_closed", streams: MESH_MAX_STREAMS, sent: "sent" });
+    // Nothing frees room on a retired channel for this side, so a waiter there is let go at once.
+    await initiator.whenStreamFreed();
   });
 });
 
 describe("waiting for a stream", () => {
-  it("takes the channel at once while it has room", async () => {
+  const opener = (channel: MeshChannel) => {
+    channel.open("http", EMPTY, silent);
+    return channel;
+  };
+
+  it("opens on the current channel at once while it has room", async () => {
     const { initiator } = channelPair();
-    expect(
-      await waitForMeshStream({
-        channel: () => Promise.resolve(initiator),
-        open: (channel) => channel,
-      }),
-    ).toBe(initiator);
+    const fresh = () => Promise.reject(new Error("asked for a fresh channel"));
+    expect(await waitForMeshStream({ current: () => initiator, fresh, open: opener })).toBe(
+      initiator,
+    );
   });
 
-  it("waits at the cap and takes the same channel once one of its streams goes", async () => {
+  it("asks for a fresh channel when it holds none, or one that closed or retired", async () => {
+    for (const state of ["none", "closed", "retired"] as const) {
+      const held = channelPair().initiator;
+      if (state === "closed") held.close();
+      if (state === "retired") held.retire();
+      const fresh = channelPair().initiator;
+      const opened = await waitForMeshStream({
+        current: () => (state === "none" ? undefined : held),
+        fresh: () => Promise.resolve(fresh),
+        open: opener,
+      });
+      expect({ state, opened: opened === fresh }).toEqual({ state, opened: true });
+    }
+  });
+
+  it("waits at the cap and opens on the same channel once one of its streams goes", async () => {
     const { initiator } = channelPair();
-    const [first] = fill(initiator);
-    if (first === undefined) throw new Error("no stream");
-    let asked = 0;
+    const id = first(fill(initiator));
     const waiting = waitForMeshStream({
-      channel: () => {
-        asked += 1;
-        return Promise.resolve(initiator);
-      },
-      open: (channel) => channel,
+      current: () => initiator,
+      fresh: () => Promise.reject(new Error("asked for a fresh channel")),
+      open: opener,
     });
     await Promise.resolve();
-    initiator.reset(first, "cancel");
-    expect({ channel: await waiting, full: initiator.full, asked }).toEqual({
+    initiator.reset(id, "cancel");
+    expect({ channel: await waiting, streams: initiator.streams }).toEqual({
       channel: initiator,
-      full: false,
-      asked: 2,
+      streams: MESH_MAX_STREAMS,
     });
+  });
+
+  it("moves to a fresh channel when the one it waits on retires", async () => {
+    const held = channelPair().initiator;
+    fill(held);
+    const fresh = channelPair().initiator;
+    const waiting = waitForMeshStream({
+      current: () => held,
+      fresh: () => Promise.resolve(fresh),
+      open: opener,
+    });
+    await Promise.resolve();
+    held.retire();
+    expect(await waiting).toBe(fresh);
+  });
+
+  it("refuses a fresh channel that takes no new streams, rather than wait on it for ever", async () => {
+    const retired = channelPair().initiator;
+    retired.retire();
+    await expect(
+      waitForMeshStream({
+        current: () => undefined,
+        fresh: () => Promise.resolve(retired),
+        open: opener,
+      }),
+    ).rejects.toMatchObject({ reason: "channel_closed" });
   });
 
   it("lets only as many woken waiters open as there is room, the rest waiting on", async () => {
     const { initiator } = channelPair();
-    const [first] = fill(initiator);
-    if (first === undefined) throw new Error("no stream");
+    const id = first(fill(initiator));
     const opened: Array<string> = [];
     const waiter = (name: string) =>
       waitForMeshStream({
-        channel: () => Promise.resolve(initiator),
+        current: () => initiator,
+        fresh: () => Promise.reject(new Error("asked for a fresh channel")),
         open: (channel) => {
           channel.open("http", EMPTY, silent);
           opened.push(name);
@@ -170,7 +321,7 @@ describe("waiting for a stream", () => {
     void waiter("two");
     await Promise.resolve();
     // One stream goes: both waiters wake, and the room is one stream.
-    initiator.reset(first, "cancel");
+    initiator.reset(id, "cancel");
     await one;
     expect({ opened, streams: initiator.streams }).toEqual({
       opened: ["one"],
@@ -178,28 +329,14 @@ describe("waiting for a stream", () => {
     });
   });
 
-  it("asks again after a wake, so a caller can hand out a fresh channel in place of a drained one", async () => {
-    const drained = channelPair().initiator;
-    const fresh = channelPair().initiator;
-    fill(drained);
-    let current = drained;
-    const waiting = waitForMeshStream({
-      channel: () => Promise.resolve(current),
-      open: (channel) => channel,
-    });
-    await Promise.resolve();
-    current = fresh;
-    drained.wakeStreamWaiters();
-    expect(await waiting).toBe(fresh);
-  });
-
   it("gives up with the signal's reason when it aborts while waiting, or had already aborted", async () => {
     const { initiator } = channelPair();
     fill(initiator);
     const abort = new AbortController();
     const waiting = waitForMeshStream({
-      channel: () => Promise.resolve(initiator),
-      open: (channel) => channel,
+      current: () => initiator,
+      fresh: () => Promise.reject(new Error("asked for a fresh channel")),
+      open: opener,
       signal: abort.signal,
     });
     await Promise.resolve();
@@ -208,10 +345,32 @@ describe("waiting for a stream", () => {
     await expect(waiting).rejects.toBe(reason);
     await expect(
       waitForMeshStream({
-        channel: () => Promise.resolve(initiator),
-        open: (channel) => channel,
+        current: () => initiator,
+        fresh: () => Promise.reject(new Error("asked for a fresh channel")),
+        open: opener,
         signal: abort.signal,
       }),
     ).rejects.toBe(reason);
+  });
+
+  it("opens nothing when the signal aborts while a fresh channel is fetched", async () => {
+    const abort = new AbortController();
+    const reason = new Error("caller gave up");
+    const fresh = channelPair().initiator;
+    let opened = false;
+    const waiting = waitForMeshStream({
+      current: () => undefined,
+      fresh: async () => {
+        abort.abort(reason);
+        return fresh;
+      },
+      open: (channel) => {
+        opened = true;
+        return channel;
+      },
+      signal: abort.signal,
+    });
+    await expect(waiting).rejects.toBe(reason);
+    expect({ opened, streams: fresh.streams }).toEqual({ opened: false, streams: 0 });
   });
 });
