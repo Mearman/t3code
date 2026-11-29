@@ -22,7 +22,7 @@ const EMPTY = new Uint8Array(0);
 /** The side that knows the responder's static key in advance and sends first. */
 export interface NkInitiator {
   /** `-> e, es`: the first handshake message. It carries no payload. */
-  writeFirst(): Uint8Array;
+  writeFirst(): Uint8Array<ArrayBuffer>;
   /** `<- e, ee`: reads the reply, completing the handshake. */
   readSecond(message: Uint8Array): {
     readonly payload: Uint8Array;
