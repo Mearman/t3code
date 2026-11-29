@@ -2,9 +2,9 @@
 export const MESH_MAX_MESSAGE_BYTES = 2 + 65_535;
 
 /**
- * Cuts one turn's records into messages: odd-indexed records (and a lone record) have their length
- * header split across two messages, the rest go whole, starting a new message when one would pass a
- * whole record, so large and small headers are read both split and whole.
+ * Cuts one turn's records into messages: records at indices 1 mod 4 (and a lone record) have their
+ * length header split across two messages, those at 3 mod 4 their body, and the rest go whole beside
+ * them, so a message holds a whole record and part of the next; no message passes a whole record.
  */
 export function meshMessageCuts(
   records: ReadonlyArray<Uint8Array>,
@@ -30,10 +30,15 @@ export function meshMessageCuts(
     currentBytes += part.length;
   };
   records.forEach((record, index) => {
-    if ((index % 2 === 1 || records.length === 1) && record.length > 1) {
+    if ((index % 4 === 1 || records.length === 1) && record.length > 1) {
       append(record.subarray(0, 1));
       flush();
       append(record.subarray(1));
+    } else if (index % 4 === 3 && record.length > 4) {
+      const middle = Math.floor(record.length / 2);
+      append(record.subarray(0, middle));
+      flush();
+      append(record.subarray(middle));
     } else {
       append(record);
     }
