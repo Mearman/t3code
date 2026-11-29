@@ -19,6 +19,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "./DirectEndpoints.ts";
+import { realInterfaces } from "../mesh/MeshDiscoveryTransport.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 import { readIsolatedLinuxBridges, resolveBoundEndpoints } from "./DirectEndpoints.ts";
 
@@ -137,7 +138,7 @@ describe("resolveBoundEndpoints", () => {
         host: "0.0.0.0",
         port: 3773,
         interfaces,
-        isolatedBridges: new Set(["fhciowner"]),
+        bridges: { isolated: new Set(["fhciowner"]), ports: new Set() },
       }),
     ).toEqual([
       { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
@@ -353,7 +354,7 @@ describe("resolveBoundEndpoints over IPv6", () => {
     const urls = resolveBoundEndpoints({
       ...wildcard,
       interfaces,
-      isolatedBridges: new Set(["isolated0"]),
+      bridges: { isolated: new Set(["isolated0"]), ports: new Set() },
     }).map((endpoint) => endpoint.httpBaseUrl);
     expect(urls.filter((url) => url.includes("["))).toEqual(["http://[fd00:1::10]:3773/"]);
   });
@@ -416,6 +417,57 @@ describe("resolveBoundEndpoints over IPv6", () => {
     for (const host of ["2001:db8::10", "fe80::1"]) {
       expect(resolveBoundEndpoints({ ...wildcard, host, interfaces: WITH_ULA })).toEqual([]);
     }
+  });
+});
+
+describe("interfaces discovery and direct endpoints both skip", () => {
+  const ipv4 = (address: string, mac = "aa:bb:cc:dd:ee:ff") => [
+    {
+      address,
+      netmask: "255.255.255.0",
+      family: "IPv4" as const,
+      mac,
+      internal: false,
+      cidr: `${address}/24`,
+    },
+  ];
+  const table = {
+    en0: ipv4("192.168.1.10"),
+    vmbr0: ipv4("192.168.1.20"),
+    docker0: ipv4("172.17.0.1", "02:42:ac:11:00:01"),
+    "br-3f2a1b": ipv4("172.18.0.1"),
+    veth123: ipv4("172.19.0.1"),
+    awdl0: ipv4("10.1.0.1"),
+    llw0: ipv4("10.2.0.1"),
+    incusbr0: ipv4("10.3.0.1"),
+    eno1: ipv4("10.4.0.1"),
+    "VirtualBox-Host-Only": ipv4("192.168.56.1", "0A:00:27:00:01:01"),
+    tailscale0: ipv4("100.70.1.2", "00:00:00:00:00:00"),
+  };
+  const bridges = { isolated: new Set(["incusbr0"]), ports: new Set(["eno1"]) };
+
+  it("agree on every row, for each platform", () => {
+    for (const platform of ["linux", "darwin", "win32"] as const) {
+      const endpoints = resolveBoundEndpoints({
+        platform,
+        host: "0.0.0.0",
+        port: 3773,
+        interfaces: table,
+        bridges,
+      }).map((endpoint) => new URL(endpoint.httpBaseUrl).hostname);
+      const discovery = realInterfaces(table, platform, bridges).map((entry) => entry.address);
+      expect(endpoints.toSorted()).toEqual(discovery.toSorted());
+    }
+    const linux = realInterfaces(table, "linux", bridges).map((entry) => entry.address);
+    // Windows host-only adapters are told apart by their hardware address on Windows only.
+    expect(linux.toSorted()).toEqual([
+      "100.70.1.2",
+      "192.168.1.10",
+      "192.168.1.20",
+      "192.168.56.1",
+    ]);
+    const windows = realInterfaces(table, "win32", bridges).map((entry) => entry.address);
+    expect(windows).not.toContain("192.168.56.1");
   });
 });
 

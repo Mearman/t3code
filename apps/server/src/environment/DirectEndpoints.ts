@@ -28,9 +28,8 @@ import * as ServerEnvironment from "./ServerEnvironment.ts";
 import {
   isLoopbackHost,
   isPrivateNetworkAddress,
-  isTunnelInterface,
-  isVirtualInterface,
-  WINDOWS_HOST_ADAPTER_MAC,
+  type LinuxBridges,
+  realInterfaceGroups,
 } from "../startupAccess.ts";
 
 type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
@@ -73,7 +72,7 @@ export function resolveBoundEndpoints(input: {
   readonly interfaces: NetworkInterfacesMap;
   /** A cloud VM's private network is its provider's, which no client shares. */
   readonly onCloudVm?: boolean;
-  readonly isolatedBridges?: ReadonlySet<string>;
+  readonly bridges?: LinuxBridges;
 }): ReadonlyArray<ServerDirectEndpoint> {
   if (isLoopbackHost(input.host)) return [];
   const tailscaleAddresses = new Set(
@@ -81,13 +80,8 @@ export function resolveBoundEndpoints(input: {
       isTailscaleInterface(name, entries) ? entries.map((entry) => entry.address) : [],
     ),
   );
-  const eligible = Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
-    isVirtualInterface(name, input.platform) || input.isolatedBridges?.has(name)
-      ? []
-      : [{ entries, tunnel: isTunnelInterface(name, entries) }],
-  );
-  const usable = (entry: NodeOS.NetworkInterfaceInfo) =>
-    !entry.internal && !(input.platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac));
+  const eligible = realInterfaceGroups(input.interfaces, input.platform, input.bridges);
+  const usable = (entry: NodeOS.NetworkInterfaceInfo) => !entry.internal;
   // A tunnel has no link: only its IPv4 address (a tailnet) is advertised, never its IPv6 ones.
   const ipv6Held = eligible.flatMap(({ entries, tunnel }) =>
     tunnel
@@ -165,6 +159,25 @@ export const readIsolatedLinuxBridges = Effect.fn("DirectEndpoints.readIsolatedL
 );
 
 /**
+ * What sysfs says about Linux bridges: isolated ones (see `readIsolatedLinuxBridges`) and the
+ * interfaces enslaved to one, which have a `brport` directory.
+ */
+export const readLinuxBridges = Effect.fn("DirectEndpoints.readLinuxBridges")(function* (
+  names: ReadonlyArray<string>,
+  root = SYSFS_NET,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const isolated = yield* readIsolatedLinuxBridges(names, root);
+  const ports = new Set<string>();
+  for (const name of names) {
+    if (yield* fs.exists(`${root}/${name}/brport`).pipe(Effect.orElseSucceed(() => false))) {
+      ports.add(name);
+    }
+  }
+  return { isolated, ports } satisfies LinuxBridges;
+});
+
+/**
  * AWS, GCP, Azure, DigitalOcean, Hetzner, Linode, Vultr, and Oracle all serve
  * instance metadata at this address. A plain TCP connect skips HTTP proxies,
  * which would otherwise answer for a machine that is not in a cloud.
@@ -210,9 +223,9 @@ export const make = Effect.gen(function* () {
   const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
     const interfaces = NodeOS.networkInterfaces();
-    const isolatedBridges =
+    const bridges =
       platform === "linux" && isWildcardHost(config.host)
-        ? yield* readIsolatedLinuxBridges(Object.keys(interfaces)).pipe(
+        ? yield* readLinuxBridges(Object.keys(interfaces)).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
           )
         : undefined;
@@ -223,7 +236,7 @@ export const make = Effect.gen(function* () {
         port: config.port,
         interfaces,
         onCloudVm: yield* onCloudVm,
-        ...(isolatedBridges === undefined ? {} : { isolatedBridges }),
+        ...(bridges === undefined ? {} : { bridges }),
       }),
     ];
     const servedUrl = yield* Ref.get(servedEndpoint);

@@ -51,7 +51,7 @@ const VIRTUAL_INTERFACE =
   /^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|lxcbr|lxdbr|bridge[1-9]\d\d|awdl|llw)/;
 
 // VirtualBox and VMware host-only adapters on Windows. Their names are mutable; Linux bridges can inherit these MACs.
-export const WINDOWS_HOST_ADAPTER_MAC = /^(0a:00:27|00:50:56:c0:00):/i;
+const WINDOWS_HOST_ADAPTER_MAC = /^(0a:00:27|00:50:56:c0:00):/i;
 
 /**
  * systemd-nspawn's `ve-*`/`vz-*` and NixOS containers' `vb-*` name host-side
@@ -60,25 +60,62 @@ export const WINDOWS_HOST_ADAPTER_MAC = /^(0a:00:27|00:50:56:c0:00):/i;
  */
 const LINUX_CONTAINER_INTERFACE = /^(ve-|vb-|vz-)/;
 
-export const isVirtualInterface = (name: string, platform: NodeJS.Platform): boolean =>
+const isVirtualInterface = (name: string, platform: NodeJS.Platform): boolean =>
   VIRTUAL_INTERFACE.test(name) || (platform === "linux" && LINUX_CONTAINER_INTERFACE.test(name));
 
 const TUNNEL_NAME = /^(utun|tun|tap|tailscale|wg|ppp|ipsec|gif|stf|sit|ip6tnl|vti|wireguard)/i;
 const NO_HARDWARE_ADDRESS = "00:00:00:00:00:00";
 
 /**
- * A tunnel (VPN, TUN device) has no link: nothing on it shares a network with this machine, so its
- * IPv6 addresses are never announced and take no discovery socket. It is a device named as one or
- * with no hardware address, whatever the platform calls it. Its IPv4 addresses are kept: a tailnet
- * is one more set of addresses.
+ * A tunnel: a device named as one, or with no hardware address. Its IPv6 link-local address names
+ * no network, so IPv6 on it is skipped; its IPv4 address is configured on purpose and is kept.
+ * Misses VPNs with a hardware address and a generic name; see `docs/internals/18_mesh.md`.
  */
-export const isTunnelInterface = (
-  name: string,
-  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
-) =>
+const isTunnelInterface = (name: string, entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>) =>
   TUNNEL_NAME.test(name) ||
   (entries.length > 0 &&
     entries.every((entry) => !entry.internal && entry.mac === NO_HARDWARE_ADDRESS));
+
+/** Linux bridge facts read from sysfs; see `readLinuxBridges`. */
+export interface LinuxBridges {
+  /** Bridges with no port that reaches hardware, such as a container network under any name. */
+  readonly isolated: ReadonlySet<string>;
+  /** Interfaces enslaved to a bridge: the bridge carries the link's address, not the port. */
+  readonly ports: ReadonlySet<string>;
+}
+
+export const NO_LINUX_BRIDGES: LinuxBridges = { isolated: new Set(), ports: new Set() };
+
+/**
+ * The one definition of which interfaces are real networks, shared by direct endpoints and
+ * discovery: not a container or VM network, peer-to-peer link, isolated bridge or bridge port, and
+ * without Windows host-only adapter addresses. Loopback is kept, as its caller decides what it is
+ * for; `tunnel` says the interface is one (see `isTunnelInterface`).
+ */
+export const realInterfaceGroups = (
+  interfaces: NetworkInterfacesMap,
+  platform: NodeJS.Platform,
+  bridges: LinuxBridges = NO_LINUX_BRIDGES,
+): ReadonlyArray<{
+  readonly name: string;
+  readonly entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>;
+  readonly tunnel: boolean;
+}> =>
+  Object.entries(interfaces).flatMap(([name, entries = []]) => {
+    if (
+      isVirtualInterface(name, platform) ||
+      bridges.isolated.has(name) ||
+      bridges.ports.has(name)
+    ) {
+      return [];
+    }
+    const usable = entries.filter(
+      (entry) => !(platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)),
+    );
+    return usable.length === 0
+      ? []
+      : [{ name, entries: usable, tunnel: isTunnelInterface(name, entries) }];
+  });
 
 /**
  * Loopback or private-range IPv4 (LAN, tailnet, CGNAT), not link-local, in

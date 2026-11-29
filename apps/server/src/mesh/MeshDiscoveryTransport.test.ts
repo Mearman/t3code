@@ -4,6 +4,7 @@ import * as NodeDgram from "node:dgram";
 import * as NodeOS from "node:os";
 
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -14,6 +15,8 @@ import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+
+import type { LinuxBridges } from "../startupAccess.ts";
 
 import {
   acceptsDiscoverySource,
@@ -29,6 +32,9 @@ import {
 } from "./MeshDiscoveryTransport.ts";
 
 type Interfaces = ReturnType<typeof NodeOS.networkInterfaces>;
+
+const udpLayer = (options?: Parameters<typeof layerUdp>[0]) =>
+  layerUdp(options).pipe(Layer.provide(NodeFileSystem.layer));
 
 const LAN = { address: "192.168.1.10", netmask: "255.255.255.0" };
 const SLASH_64 = "ffff:ffff:ffff:ffff::";
@@ -82,7 +88,7 @@ const openWith = (options: Parameters<typeof layerUdp>[0]) =>
   Effect.gen(function* () {
     const received = yield* Queue.unbounded<{ text: string; source: string }>();
     const changes = yield* Ref.make(0);
-    const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(layerUdp(options)));
+    const transport = yield* MeshDiscoveryTransport.pipe(Effect.provide(udpLayer(options)));
     const session = yield* transport.open({
       onDatagram: (bytes, source) =>
         Queue.offer(received, { text: new TextDecoder().decode(bytes), source }).pipe(
@@ -204,7 +210,7 @@ describe("UDP discovery transport", () => {
         const receiveBuffer = 4;
         const transport = yield* MeshDiscoveryTransport.pipe(
           Effect.provide(
-            layerUdp({
+            udpLayer({
               port,
               receiveBuffer,
               networkInterfaces: () => ({ [host.name]: [host.entry] }),
@@ -252,7 +258,7 @@ describe("UDP discovery transport", () => {
         const vias: Array<string> = [];
         const transport = yield* MeshDiscoveryTransport.pipe(
           Effect.provide(
-            layerUdp({
+            udpLayer({
               port,
               pollInterval: "10 millis",
               networkInterfaces: () =>
@@ -398,6 +404,8 @@ class FakeHost {
   readonly senderFailures = new Map<string, Array<string>>();
   readonly joinFailures = new Map<string, Array<string>>();
   readonly closed = new Set<FakeSocket>();
+  /** Addresses that no longer resolve to an interface, as after it is unplugged. */
+  readonly unresolvable = new Set<string>();
   readonly receiverFailures: Partial<Record<"udp4" | "udp6", string>>;
   readonly platform: NodeJS.Platform;
   readonly zones: ReadonlyMap<string, number>;
@@ -417,6 +425,27 @@ class FakeHost {
   /** The next joins at `address` fail with each of `codes`, in turn. */
   failJoin(address: string, ...codes: ReadonlyArray<string>) {
     this.joinFailures.set(address, [...codes]);
+  }
+  /**
+   * The interface behind `address` goes away: the kernel drops its membership, and the address
+   * stops resolving. `stale` keeps the membership, as macOS does for an address that changed.
+   */
+  vanish(type: "udp4" | "udp6", group: string, address: string, stale = false) {
+    this.unresolvable.add(address);
+    if (!stale) this.joined.delete(`${type} ${group} ${address}`);
+  }
+  /**
+   * A leave by an address that no longer resolves. Linux IPv6 reads the zone as scope zero and
+   * macOS IPv4 matches the group on a null interface; each then drops the first membership of the
+   * group, which belongs to another interface. Other combinations refuse the leave.
+   */
+  leaveUnresolvable(type: "udp4" | "udp6", group: string) {
+    const takes =
+      (type === "udp6" && this.platform === "linux") ||
+      (type === "udp4" && this.platform === "darwin");
+    const first = [...this.joined].find((key) => key.startsWith(`${type} ${group} `));
+    if (!takes || first === undefined) throw fakeSocketError("EADDRNOTAVAIL");
+    this.joined.delete(first);
   }
   /** Sockets created and not closed: each one holds a descriptor. */
   openSockets() {
@@ -480,6 +509,7 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
   addMembership(group: string, address: string) {
     this.host.log.push(`${this.role} join ${group} ${address}`);
     this.host.checkScope(address);
+    if (this.host.unresolvable.has(address)) throw fakeSocketError("EADDRNOTAVAIL");
     const failure = this.host.joinFailures.get(address)?.shift();
     if (failure !== undefined) throw fakeSocketError(failure);
     const key = `${this.options.type} ${group} ${address}`;
@@ -488,8 +518,11 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
   }
   dropMembership(group: string, address: string) {
     this.host.log.push(`${this.role} leave ${group} ${address}`);
-    const key = `${this.options.type} ${group} ${address}`;
-    if (!this.host.joined.delete(key)) throw fakeSocketError("EADDRNOTAVAIL");
+    const type = this.options.type === "udp6" ? "udp6" : "udp4";
+    if (this.host.unresolvable.has(address)) return this.host.leaveUnresolvable(type, group);
+    if (!this.host.joined.delete(`${type} ${group} ${address}`)) {
+      throw fakeSocketError("EADDRNOTAVAIL");
+    }
   }
   setMulticastInterface(address: string) {
     this.host.checkScope(address);
@@ -527,12 +560,16 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
 const fakeNetwork = (
   host: FakeHost,
   interfaces: () => Interfaces,
-  extra: { readonly receiveBuffer?: number } = {},
+  extra: {
+    readonly receiveBuffer?: number;
+    readonly readBridges?: (names: ReadonlyArray<string>) => Effect.Effect<LinuxBridges>;
+  } = {},
 ) =>
-  layerUdp({
+  udpLayer({
     port: 41763,
     pollInterval: "10 seconds",
     networkInterfaces: interfaces,
+    readBridges: () => Effect.succeed({ isolated: new Set(), ports: new Set() }),
     ...extra,
     createSocket: (socketOptions) => {
       const socket = new FakeSocket(socketOptions, host);
@@ -778,8 +815,9 @@ describe("IPv6 discovery transport", () => {
             current = {};
             yield* TestClock.adjust("10 seconds");
             expect(changes).toBe(3);
-            expect(host.log.at(-2)).toBe("v6 receiver leave ff02::5433 fe80::1%en0");
-            expect(host.log.at(-1)).toBe("v6 sender close");
+            const v6 = host.log.filter((line) => line.startsWith("v6"));
+            expect(v6.at(-2)).toBe("v6 receiver leave ff02::5433 fe80::1%en0");
+            expect(v6.at(-1)).toBe("v6 sender close");
           }),
       );
     }),
@@ -874,6 +912,8 @@ describe("IPv6 discovery transport", () => {
               entryOf("fd7a:115c:a1e0::5", "IPv6", SLASH_64, 5, none),
             ],
             tun0: [entryOf("fe80::6", "IPv6", SLASH_64, 6)],
+            // Windows names its adapters in capitals.
+            Tailscale: [entryOf("fe80::8", "IPv6", SLASH_64, 8)],
             // A name no pattern lists: it has no hardware address, which a tunnel has not.
             corp: [entryOf("fe80::7", "IPv6", SLASH_64, 7, none)],
           })),
@@ -1009,6 +1049,221 @@ describe("IPv6 discovery transport", () => {
             expect(host.openSockets()).not.toContain(v6Senders[0]);
           }),
       );
+    }),
+  );
+  it.effect("keeps the other interface's membership when one goes away on Linux (IPv6)", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost(
+        "linux",
+        {},
+        new Map([
+          ["en0", 14],
+          ["eth1", 15],
+        ]),
+      );
+      const both: Interfaces = {
+        en0: [entryOf("fe80::1", "IPv6", SLASH_64, 14)],
+        eth1: [entryOf("fe80::2", "IPv6", SLASH_64, 15)],
+      };
+      let current = both;
+      yield* withSession(
+        fakeNetwork(host, () => current),
+        noHandlers,
+        () =>
+          Effect.gen(function* () {
+            host.vanish("udp6", GROUP6, "fe80::2%eth1");
+            current = { en0: both.en0 ?? [] };
+            yield* TestClock.adjust("10 seconds");
+            expect([...host.joined]).toEqual([`udp6 ${GROUP6} fe80::1%en0`]);
+          }),
+      );
+    }),
+  );
+
+  it.effect(
+    "keeps the other interface's membership when an address goes away on macOS (IPv4)",
+    () =>
+      Effect.gen(function* () {
+        const host = new FakeHost("darwin");
+        const en1 = entryOf("192.168.2.5", "IPv4", "255.255.255.0");
+        let current: Interfaces = {
+          en0: [entryOf("192.168.1.10", "IPv4", "255.255.255.0")],
+          en1: [en1],
+        };
+        const en0 = current.en0 ?? [];
+        yield* withSession(
+          fakeNetwork(host, () => current),
+          noHandlers,
+          () =>
+            Effect.gen(function* () {
+              host.vanish("udp4", "239.255.84.51", "192.168.2.5");
+              current = { en0 };
+              yield* TestClock.adjust("10 seconds");
+              expect([...host.joined]).toEqual(["udp4 239.255.84.51 192.168.1.10"]);
+            }),
+        );
+      }),
+  );
+
+  it.effect("rejoins at the next poll a membership the rebuild could not restore", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost(
+        "linux",
+        {},
+        new Map([
+          ["en0", 14],
+          ["eth1", 15],
+        ]),
+      );
+      const both: Interfaces = {
+        en0: [entryOf("fe80::1", "IPv6", SLASH_64, 14)],
+        eth1: [entryOf("fe80::2", "IPv6", SLASH_64, 15)],
+      };
+      let current = both;
+      yield* withSession(
+        fakeNetwork(host, () => current),
+        noHandlers,
+        () =>
+          Effect.gen(function* () {
+            host.failJoin("fe80::1%en0", "ENOBUFS");
+            host.vanish("udp6", GROUP6, "fe80::2%eth1");
+            current = { en0: both.en0 ?? [] };
+            yield* TestClock.adjust("10 seconds");
+            yield* TestClock.adjust("10 seconds");
+            // Joined at start, again by the rebuild (which failed), and again by the verification.
+            expect(
+              host.log.filter((line) => line === `v6 receiver join ${GROUP6} fe80::1%en0`),
+            ).toHaveLength(3);
+            expect([...host.joined]).toEqual([`udp6 ${GROUP6} fe80::1%en0`]);
+          }),
+      );
+    }),
+  );
+
+  it.effect("counts a join the interface already holds as joined", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("darwin");
+      host.failJoin("192.168.1.10", "EADDRINUSE");
+      yield* withSession(
+        fakeNetwork(host, () => ({ en0: [entryOf("192.168.1.10", "IPv4", "255.255.255.0")] })),
+        noHandlers,
+        () =>
+          Effect.sync(() =>
+            expect(host.log.filter((line) => line.startsWith("v4 sender via"))).toEqual([
+              "v4 sender via 192.168.1.10",
+            ]),
+          ),
+      );
+    }),
+  );
+
+  it.effect("opens one IPv6 sender on a bridge and none on its port", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      const bridges: LinuxBridges = { isolated: new Set(), ports: new Set(["eno1"]) };
+      yield* withSession(
+        fakeNetwork(
+          host,
+          () => ({
+            br0: [entryOf("fe80::1", "IPv6", SLASH_64, 3), entryOf("fd00::1", "IPv6", SLASH_64, 3)],
+            eno1: [entryOf("fe80::2", "IPv6", SLASH_64, 2)],
+          }),
+          { readBridges: () => Effect.succeed(bridges) },
+        ),
+        noHandlers,
+        () => Effect.void,
+      );
+      expect(host.log.filter((line) => line.startsWith("v6 sender bind"))).toEqual([
+        "v6 sender bind fe80::1%br0",
+      ]);
+    }),
+  );
+
+  it.effect("opens no sender on an isolated bridge", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      const bridges: LinuxBridges = { isolated: new Set(["incusbr0"]), ports: new Set() };
+      yield* withSession(
+        fakeNetwork(host, () => ({ incusbr0: [entryOf("10.9.0.1", "IPv4", "255.255.255.0")] }), {
+          readBridges: () => Effect.succeed(bridges),
+        }),
+        noHandlers,
+        () => Effect.void,
+      );
+      expect(host.log.filter((line) => line.includes(" join "))).toEqual([]);
+    }),
+  );
+
+  it.effect("sends from an address in each IPv4 subnet, whichever the system lists first", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      const vias: Array<string> = [];
+      yield* withSession(
+        fakeNetwork(host, () => ({
+          en0: [
+            entryOf("169.254.3.4", "IPv4", "255.255.0.0"),
+            entryOf("192.168.1.10", "IPv4", "255.255.255.0"),
+          ],
+        })),
+        noHandlers,
+        (session) =>
+          session.broadcast((via) => {
+            vias.push(via.address);
+            return new Uint8Array([1]);
+          }),
+      );
+      expect(host.log.filter((line) => line.startsWith("v4 sender bind")).toSorted()).toEqual([
+        "v4 sender bind 169.254.3.4",
+        "v4 sender bind 192.168.1.10",
+      ]);
+      expect(vias.toSorted()).toEqual(["169.254.3.4", "192.168.1.10"]);
+    }),
+  );
+
+  it.effect("announces an IPv4 address added to an interface after start", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      const first = entryOf("192.168.1.10", "IPv4", "255.255.255.0");
+      let current: Interfaces = { en0: [first] };
+      const heldSeen: Array<string> = [];
+      yield* withSession(
+        fakeNetwork(host, () => current),
+        noHandlers,
+        (session) =>
+          Effect.gen(function* () {
+            current = { en0: [first, entryOf("192.168.1.11", "IPv4", "255.255.255.0")] };
+            yield* TestClock.adjust("10 seconds");
+            yield* session.broadcast((via) => {
+              heldSeen.push(`${via.held}`);
+              return undefined;
+            });
+          }),
+      );
+      expect(heldSeen).toEqual(["192.168.1.11"]);
+    }),
+  );
+
+  it.effect("logs a new failure episode for an interface that went away and came back", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("linux");
+      host.failSenderBind("fe80::1", "EPERM", "EPERM");
+      let current: Interfaces = EN0_ENTRIES;
+      const warnings: Array<string> = [];
+      const logger = Logger.make<unknown, void>(({ message }) => {
+        if (`${message}`.includes("could not use")) warnings.push(`${message}`);
+      });
+      yield* withSession(
+        fakeNetwork(host, () => current),
+        noHandlers,
+        () =>
+          Effect.gen(function* () {
+            current = {};
+            yield* TestClock.adjust("10 seconds");
+            current = EN0_ENTRIES;
+            yield* TestClock.adjust("10 seconds");
+          }),
+      ).pipe(Effect.provide(Logger.layer([logger])));
+      expect(warnings).toHaveLength(2);
     }),
   );
 });

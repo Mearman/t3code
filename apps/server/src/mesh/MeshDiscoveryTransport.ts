@@ -6,6 +6,7 @@ import {
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -21,10 +22,12 @@ import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import { readLinuxBridges } from "../environment/DirectEndpoints.ts";
 import {
   isPrivateNetworkAddress,
-  isTunnelInterface,
-  isVirtualInterface,
+  type LinuxBridges,
+  NO_LINUX_BRIDGES,
+  realInterfaceGroups,
 } from "../startupAccess.ts";
 
 /** An address and the netmask that defines the network it is on. */
@@ -193,30 +196,29 @@ export interface InterfaceAddress extends MeshInterface {
 }
 
 /**
- * This machine's addresses on real networks, with no container or VPN-app bridge, no peer-to-peer
- * radio link (`awdl`, `llw`, which `isVirtualInterface` lists) and no tunnel's IPv6 addresses.
+ * This machine's addresses on real networks, by the definition direct endpoints share
+ * (`realInterfaceGroups`), and without a tunnel's IPv6 addresses.
  */
 export const realInterfaces = (
   interfaces: NetworkInterfacesMap,
   platform: NodeJS.Platform,
+  bridges: LinuxBridges = NO_LINUX_BRIDGES,
 ): ReadonlyArray<InterfaceAddress> =>
-  Object.entries(interfaces).flatMap(([name, entries = []]) =>
-    isVirtualInterface(name, platform)
-      ? []
-      : entries
-          .filter((entry) => entry.family !== "IPv6" || !isTunnelInterface(name, entries))
-          .map((entry): InterfaceAddress =>
-            entry.family === "IPv6"
-              ? {
-                  name,
-                  address: entry.address,
-                  netmask: entry.netmask,
-                  zone: name,
-                  scopeId: entry.scopeid,
-                  internal: entry.internal,
-                }
-              : { name, address: entry.address, netmask: entry.netmask, internal: entry.internal },
-          ),
+  realInterfaceGroups(interfaces, platform, bridges).flatMap(({ name, entries, tunnel }) =>
+    entries
+      .filter((entry) => entry.family !== "IPv6" || !tunnel)
+      .map((entry): InterfaceAddress =>
+        entry.family === "IPv6"
+          ? {
+              name,
+              address: entry.address,
+              netmask: entry.netmask,
+              zone: name,
+              scopeId: entry.scopeid,
+              internal: entry.internal,
+            }
+          : { name, address: entry.address, netmask: entry.netmask, internal: entry.internal },
+      ),
   );
 
 type Family = "udp4" | "udp6";
@@ -237,10 +239,9 @@ export const scopedAddress = (via: MeshInterface, platform: NodeJS.Platform) => 
 };
 
 /**
- * What to join and send on: one sender per interface and family, since a group is joined once per
- * interface and several senders on one link would each replace the last announcement heard. IPv4
- * sends from the interface's first address and IPv6 from its link-local one. The sender carries
- * the other addresses the interface holds, which are the only ones announced on it.
+ * What to join and send on: one IPv6 sender per interface, from its link-local address, and one
+ * IPv4 sender per subnet, since a peer reads only a source on its own subnet. Each carries the
+ * addresses held in its subnet, which are the only ones announced on it.
  */
 const targetsOf = (entries: ReadonlyArray<InterfaceAddress>) => {
   const external = entries.filter((entry) => !entry.internal);
@@ -250,9 +251,14 @@ const targetsOf = (entries: ReadonlyArray<InterfaceAddress>) => {
     const v4 = onLink.filter((entry) => !NodeNet.isIPv6(entry.address));
     const v6 = onLink.filter((entry) => NodeNet.isIPv6(entry.address));
     const targets: Array<Target> = [];
-    const primary4 = v4[0];
-    if (primary4 !== undefined) {
-      const held = v4.slice(1).map((entry) => entry.address);
+    const placed = new Set<string>();
+    for (const primary4 of v4) {
+      if (placed.has(primary4.address)) continue;
+      const subnet = v4.filter((entry) =>
+        onSameSubnet(entry.address, primary4.address, primary4.netmask),
+      );
+      for (const entry of subnet) placed.add(entry.address);
+      const held = subnet.slice(1).map((entry) => entry.address);
       targets.push({
         key: `${name}/${primary4.address}/${primary4.netmask}/${held.toSorted().join()}`,
         family: "udp4",
@@ -310,6 +316,8 @@ export interface UdpOptions {
   readonly pollInterval?: Duration.Input;
   readonly networkInterfaces?: () => NetworkInterfacesMap;
   readonly createSocket?: (options: NodeDgram.SocketOptions) => DatagramSocket;
+  /** Linux bridge facts for the interfaces named; sysfs by default, and only read on Linux. */
+  readonly readBridges?: (names: ReadonlyArray<string>) => Effect.Effect<LinuxBridges>;
   /** Datagrams held while the handler is busy; the oldest is dropped past it. */
   readonly receiveBuffer?: number;
 }
@@ -340,6 +348,11 @@ export const layerUdp = (options: UdpOptions = {}) =>
     MeshDiscoveryTransport,
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const readBridges =
+        options.readBridges ??
+        ((names: ReadonlyArray<string>) =>
+          readLinuxBridges(names).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)));
       const port = options.port ?? MESH_DISCOVERY_PORT;
       const groups: Record<Family, string> = {
         udp4: options.group ?? MESH_DISCOVERY_MULTICAST_GROUP,
@@ -440,11 +453,54 @@ export const layerUdp = (options: UdpOptions = {}) =>
         // when the interfaces change and not on every poll. A tentative IPv6 address is the
         // exception: it settles without any interface change, so it is retried at each poll.
         const attempted = yield* Ref.make("");
+        // The memberships believed held, by family and scoped address. A leave by an address that
+        // no longer resolves can take another interface's membership (the kernel falls back to
+        // scope zero for IPv6 on Linux and to a null interface for IPv4 on macOS), so after any
+        // leave every membership still wanted is rebuilt from this ledger.
+        const ledger = new Map<string, { readonly family: Family; readonly address: string }>();
+        const joinKey = (family: Family, address: string) => `${family} ${address}`;
+        /** Joins unless the interface already holds the membership; undefined on success. */
+        const tryJoin = (family: Family, address: string) => {
+          try {
+            receivers[family]?.addMembership(groups[family], address);
+          } catch (cause) {
+            if (errorCode(cause) !== "EADDRINUSE") return cause;
+          }
+          ledger.set(joinKey(family, address), { family, address });
+          return undefined;
+        };
+        /** Leaves every membership of `family`, then rejoins those of `retained`. */
+        const rebuild = (family: Family, retained: ReadonlyArray<Target>) => {
+          for (const [key, held] of ledger) {
+            if (held.family !== family) continue;
+            ledger.delete(key);
+            try {
+              receivers[family]?.dropMembership(groups[family], held.address);
+            } catch {
+              // Not held, or gone with its interface.
+            }
+          }
+          return retained.flatMap((target) => {
+            const cause = tryJoin(family, scoped(target.via));
+            return cause === undefined ? [] : [{ target, cause }];
+          });
+        };
 
         const sync = Effect.gen(function* () {
-          const all = realInterfaces(readInterfaces(), platform);
+          const interfaces = readInterfaces();
+          const all = realInterfaces(
+            interfaces,
+            platform,
+            platform === "linux" ? yield* readBridges(Object.keys(interfaces)) : NO_LINUX_BRIDGES,
+          );
           known = all;
           const wanted = targetsOf(all).filter((target) => receivers[target.family] !== undefined);
+          // A retained sender whose membership is missing from the ledger is joined again.
+          for (const { target } of (yield* Ref.get(senders)).values()) {
+            if (!ledger.has(joinKey(target.family, scoped(target.via)))) {
+              tryJoin(target.family, scoped(target.via));
+            }
+          }
           const signature = wanted
             .map((target) => target.key)
             .toSorted()
@@ -453,62 +509,54 @@ export const layerUdp = (options: UdpOptions = {}) =>
           const current = yield* Ref.get(senders);
           const wantedKeys = new Set(wanted.map((target) => target.key));
           const next = new Map<string, { socket: DatagramSocket; target: Target }>();
+          const gone: Array<{ socket: DatagramSocket; target: Target }> = [];
           for (const [key, sender] of current) {
-            if (wantedKeys.has(key)) {
-              next.set(key, sender);
-              continue;
-            }
-            const { family, via } = sender.target;
-            yield* Effect.sync(() => {
-              try {
-                receivers[family]?.dropMembership(groups[family], scoped(via));
-              } catch {
-                // The interface is already gone, and its membership with it.
-              }
-            });
-            yield* closeQuietly(sender.socket);
+            if (wantedKeys.has(key)) next.set(key, sender);
+            else gone.push(sender);
           }
+          for (const family of new Set(gone.map((sender) => sender.target.family))) {
+            const kept = [...next.values()]
+              .map((sender) => sender.target)
+              .filter((target) => target.family === family);
+            for (const { target, cause } of rebuild(family, kept)) {
+              yield* Effect.logWarning("Mesh discovery could not rejoin an interface", {
+                address: scoped(target.via),
+                code: `${errorCode(cause)}`,
+              });
+            }
+          }
+          for (const sender of gone) yield* closeQuietly(sender.socket);
           for (const key of reported) if (!wantedKeys.has(key)) reported.delete(key);
           let tentative = false;
           for (const target of wanted.filter((candidate) => !current.has(candidate.key))) {
-            const joined = yield* Effect.try({
-              try: () =>
-                receivers[target.family]?.addMembership(groups[target.family], scoped(target.via)),
-              catch: (cause) => new MeshDiscoveryBindError({ port, cause }),
-            }).pipe(Effect.result);
+            const joinCause = tryJoin(target.family, scoped(target.via));
             const sender = yield* openSender(target.family, target.via).pipe(Effect.result);
-            if (Result.isFailure(joined) || Result.isFailure(sender)) {
+            if (joinCause !== undefined || Result.isFailure(sender)) {
               if (!reported.has(target.key)) {
                 reported.add(target.key);
                 yield* Effect.logWarning("Mesh discovery could not use an interface", {
                   address: scoped(target.via),
                 });
               }
-              const failure = Result.isFailure(sender) ? sender.failure : undefined;
-              const joinFailure = Result.isFailure(joined) ? joined.failure : undefined;
               if (
-                (failure !== undefined && isTentative(target, failure.cause)) ||
-                (joinFailure !== undefined && isTentative(target, joinFailure.cause))
+                (Result.isFailure(sender) && isTentative(target, sender.failure.cause)) ||
+                (joinCause !== undefined && isTentative(target, joinCause))
               ) {
                 tentative = true;
               }
               if (Result.isSuccess(sender)) yield* closeQuietly(sender.success);
-              // A join that took must be undone, or the retry's second join fails as in use.
-              if (Result.isSuccess(joined)) {
-                yield* Effect.sync(() => {
-                  try {
-                    receivers[target.family]?.dropMembership(
-                      groups[target.family],
-                      scoped(target.via),
-                    );
-                  } catch {
-                    // Already gone with the interface.
-                  }
-                });
+              // A join that took is undone by rebuilding the rest, since a sibling sender on the
+              // same interface may share the membership.
+              if (joinCause === undefined) {
+                rebuild(
+                  target.family,
+                  [...next.values()]
+                    .map((kept) => kept.target)
+                    .filter((kept) => kept.family === target.family),
+                );
               }
               continue;
             }
-            reported.delete(target.key);
             next.set(target.key, { socket: sender.success, target });
           }
           if (tentative) yield* Ref.set(attempted, "");
