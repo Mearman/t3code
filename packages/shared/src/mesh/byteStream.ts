@@ -27,10 +27,10 @@ export class MeshByteStreamError extends Schema.TaggedError<MeshByteStreamError>
  */
 export interface ByteStream {
   /**
-   * The next bytes the peer sent, or `undefined` once it has ended its direction. Taking bytes is what lets the peer send more, so a reader that stops reading slows the peer down. One read at a time; rejects with `MeshByteStreamError` once the stream is reset.
+   * The next bytes the peer sent, or `undefined` once it has ended its direction. Taking bytes is what lets the peer send more, so a reader that stops reading slows the peer down. One read at a time; rejects with `MeshByteStreamError` once the stream is reset. The bytes are the reader's from then on: the stream never changes them again, so a reader may keep views of them.
    */
   read(): Promise<Uint8Array | undefined>;
-  /** Resolves once every byte has been handed to the transport, waiting for credit as needed. */
+  /** Resolves once every byte has been handed to the transport, waiting for credit as needed; the caller leaves `data` unchanged until then. */
   write(data: Uint8Array): Promise<void>;
   /** Ends this side's direction once earlier writes are out; the peer may still send. */
   end(): Promise<void>;
@@ -70,6 +70,9 @@ export function meshByteStream(port: MeshStreamPort): {
   readonly stream: ByteStream;
 } {
   let streamId = 0;
+  let attached = false;
+  // A reset before the id is known goes out once it is.
+  let resetOnAttach = false;
   const received: Array<Uint8Array> = [];
   let remoteEnded = false;
   let failure: MeshByteStreamError | undefined;
@@ -110,7 +113,7 @@ export function meshByteStream(port: MeshStreamPort): {
   };
 
   const flush = () => {
-    if (streamId === 0 || failure !== undefined) return;
+    if (!attached || failure !== undefined) return;
     while (writes.length > 0) {
       const write = writes[0];
       if (write === undefined) return;
@@ -195,14 +198,15 @@ export function meshByteStream(port: MeshStreamPort): {
             reject(new MeshByteStreamError({ reason: "reset_by_peer", detail: describe(error) }));
           }
         };
-        if (streamId !== 0 && writes.length === 0) return finish();
+        if (attached && writes.length === 0) return finish();
         ending = finish;
       });
     },
     reset() {
       if (failure !== undefined) return;
       fail(new MeshByteStreamError({ reason: "reset", detail: "The stream was reset here." }));
-      if (streamId !== 0) port.reset(streamId, "cancel");
+      if (attached) port.reset(streamId, "cancel");
+      else resetOnAttach = true;
     },
   };
 
@@ -210,6 +214,8 @@ export function meshByteStream(port: MeshStreamPort): {
     handlers,
     attach(id) {
       streamId = id;
+      attached = true;
+      if (resetOnAttach) return port.reset(streamId, "cancel");
       flush();
     },
     stream,
