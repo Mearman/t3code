@@ -322,6 +322,8 @@ describe("keepalives", () => {
     });
     timer.tick();
     timer.tick();
+    // The hook runs in its own microtask.
+    await Promise.resolve();
     expect({ missed: heard.heard.missed, closed: channel.closed, stopped: timer.stopped }).toEqual({
       missed: 1,
       closed: true,
