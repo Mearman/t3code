@@ -61,7 +61,7 @@ function dh(
   }
 }
 
-function concat(...parts: ReadonlyArray<Uint8Array>): Uint8Array {
+function concat(...parts: ReadonlyArray<Uint8Array>): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
   let offset = 0;
   for (const part of parts) {
@@ -231,7 +231,7 @@ export function createNkInitiatorCore(
   let step: "first" | "second" | "done" = "first";
   return {
     /** `-> e, es` */
-    writeFirst(payload: Uint8Array): Uint8Array {
+    writeFirst(payload: Uint8Array): Uint8Array<ArrayBuffer> {
       if (step !== "first") throw outOfOrder();
       checkPayloadSize(KEY_BYTES + payload.length + TAG_BYTES);
       step = "second";
