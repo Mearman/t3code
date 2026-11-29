@@ -73,7 +73,7 @@ describe("runForkMigrations", () => {
   );
 
   it.effect(
-    "adds the link identity table at fork migration 3, and an upstream rebuild keeps it",
+    "adds the link identity table and its addresses at fork migrations 3 and 4, and an upstream rebuild keeps them",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -94,7 +94,10 @@ describe("runForkMigrations", () => {
       `;
         const upstreamBefore = yield* ledger("effect_sql_migrations");
 
-        assert.deepStrictEqual(yield* runForkMigrations(), [[3, "PeerLinkMeshIdentity"]]);
+        assert.deepStrictEqual(yield* runForkMigrations(), [
+          [3, "PeerLinkMeshIdentity"],
+          [4, "PeerLinkMeshAddresses"],
+        ]);
 
         assert.deepStrictEqual(yield* ledger("effect_sql_migrations"), upstreamBefore);
         yield* sql`
@@ -105,13 +108,17 @@ describe("runForkMigrations", () => {
         yield* sql`CREATE TABLE rebuilt AS SELECT * FROM peer_environment_links`;
         yield* sql`DROP TABLE peer_environment_links`;
         yield* sql`ALTER TABLE rebuilt RENAME TO peer_environment_links`;
-        const kept = yield* sql<{ readonly mesh_identity_key: string }>`
-        SELECT mesh_identity_key FROM fork_peer_link_mesh_identity
+        const kept = yield* sql<{
+          readonly mesh_identity_key: string;
+          readonly mesh_urls_json: string;
+        }>`
+        SELECT mesh_identity_key, mesh_urls_json FROM fork_peer_link_mesh_identity
         WHERE environment_id = 'environment-box'
       `;
+        // A key approved before addresses were kept has none, so its link routes as before.
         assert.deepStrictEqual(
-          kept.map((row) => row.mesh_identity_key),
-          ["key-of-box"],
+          kept.map((row) => [row.mesh_identity_key, row.mesh_urls_json]),
+          [["key-of-box", "[]"]],
         );
       }).pipe(Effect.provide(memory)),
   );

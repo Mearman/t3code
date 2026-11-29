@@ -23,13 +23,13 @@ import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as MeshChannels from "../mesh/MeshChannels.ts";
 import { getOrCreateMeshIdentity } from "../mesh/MeshIdentity.ts";
 import {
   type DiscoveredEntry,
@@ -69,6 +69,7 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
   run: (
     links: PeerLinks.PeerLinks["Service"],
     discovered: DiscoveredRead,
+    channels: MeshChannels.MeshChannels["Service"],
   ) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
   options?: { readonly quietLogs?: boolean },
 ) {
@@ -90,11 +91,11 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
           }),
       ),
     );
-    return yield* run(links, {
-      active,
-      ownFingerprint,
-      entries: readDiscoveredFile(config.stateDir),
-    });
+    return yield* run(
+      links,
+      { active, ownFingerprint, entries: readDiscoveredFile(config.stateDir) },
+      yield* MeshChannels.MeshChannels,
+    );
   }).pipe(
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
     Effect.catchIf(Schema.is(PeerLinkError), (error) =>
@@ -110,7 +111,8 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
           Layer.mergeAll(
             ServerSecretStore.layer,
             SqlitePersistence.layerCliConfig,
-            FetchHttpClient.layer,
+            // Trust links through the encrypted channel, and later calls follow the link there.
+            MeshChannels.layerHttpClient.pipe(Layer.provideMerge(MeshChannels.layer)),
           ),
         ),
         Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
@@ -416,15 +418,11 @@ const environmentTrustCommand = Command.make("trust", {
   ),
   fingerprint: Flag.String("fingerprint").pipe(
     Flag.withDescription(
-      "The fingerprint you compared with the one that environment shows (`t3 environment discovered` there). Optional until trust is available.",
+      "The fingerprint you compared with the one that environment shows (`t3 environment discovered` there).",
     ),
-    Flag.optional,
   ),
   pairingCode: Flag.String("pairing-code").pipe(
-    Flag.withDescription(
-      "A pairing code from that environment (`t3 pair` there). Optional until trust is available, so mint none for now.",
-    ),
-    Flag.optional,
+    Flag.withDescription("A pairing code from that environment (`t3 pair` there)."),
   ),
   access: Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
     Flag.withDescription(
@@ -434,22 +432,24 @@ const environmentTrustCommand = Command.make("trust", {
   ),
 }).pipe(
   Command.withDescription(
-    "Trust a discovered environment by linking it at the identity you approved. Until the encrypted mesh channel arrives it is refused, since no pairing code goes over plain http on the network.",
+    "Trust a discovered environment by linking it at the identity you approved. The pairing code and the link travel only inside the encrypted mesh channel to that identity.",
   ),
   Command.withHandler((flags) =>
-    runWithPeerLinks(flags, (_links, discovered) =>
+    runWithPeerLinks(flags, (links, discovered, channels) =>
       Effect.gen(function* () {
-        // The code and access are unused while trust refuses; issue 65 brings them into play.
-        return yield* trustDiscovered(
-          { active: discovered.active, entries: yield* discovered.entries },
+        const entries = yield* discovered.entries;
+        yield* channels.setRoutes(() => entries);
+        const link = yield* trustDiscovered(
+          { active: discovered.active, entries },
           {
             environmentId: EnvironmentId.make(flags.environmentId),
-            ...Option.match(flags.fingerprint, {
-              onNone: () => ({}),
-              onSome: (fingerprint) => ({ fingerprint }),
-            }),
+            fingerprint: flags.fingerprint,
+            pairingCode: flags.pairingCode,
+            access: flags.access,
           },
+          { links, channels },
         );
+        yield* Console.log(`Linked ${printableText(link.label)} (${link.environmentId}).`);
       }),
     ),
   ),

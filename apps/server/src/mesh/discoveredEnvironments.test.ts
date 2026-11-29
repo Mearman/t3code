@@ -64,8 +64,9 @@ describe("discovered environments", () => {
       { ...entry(1, 0), label: hostile, urls: [`http://a.test/${hostile}`] },
     ]);
     expect(output).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u);
-    // Only the lines the format itself writes, and no trust command that cannot work yet.
-    expect(output).not.toContain("t3 environment trust");
+    // Only the lines the format itself writes, and no command built from what the network said.
+    expect(output).toContain("trust it with `t3 environment trust`.");
+    expect(output).not.toContain("t3 environment trust environment-1");
     expect(output.split("\n")).toHaveLength(4);
     expect(printable("a\u0000b")).toBe("a�b");
   });

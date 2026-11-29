@@ -58,6 +58,7 @@ import {
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { noteMeshStreamAuthenticated } from "./utils.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
@@ -931,6 +932,7 @@ export const make = Effect.gen(function* () {
         }
         return Effect.succeed(session);
       }),
+      Effect.tap(() => Effect.sync(() => noteMeshStreamAuthenticated(request))),
     );
   };
 
@@ -1687,6 +1689,7 @@ export const make = Effect.gen(function* () {
           } satisfies McpClientSession;
         }),
       ),
+      Effect.tap(() => Effect.sync(() => noteMeshStreamAuthenticated(request))),
       Effect.withSpan("EnvironmentAuth.authenticateMcpClient"),
     );
   };

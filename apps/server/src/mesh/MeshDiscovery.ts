@@ -47,6 +47,7 @@ import {
   trustDiscovered,
   writeDiscoveredFile,
 } from "./discoveredEnvironments.ts";
+import * as MeshChannels from "./MeshChannels.ts";
 import * as MeshDiscoveryTransport from "./MeshDiscoveryTransport.ts";
 import * as MeshIdentity from "./MeshIdentity.ts";
 
@@ -98,9 +99,12 @@ const make = Effect.gen(function* () {
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const endpoints = yield* DirectEndpoints.DirectEndpoints;
   const links = yield* PeerLinks.PeerLinks;
+  const channels = yield* MeshChannels.MeshChannels;
   const config = yield* ServerConfig.ServerConfig;
   const self = yield* environment.getEnvironmentId;
   const heard = yield* Ref.make<ReadonlyMap<string, DiscoveredEntry>>(new Map());
+  // Channels reach what was heard here; turning discovery off forgets it, and so the routes.
+  yield* channels.setRoutes(() => [...Ref.getUnsafe(heard).values()]);
   const lastAnswer = yield* Ref.make(0);
   const lastWrite = yield* Ref.make(0);
   // Set when what was heard changed without a write, so the next sweep saves it.
@@ -202,6 +206,14 @@ const make = Effect.gen(function* () {
       identityKey: Base64Url.encode(verified.identityPublicKey),
       source,
     };
+    // A linked machine heard somewhere new keeps that address on its link, for when it is unheard.
+    if (previous === undefined || previous.urls.join("\n") !== entry.urls.join("\n")) {
+      yield* links.recordMeshAddresses({
+        environmentId: entry.environmentId,
+        identityKey: entry.identityKey,
+        urls: entry.urls,
+      });
+    }
     const before = yield* Ref.get(heard);
     const after = admitEntry(before, key, entry, now);
     if (after === before) return;
@@ -288,7 +300,10 @@ const make = Effect.gen(function* () {
       return listed.map(toDiscoveredEnvironment);
     }),
     trust: Effect.fn("MeshDiscovery.trust")(function* (input) {
-      return yield* trustDiscovered({ active: yield* active, entries: yield* entries }, input);
+      return yield* trustDiscovered({ active: yield* active, entries: yield* entries }, input, {
+        links,
+        channels,
+      });
     }),
   });
 });

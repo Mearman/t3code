@@ -35,7 +35,7 @@ import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
+import { HttpRouter, HttpServer } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -112,6 +112,9 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as MeshDiscovery from "./mesh/MeshDiscovery.ts";
 import * as MeshDiscoveryTransport from "./mesh/MeshDiscoveryTransport.ts";
 import * as MeshHttp from "./mesh/http.ts";
+import * as MeshChannelKey from "./mesh/MeshChannelKey.ts";
+import * as MeshChannelRoute from "./mesh/MeshChannelRoute.ts";
+import * as MeshChannels from "./mesh/MeshChannels.ts";
 import * as MeshIdentity from "./mesh/MeshIdentity.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
@@ -1014,6 +1017,9 @@ const layerMakeRoutes = Layer.mergeAll(
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
+    MeshChannelRoute.layer.pipe(
+      Layer.provide(MeshChannelKey.layer.pipe(Layer.provide(MeshIdentity.layer))),
+    ),
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
     speechStreamRouteLayer,
@@ -1548,7 +1554,9 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(layerHttpServer),
       Layer.provide(DatabaseMigrationProgress.layer),
       Layer.provide(layerApplicationObservability),
-      Layer.provideMerge(FetchHttpClient.layer),
+      // Every HTTP client here sends mesh origins through the encrypted channel.
+      Layer.provideMerge(MeshChannels.layerHttpClient),
+      Layer.provideMerge(MeshChannels.layer),
       Layer.provide(VcsProcess.layer),
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
