@@ -32,12 +32,14 @@ const MESH_HANDSHAKE_MESSAGE_BYTES = 48;
 export const MESH_MAX_STREAMS = 32;
 
 /** The responder's first record: its static key certificate as JSON. */
-export function meshCertificateRecord(certificate: MeshStaticKeyCertificate): Uint8Array {
+export function meshCertificateRecord(
+  certificate: MeshStaticKeyCertificate,
+): Uint8Array<ArrayBuffer> {
   return meshRecord(new TextEncoder().encode(JSON.stringify(certificate)));
 }
 
 /** One record holding `message`, which must fit a Noise message. */
-export function meshRecord(message: Uint8Array): Uint8Array {
+export function meshRecord(message: Uint8Array): Uint8Array<ArrayBuffer> {
   if (message.length > NOISE_MAX_MESSAGE_BYTES) {
     throw new MeshProtocolError({
       reason: "payload_too_large",
@@ -275,7 +277,7 @@ export interface MeshChannel {
 export function createMeshChannel(options: {
   readonly transport: NoiseTransport;
   readonly role: "initiator" | "responder";
-  readonly write: (record: Uint8Array, kind: MeshRecordKind) => void;
+  readonly write: (record: Uint8Array<ArrayBuffer>, kind: MeshRecordKind) => void;
   /** The features the handshake settled; a feature not in it is never used, either way. */
   readonly features: number;
   /**

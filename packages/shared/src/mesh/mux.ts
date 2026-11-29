@@ -44,7 +44,7 @@ export type MeshFrame =
 const malformed = (detail: string) => new MeshProtocolError({ reason: "malformed_frame", detail });
 
 /** Layout: type (u8), stream id (u32 big-endian), then a body that depends on the type. */
-export function encodeMeshFrame(frame: MeshFrame): Uint8Array {
+export function encodeMeshFrame(frame: MeshFrame): Uint8Array<ArrayBuffer> {
   const body =
     frame.type === "open"
       ? frameBody(1 + frame.head.length, (bytes) => {
