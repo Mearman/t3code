@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import type { ByteStream } from "./byteStream.ts";
-import { type HttpHeaders, MeshHttpError } from "./http1.ts";
+import { type HttpHeaders, MeshHttpError, type MeshHttpErrorReason } from "./http1.ts";
 import { type MeshAbortSignal, upgradeMeshHttp } from "./httpClient.ts";
 import {
   checkWebSocketHandshake,
@@ -9,6 +9,7 @@ import {
   createWebSocketKey,
   encodeWebSocketFrame,
   MeshWebSocketError,
+  type MeshWebSocketErrorReason,
   WEBSOCKET_MASK_BYTES,
   WEBSOCKET_MAX_CLOSE_REASON_BYTES,
   WebSocketCloseCode,
@@ -70,6 +71,19 @@ export interface MeshWebSocket {
 }
 
 const isMeshHttpError = Schema.is(MeshHttpError);
+
+/**
+ * Why the HTTP upgrade failed, kept as the cause it was: a stream that went away (refused, reset, a channel closing, an end before any answer) is `stream_failed`, which a caller retries, and only an answer that is not a valid handshake is `handshake_failed`, which says the peer cannot speak WebSocket. An upgrade carries no body, so `body_failed` never arises from one.
+ */
+const UPGRADE_FAILURE: Record<MeshHttpErrorReason, MeshWebSocketErrorReason> = {
+  invalid_input: "invalid_input",
+  aborted: "aborted",
+  stream_failed: "stream_failed",
+  truncated: "stream_failed",
+  body_failed: "invalid_input",
+  malformed: "handshake_failed",
+  too_large: "handshake_failed",
+};
 const isMeshWebSocketError = Schema.is(MeshWebSocketError);
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const EMPTY = new Uint8Array(0);
@@ -94,7 +108,7 @@ function closePayload(code: number, reason: Uint8Array = EMPTY): Uint8Array {
 }
 
 /**
- * Opens a WebSocket over `stream` with the RFC 6455 handshake. A refusal of the caller's own options (`invalid_input`) comes before anything is sent and leaves the stream the caller's, as `sendMeshHttpRequest` does; every other failure resets it.
+ * Opens a WebSocket over `stream` with the RFC 6455 handshake. A refusal of the caller's own options (`invalid_input`) comes before anything is sent and leaves the stream the caller's, as `sendMeshHttpRequest` does; every other failure resets it. A failure says why: `handshake_failed` only when the server answered with something other than a valid WebSocket handshake, `stream_failed` when the stream went away first, and `aborted` when the caller's signal ended it.
  */
 export async function connectMeshWebSocket(
   stream: ByteStream,
@@ -141,10 +155,7 @@ export async function connectMeshWebSocket(
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   }).catch((error: unknown) => {
     throw isMeshHttpError(error)
-      ? new MeshWebSocketError({
-          reason: error.reason === "invalid_input" ? "invalid_input" : "handshake_failed",
-          detail: error.message,
-        })
+      ? new MeshWebSocketError({ reason: UPGRADE_FAILURE[error.reason], detail: error.message })
       : error;
   });
   if (!upgraded.upgraded) {
