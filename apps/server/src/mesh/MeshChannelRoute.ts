@@ -34,7 +34,11 @@ import type * as Socket from "effect/socket/Socket";
 import { resolveClientIpAddress } from "../auth/utils.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
-import { admitsMeshOrigin, MeshChannelOrigins } from "./MeshChannelOrigins.ts";
+import {
+  admitsMeshOrigin,
+  MeshChannelOrigins,
+  type MeshHandshakeArrival,
+} from "./MeshChannelOrigins.ts";
 import {
   acceptMeshWebSocket,
   isMeshWebSocketOffer,
@@ -514,6 +518,22 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
 const TICKET_HEADER = "t3-mesh-ticket";
 
 /**
+ * Where a handshake arrived, as the Origin rule reads it: the host the browser says it dialled, and the raw socket's two ends, never the forwarded client address.
+ */
+export const meshHandshakeArrival = (
+  headers: Readonly<Record<string, string | undefined>>,
+  connection: {
+    readonly localAddress?: string | undefined;
+    readonly remoteAddress?: string | undefined;
+  },
+): MeshHandshakeArrival => ({
+  host: headers.host,
+  forwardedHost: headers["x-forwarded-host"],
+  localAddress: connection.localAddress,
+  peerAddress: connection.remoteAddress,
+});
+
+/**
  * Whether a page's handshake is refused by the Origin rule. It is decided before the handshake can take a slot, spend a ticket or cost a key agreement, from the raw socket's two ends, never the forwarded client address.
  */
 const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
@@ -523,12 +543,7 @@ const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
 ) {
   const origin = request.headers.origin;
   if (origin === undefined) return false;
-  const arrival = {
-    host: request.headers.host,
-    forwardedHost: request.headers["x-forwarded-host"],
-    localAddress: connection.localAddress,
-    peerAddress: connection.remoteAddress,
-  };
+  const arrival = meshHandshakeArrival(request.headers, connection);
   return !admitsMeshOrigin(origin, arrival, yield* state.origins.known);
 });
 

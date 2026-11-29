@@ -91,6 +91,23 @@ describe("a full table of sources", () => {
     expect(rate.take("192.0.2.4")).toBe(false);
   });
 
+  it("refills the shared bucket while the tracked sources still refill", () => {
+    let t = 0;
+    const rate = makeAdmissionRate(
+      { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
+      () => t,
+    );
+    // Every tracked source spends its whole burst, so it needs two refills to be forgotten.
+    for (const source of sources(MAX_RATED_SOURCES)) {
+      for (let index = 0; index < BURST; index += 1) expect(rate.take(source)).toBe(true);
+    }
+    for (let index = 0; index < BURST; index += 1) expect(rate.take(`192.0.2.${index}`)).toBe(true);
+    expect(rate.take("192.0.2.99")).toBe(false);
+    t += Duration.toMillis(Duration.seconds(2));
+    expect(rate.take("192.0.2.100")).toBe(true);
+    expect(rate.take("192.0.2.101")).toBe(false);
+  });
+
   it("orders sources by their last use", () => {
     let t = 0;
     const rate = makeAdmissionRate(

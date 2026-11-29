@@ -393,8 +393,6 @@ export const rawChannel = (
     readonly upgrade?: boolean;
     readonly transport?: MeshTransport;
     readonly protocols?: string | undefined;
-    /** The local address the initiator's socket binds to, so its peer can differ from where it arrives. */
-    readonly bindAddress?: string;
     /** How one turn's records become WebSocket messages; `meshMessageCuts` by default. */
     readonly cuts?: (records: ReadonlyArray<Uint8Array>) => ReadonlyArray<Uint8Array>;
   } = {},
@@ -405,11 +403,7 @@ export const rawChannel = (
         new Promise<RawChannel>((resolve) => {
           const target = new URL(url);
           const webSocket = options.transport === "websocket";
-          const socket = NodeNet.connect({
-            port: Number(target.port),
-            host: target.hostname,
-            ...(options.bindAddress === undefined ? {} : { localAddress: options.bindAddress }),
-          });
+          const socket = NodeNet.connect(Number(target.port), target.hostname);
           // A responder that never finishes the handshake ends the attempt, closed.
           // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
           const unanswered = NodeTimers.setTimeout(

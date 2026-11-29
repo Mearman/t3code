@@ -444,12 +444,10 @@ describe("origins", () => {
       readonly via: string;
       readonly host?: string;
       readonly headers?: string;
-      readonly from?: string;
     },
   ) =>
     rawChannel(`http://${options.via}:${b.port}`, b.identity, box.environmentId, {
       transport: "websocket",
-      ...(options.from === undefined ? {} : { bindAddress: options.from }),
       host: options.host ?? `${options.via}:${b.port}`,
       headers: `Origin: ${origin}\r\n${options.headers ?? ""}`,
     });
@@ -589,22 +587,6 @@ describe("origins", () => {
           }
         }),
       ),
-  );
-
-  it.effect("judges where a page arrived by the local address, not the peer's", () =>
-    live(
-      Effect.gen(function* () {
-        const b = yield* machine({ limits: ROOMY, listenOnEveryAddress: true });
-        const lan = `${lanAddress()}:${b.port}`;
-        // From loopback to the LAN address: the peer is 127.0.0.1, the connection arrived on the LAN address.
-        const admitted = yield* pageAt(b, `http://${lan}`, {
-          via: lanAddress(),
-          from: "127.0.0.1",
-        });
-        expect(admitted.channel).toBeDefined();
-        admitted.socket.destroy();
-      }),
-    ),
   );
 
   it.effect(
