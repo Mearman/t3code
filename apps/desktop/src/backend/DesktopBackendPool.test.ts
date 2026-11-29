@@ -783,6 +783,55 @@ describe("DesktopBackendPool", () => {
       }),
     );
 
+    // What the main window's preload and renderer do for a page that shows the error page.
+    const reportFailingPage = Effect.gen(function* () {
+      const { mainPage } = yield* DesktopState.DesktopState;
+      const { load } = yield* Ref.updateAndGet(mainPage, DesktopState.nextMainPage);
+      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+    });
+    const reloadCount = (events: ReadonlyArray<string>) =>
+      events.filter((event) => event === "reload").length;
+
+    it.effect(
+      "reloads once per readiness when pages start failing after the primary is ready",
+      () =>
+        Effect.gen(function* () {
+          const events: string[] = [];
+          const readyRuns = yield* Queue.unbounded<void>();
+          const pool = restartablePool(events, readyRuns);
+          yield* Effect.gen(function* () {
+            yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+            yield* awaitReady(readyRuns);
+            for (let page = 0; page < 3; page++) yield* reportFailingPage;
+            assert.equal(reloadCount(events), 1);
+
+            yield* pool.crash;
+            yield* awaitReady(readyRuns);
+            for (let page = 0; page < 3; page++) yield* reportFailingPage;
+            assert.equal(reloadCount(events), 2);
+          }).pipe(Effect.provide(pool.layer));
+        }),
+    );
+
+    it.effect("an unused readiness gives the next one no second reload", () =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const readyRuns = yield* Queue.unbounded<void>();
+        const pool = restartablePool(events, readyRuns);
+        yield* Effect.gen(function* () {
+          yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+          yield* awaitReady(readyRuns);
+          yield* pool.crash;
+          // Reported while the primary is down, so the next readiness reloads the window.
+          yield* reportFailingPage;
+          yield* awaitReady(readyRuns);
+          for (let page = 0; page < 3; page++) yield* reportFailingPage;
+
+          assert.equal(reloadCount(events), 1);
+        }).pipe(Effect.provide(pool.layer));
+      }),
+    );
+
     it.effect("reloads the main window once per page, however many reasons arrive", () =>
       Effect.gen(function* () {
         const reloads: string[] = [];
