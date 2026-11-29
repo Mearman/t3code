@@ -31,18 +31,21 @@ export class MeshWebSocketTransportError extends Schema.TaggedError<MeshWebSocke
 
 /** What the transport needs of a WebSocket; the DOM's and React Native's both have it. */
 export interface MeshWebSocketPort {
+  /** Set to `"arraybuffer"` by the transport: a Blob, the browser default, can be read only asynchronously, out of order with later messages. */
+  binaryType: "blob" | "arraybuffer";
   send(data: Uint8Array<ArrayBuffer>): void;
   close(code: number, reason: string): void;
 }
 
 /**
- * The channel's records over a WebSocket opened with the `t3-mesh` subprotocol and `binaryType` "arraybuffer". The platform layer forwards the socket's message events to `message` and its close or error to `closed`. The bytes of the binary messages, concatenated, are the records, whatever the cuts; a text message (or any data that is not binary) closes with 4003, a message over one whole record with 4009, and a channel violation with 4008.
+ * The channel's records over a WebSocket opened with the `t3-mesh` subprotocol; the transport sets its `binaryType` to `"arraybuffer"`. The platform layer forwards the socket's message events to `message` and its close or error to `closed`. The bytes of the binary messages, concatenated, are the records, whatever the cuts. Data in any buffer form (an ArrayBuffer, a SharedArrayBuffer or a view of either) is read; a text message, or data in any other form such as a Blob, closes with 4003, a message over one whole record with 4009, and a channel violation with 4008.
  */
 export function meshWebSocketTransport(socket: MeshWebSocketPort): {
   readonly transport: MeshRecordTransport;
   readonly message: (data: unknown) => void;
   readonly closed: () => void;
 } {
+  socket.binaryType = "arraybuffer";
   const received: Array<Uint8Array> = [];
   let ended = false;
   let failure: MeshWebSocketTransportError | undefined;
@@ -106,13 +109,17 @@ export function meshWebSocketTransport(socket: MeshWebSocketPort): {
     message(data) {
       if (failure !== undefined || ended) return;
       const bytes =
-        data instanceof ArrayBuffer
+        data instanceof ArrayBuffer || data instanceof SharedArrayBuffer
           ? new Uint8Array(data)
           : ArrayBuffer.isView(data)
             ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
             : undefined;
       if (bytes === undefined) {
-        return close(MeshWebSocketCloseCode.textMessage, "text_message", "binary messages only");
+        return close(
+          MeshWebSocketCloseCode.textMessage,
+          "text_message",
+          "binary messages as buffers only",
+        );
       }
       if (bytes.length > MESH_WEBSOCKET_MAX_MESSAGE_BYTES) {
         return close(
