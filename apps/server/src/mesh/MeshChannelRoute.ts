@@ -132,6 +132,11 @@ const recordsFrom = (reader: Socket.Reader) => {
   });
 };
 
+const NANOS_PER_MILLI = BigInt(1_000_000);
+/** Milliseconds on `clock`'s monotonic time, for measuring how long something has lasted. */
+const monotonicMillis = (clock: Clock.Clock) =>
+  Number(clock.monotonicTimeNanosUnsafe() / NANOS_PER_MILLI);
+
 /**
  * Attempts admitted on one ticket that may end without a finished handshake before the ticket is
  * void, so a holder that stalls its handshakes cannot keep a ticket, and its slot, for long.
@@ -141,7 +146,8 @@ export const MESH_TICKET_MAX_FAILED_ATTEMPTS = 3;
 /**
  * Single-use tickets for a credentialed channel's next one, past a full anonymous pool. One attempt
  * at a time claims a ticket at admission, spends it when its handshake finishes or gives it back
- * if it fails. In memory only: a restart makes the next channel anonymous again.
+ * if it fails. In memory only: a restart makes the next channel anonymous again. `now` is
+ * monotonic milliseconds, so a wall-clock step never lengthens or shortens a ticket's life.
  */
 export const makeTickets = (lifetime: Duration.Duration, now: () => number) => {
   const issued = new Map<string, number>();
@@ -313,7 +319,8 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     Effect.raceFirst(Queue.take(closing).pipe(Effect.andThen(Effect.interrupt))),
   );
   const clock = yield* Clock.Clock;
-  const now = () => clock.currentTimeMillisUnsafe();
+  // Monotonic, so a wall-clock step (an NTP correction, a resumed machine) never moves a deadline.
+  const now = () => monotonicMillis(clock);
   const openedAt = now();
   let lastActivity = openedAt;
   let draining = false;
@@ -513,7 +520,7 @@ export const layer = Layer.unwrap(
       provisional: new Set(),
       anonymous: makeChannelAdmissions(limits.anonymous),
       authenticated: makeChannelAdmissions(limits.authenticated),
-      tickets: makeTickets(limits.ticketLifetime, () => clock.currentTimeMillisUnsafe()),
+      tickets: makeTickets(limits.ticketLifetime, () => monotonicMillis(clock)),
       key,
       settings,
       limits,
