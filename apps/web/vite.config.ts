@@ -169,12 +169,12 @@ const browserTestProject = {
         // Imported on use, so loading this config never loads the mesh responder.
         startMeshResponder: async (_context, options?: MeshResponderOptions) =>
           (await import("./test/meshChannelResponder.ts")).startMeshResponder(options),
-        stopMeshResponder: async () =>
-          (await import("./test/meshChannelResponder.ts")).stopMeshResponder(),
-        meshResponderCloseCodes: async () =>
-          (await import("./test/meshChannelResponder.ts")).meshResponderCloseCodes(),
-        probeMeshResponder: async (_context, probe: MeshResponderProbe) =>
-          (await import("./test/meshChannelResponder.ts")).probeMeshResponder(probe),
+        stopMeshResponder: async (_context, id: string) =>
+          (await import("./test/meshChannelResponder.ts")).stopMeshResponder(id),
+        meshResponderCloseCodes: async (_context, id: string) =>
+          (await import("./test/meshChannelResponder.ts")).meshResponderCloseCodes(id),
+        probeMeshResponder: async (_context, id: string, probe: MeshResponderProbe) =>
+          (await import("./test/meshChannelResponder.ts")).probeMeshResponder(id, probe),
       },
     },
   },
