@@ -136,18 +136,21 @@ export function encodeWebSocketFrame(frame: {
   }
   out.set(mask, 2 + lengthBytes);
   out.set(payload, headerBytes);
-  applyMask(
-    out.subarray(headerBytes),
-    new DataView(mask.buffer, mask.byteOffset, WEBSOCKET_MASK_BYTES),
-    0,
-  );
+  applyMask(out.subarray(headerBytes), maskWord(mask), 0);
   return out;
 }
 
-/** XORs `bytes` in place with `mask`, starting `at` bytes into the frame's payload. */
-function applyMask(bytes: Uint8Array, mask: DataView, at: number) {
-  for (const [index, byte] of bytes.entries()) {
-    bytes[index] = byte ^ mask.getUint8((at + index) % WEBSOCKET_MASK_BYTES);
+/** A masking key as one word, its first byte lowest, so masking indexes nothing per byte. */
+function maskWord(mask: Uint8Array): number {
+  return new DataView(mask.buffer, mask.byteOffset, WEBSOCKET_MASK_BYTES).getUint32(0, true);
+}
+
+/** XORs `bytes` in place with the key `mask` (see `maskWord`), starting `at` bytes into the payload. */
+function applyMask(bytes: Uint8Array, mask: number, at: number) {
+  for (let index = 0; index < bytes.length; index += 1) {
+    const byte = bytes[index];
+    if (byte === undefined) return;
+    bytes[index] = byte ^ ((mask >>> (((at + index) & 3) << 3)) & 0xff);
   }
 }
 
@@ -159,17 +162,8 @@ function checkBound(bound: number | undefined, fallback: number, name: string): 
   return bound;
 }
 
-function joinBytes(parts: ReadonlyArray<Uint8Array>, total: number): Uint8Array {
-  const [only, ...more] = parts;
-  if (only !== undefined && more.length === 0) return only;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-}
+/** The smallest buffer to grow a message into first, so short messages are not resized often. */
+const MESSAGE_FIRST_BYTES = 256;
 
 export type WebSocketEvent =
   | { readonly type: "text"; readonly data: string }
@@ -197,7 +191,7 @@ function decodeUtf8(bytes: Uint8Array, what: string): string {
 }
 
 /**
- * Reads frames from bytes in any split, reassembling fragmented messages and passing control frames through as they come. `role` is the reader's side: a client refuses masked frames and a server unmasked ones. A frame over `maxFrameBytes` is refused from its header; no payload is held beyond the bytes that have arrived, and a message's payload is copied once, when it is whole. Throws `MeshWebSocketError` with the close code the connection fails with; once it has thrown or read a close, the reader takes nothing more. Bounds that are not whole numbers of bytes are refused as `invalid_input`.
+ * Reads frames from bytes in any split, reassembling fragmented messages and passing control frames through as they come. `role` is the reader's side: a client refuses masked frames and a server unmasked ones. A frame over `maxFrameBytes` is refused from its header; no payload is held beyond the bytes that have arrived. Each piece is copied as it arrives into a message buffer that grows by doubling, within the message bound, so what the reader holds stays within twice the counted bytes (or the first buffer's size) and no view of a pushed chunk is kept once `push` returns. Throws `MeshWebSocketError` with the close code the connection fails with; once it has thrown or read a close, the reader takes nothing more. Bounds that are not whole numbers of bytes are refused as `invalid_input`.
  */
 export function createWebSocketFrameReader(options: {
   readonly role: "client" | "server";
@@ -223,17 +217,19 @@ export function createWebSocketFrameReader(options: {
     | {
         readonly fin: boolean;
         readonly opcode: number;
-        readonly mask: DataView | undefined;
+        readonly mask: number | undefined;
         readonly length: number;
         received: number;
-        /** A control frame's own pieces; a data frame's go straight to its message. */
-        readonly pieces: Array<Uint8Array>;
+        /** A control frame's payload, at most 125 bytes; a data frame's goes to its message. */
+        readonly control: Uint8Array | undefined;
       }
     | undefined;
   let message:
     | {
         readonly opcode: number;
-        readonly parts: Array<Uint8Array>;
+        /** Grows with the bytes that arrive; `received` of it are the message so far. */
+        buffer: Uint8Array;
+        /** What the message's frames have declared so far, checked against the message bound. */
         bytes: number;
         received: number;
       }
@@ -290,43 +286,58 @@ export function createWebSocketFrameReader(options: {
       throw tooBig("A message exceeds the message bound.");
     }
     if (!isControl(opcode)) {
-      message ??= { opcode, parts: [], bytes: 0, received: 0 };
+      message ??= { opcode, buffer: new Uint8Array(0), bytes: 0, received: 0 };
       message.bytes += length;
     }
     const maskAt = 2 + (lengthCode === 126 ? 2 : lengthCode === 127 ? 8 : 0);
     frame = {
       fin,
       opcode,
-      mask: masked
-        ? new DataView(header.slice(maskAt, maskAt + WEBSOCKET_MASK_BYTES).buffer)
-        : undefined,
+      mask: masked ? maskWord(header.subarray(maskAt, maskAt + WEBSOCKET_MASK_BYTES)) : undefined,
       length,
       received: 0,
-      pieces: [],
+      control: isControl(opcode) ? new Uint8Array(length) : undefined,
     };
     headerFilled = 0;
   };
 
+  /**
+   * Room in the message buffer for `needed` bytes. It doubles, so a message built from many small fragments costs each byte under three copies in all, and never grows past the message bound, which `needed` is already within.
+   */
+  const reserve = (whole: NonNullable<typeof message>, needed: number) => {
+    if (needed <= whole.buffer.length) return;
+    let capacity = Math.max(whole.buffer.length, MESSAGE_FIRST_BYTES);
+    while (capacity < needed) capacity *= 2;
+    const grown = new Uint8Array(Math.min(capacity, maxMessageBytes));
+    grown.set(whole.buffer.subarray(0, whole.received));
+    whole.buffer = grown;
+  };
+
+  /** Copies `piece` into the frame's own buffer, unmasking it there, and keeps no view of it. */
   const takePiece = (piece: Uint8Array) => {
     const current = frame;
     if (current === undefined || piece.length === 0) return;
-    // A client's bytes are the reader's own (see `ByteStream`); unmasking writes, so a server unmasks a copy of each piece.
-    const bytes = current.mask === undefined ? piece : piece.slice();
-    if (current.mask !== undefined) applyMask(bytes, current.mask, current.received);
-    current.received += bytes.length;
-    if (isControl(current.opcode)) current.pieces.push(bytes);
-    else if (message !== undefined) {
-      message.parts.push(bytes);
-      message.received += bytes.length;
+    let target: Uint8Array;
+    if (current.control !== undefined) {
+      target = current.control.subarray(current.received, current.received + piece.length);
+    } else {
+      const whole = message;
+      if (whole === undefined) return;
+      reserve(whole, whole.received + piece.length);
+      target = whole.buffer.subarray(whole.received, whole.received + piece.length);
+      whole.received += piece.length;
     }
+    target.set(piece);
+    if (current.mask !== undefined) applyMask(target, current.mask, current.received);
+    current.received += piece.length;
   };
 
   const finishFrame = (events: Array<WebSocketEvent>) => {
     const current = frame;
     if (current === undefined) return;
     frame = undefined;
-    if (isControl(current.opcode)) {
-      const payload = joinBytes(current.pieces, current.length);
+    if (current.control !== undefined) {
+      const payload = current.control;
       switch (current.opcode) {
         case OPCODES.ping:
           return events.push({ type: "ping", data: payload });
@@ -352,7 +363,7 @@ export function createWebSocketFrameReader(options: {
     const whole = message;
     if (whole === undefined || !current.fin) return;
     message = undefined;
-    const data = joinBytes(whole.parts, whole.received);
+    const data = whole.buffer.subarray(0, whole.received);
     events.push(
       whole.opcode === OPCODES.text
         ? { type: "text", data: decodeUtf8(data, "text message") }
@@ -426,8 +437,10 @@ export function checkWebSocketHandshake(
 ): { readonly protocol: string | undefined } {
   const { headers } = head;
   if (head.status !== 101) throw handshakeFailed(`The server answered ${head.status}.`);
-  if (!tokens(httpHeaderValues(headers, "upgrade")).includes("websocket")) {
-    throw handshakeFailed("The server did not upgrade to websocket.");
+  // RFC 6455 section 4.1: the field is an ASCII case-insensitive match for "websocket", nothing more.
+  const upgrades = tokens(httpHeaderValues(headers, "upgrade"));
+  if (upgrades.length !== 1 || upgrades[0] !== "websocket") {
+    throw handshakeFailed("The server did not upgrade to websocket alone.");
   }
   if (!tokens(httpHeaderValues(headers, "connection")).includes("upgrade")) {
     throw handshakeFailed("The server's connection field has no upgrade.");
