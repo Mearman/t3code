@@ -180,6 +180,16 @@ describe("mesh route choice", () => {
     expect(margin.active?.key).toBe("other");
   });
 
+  it("measures every route at once after a network change, even ones just measured", () => {
+    const routes = settled(2, 30);
+    // Both were asked for a moment ago, so neither is due by its interval...
+    expect(keys(routes.dueProbes(0)).toSorted()).toEqual(["active", "other"]);
+    expect(keys(routes.dueProbes(1_000))).toEqual([]);
+    // ...but a network change makes every one due at once.
+    routes.networkChanged();
+    expect(keys(routes.dueProbes(1_000)).toSorted()).toEqual(["active", "other"]);
+  });
+
   it("marks a route down on its first failure after the interfaces change", () => {
     const routes = settled(2, 30);
     routes.networkChanged();
@@ -383,6 +393,17 @@ describe("mesh route choice", () => {
     for (let answer = 0; answer < MESH_ROUTE_DOWN_AFTER_FAILURES; answer++) {
       routes.busy("active", 2);
     }
+    expect(routes.isWorking("active")).toBe(false);
+    expect(routes.active?.key).toBe("other");
+  });
+
+  it("keeps the failures another check counted when an address answers busy", () => {
+    const routes = settled(2, 30);
+    // The open channel's check fails, a handshake to the address is answered busy, and the check
+    // fails again: the busy answer showed only that the address answers, so the route is down.
+    routes.failed("active", 1);
+    routes.busy("active", 2);
+    routes.failed("active", 3);
     expect(routes.isWorking("active")).toBe(false);
     expect(routes.active?.key).toBe("other");
   });
