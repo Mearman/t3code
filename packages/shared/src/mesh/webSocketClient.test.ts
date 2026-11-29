@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import { type ByteStream, MeshByteStreamError } from "./byteStream.ts";
 import {
@@ -105,7 +106,9 @@ function server(far: ByteStream) {
   };
 }
 
-async function connected(options: { readonly protocols?: ReadonlyArray<string> } = {}) {
+async function connected(
+  options: { readonly protocols?: ReadonlyArray<string>; readonly maxMessageBytes?: number } = {},
+) {
   const link = meshChannelPair();
   const { stream } = link.open();
   const source = countingRandom();
@@ -353,5 +356,61 @@ describe("a WebSocket client over a byte stream", () => {
     expect(await socket.receive()).toEqual({ type: "text", data: "a" });
     expect(await socket.receive()).toEqual({ type: "binary", data: Uint8Array.of(1) });
     expect(await socket.receive()).toEqual({ type: "pong", data: Uint8Array.of(5) });
+  });
+});
+
+describe("what the design asks of a page's channel socket", () => {
+  it("draws every key from the source it is given, never from globalThis.crypto", async () => {
+    // The channel's own handshake draws keys; the spy starts once it is done.
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const far = link.accepted().then(server);
+    void far.then((end) => end.handshake());
+    const source = countingRandom();
+    const platform = vi.spyOn(globalThis.crypto, "getRandomValues");
+    try {
+      const socket = await connectMeshWebSocket(stream, { url: URL_, random: source.random });
+      const end = await far;
+      await socket.send("one");
+      await socket.ping();
+      expect(await end.next()).toEqual({ type: "text", data: "one" });
+      expect(await end.next()).toEqual({ type: "ping", data: new Uint8Array(0) });
+      const closing = socket.close(1000, "");
+      expect(await end.next()).toMatchObject({ type: "close", code: 1000 });
+      await end.send({ fin: true, opcode: "close", payload: Uint8Array.of(0x03, 0xe8) });
+      await closing;
+      // The handshake key, then one mask per frame: text, ping and close.
+      expect(source.draws.map((draw) => draw.length)).toEqual([16, 4, 4, 4]);
+      expect(platform).not.toHaveBeenCalled();
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it.each([4003, 4008, 4009])("closes with %i, a code a page may send", async (code) => {
+    const { socket, far } = await connected();
+    const closing = socket.close(code, "");
+    expect(await far.next()).toEqual({ type: "close", code, reason: "" });
+    await far.send({ fin: true, opcode: "close", payload: Uint8Array.of(code >> 8, code & 0xff) });
+    expect(await closing).toEqual({ type: "close", code, reason: "", clean: true });
+  });
+
+  it.each([1002, 1003, 1008, 1009])("reports a responder's close with %i", async (code) => {
+    const { socket, far } = await connected();
+    await far.send({ fin: true, opcode: "close", payload: Uint8Array.of(code >> 8, code & 0xff) });
+    expect(await socket.receive()).toEqual({ type: "close", code, reason: "", clean: true });
+  });
+
+  it("bounds a message at one whole record, 2 + 65,535 bytes, when set to", async () => {
+    const RECORD = 2 + 65_535;
+    const fits = await connected({ maxMessageBytes: RECORD });
+    await fits.far.send({ fin: true, opcode: "binary", payload: new Uint8Array(RECORD) });
+    expect(await fits.socket.receive()).toMatchObject({ type: "binary" });
+    const over = await connected({ maxMessageBytes: RECORD });
+    await over.far.send({ fin: true, opcode: "binary", payload: new Uint8Array(RECORD + 1) });
+    expect(await failureOf(over.socket.receive())).toEqual({
+      reason: "message_too_big",
+      closeCode: 1009,
+    });
   });
 });
