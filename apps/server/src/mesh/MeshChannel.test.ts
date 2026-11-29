@@ -975,3 +975,22 @@ it.effect("a stream the responder opens with any kind but control carries no not
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("a request waiting for a stream settles when its channel closes under it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* drainingMachine;
+      const ids = Array.from({ length: MESH_MAX_STREAMS }, (_, index) => `full-${index}`);
+      const entered = ids.map((id) => holdEntered(id));
+      const held = ids.map((id) => m.get(`/test/hold?ms=600000&id=${id}`));
+      yield* Effect.promise(() => Promise.all(entered));
+      // Every stream is taken, so this one waits on the channel.
+      const waiting = m.get();
+      const [client] = m.tap.clients;
+      if (client === undefined) return yield* Effect.die("no connection");
+      client.destroy();
+      // Both settle: the held ones fail with the channel, the waiting one is never left hanging.
+      yield* Effect.promise(() => Promise.all([...held, waiting]));
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
