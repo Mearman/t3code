@@ -8,6 +8,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 
 import type { MeshChannel } from "@t3tools/shared/mesh/channel";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -16,6 +17,7 @@ import { MeshInbound } from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
 import * as MeshStanding from "./MeshStanding.ts";
 import {
+  ask,
   countingTo,
   cuttableTo,
   entryAt,
@@ -240,6 +242,8 @@ it.live("a keeper waits twice as long after each failure to reopen its channel",
       toC.cut();
       yield* c.runCheck;
       expect(yield* reaches(b, c)).toBe(true);
+      // It lasts, so its closing is no failure; the attempts after it are.
+      yield* c.advanceKeeperClock(Duration.minutes(2));
       toLiveB.cut();
       while ((yield* Queue.take(c.keeperEvents)) !== "closed") continue;
       const attemptsAt = (after: Duration.Duration) =>
@@ -286,12 +290,30 @@ it.live("a hello proves its sender only in the channel it was signed for", () =>
         c.identity.privateKey,
         c.descriptor.environmentId,
       )(signedFor);
-      const hello = (handshakeHash: Uint8Array) =>
-        inbound.hello({ statement, handshakeHash, channel: idleChannel() });
+      // Only a hello that proves its sender is ever offered the trusted pool.
+      let promoted = 0;
+      const hello = (handshakeHash: Uint8Array, statementSent = statement) =>
+        inbound.hello({
+          statement: statementSent,
+          handshakeHash,
+          channel: idleChannel(),
+          promote: () => {
+            promoted += 1;
+            return true;
+          },
+        });
       expect(yield* hello(new Uint8Array(32).fill(2))).toBe(false);
+      const stranger = MeshStanding.meshHelloStatement(
+        generateMeshIdentityKeyPair().privateKey,
+        c.descriptor.environmentId,
+      )(signedFor);
+      expect(yield* hello(signedFor, stranger)).toBe(false);
+      expect(promoted).toBe(0);
       expect(yield* hello(signedFor)).toBe(true);
+      expect(promoted).toBe(1);
       yield* b.served.settings.updateSettings({ meshRelayEnabled: false });
       expect(yield* hello(signedFor)).toBe(false);
+      expect(promoted).toBe(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -312,3 +334,170 @@ const idleChannel = (): MeshChannel => ({
   closed: false,
   streams: 0,
 });
+
+it.live("a machine keeps no channel its relay could not move out of the anonymous pool", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // B's trusted pool takes nobody, so a proved hello still cannot leave the anonymous one.
+      const defaults = MeshChannelRoute.MeshChannelLimits.defaultValue();
+      const c = yield* machine("c", { keepsRelays: KEEPS });
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        channelLimits: { authenticated: { ...defaults.authenticated, maxPerSource: 0 } },
+      });
+      const toC = yield* cuttableTo(c.served.url);
+      yield* trust(b, c, toC.url);
+      yield* trust(c, b);
+      toC.cut();
+      yield* c.runCheck;
+      expect(yield* reaches(b, c)).toBe(false);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay that went away does not keep a reachable relay from being kept", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", { keepsRelays: { ...KEEPS, maxRelays: 1 } });
+      const a0 = yield* machine("a0", { relayEnabled: true });
+      const b = yield* machine("b", { relayEnabled: true });
+      const toC = yield* cuttableTo(c.served.url);
+      const toA0 = yield* cuttableTo(a0.served.url);
+      yield* trust(b, c, toC.url);
+      yield* trust(a0, c, toC.url);
+      yield* trust(c, a0, toA0.url);
+      yield* trust(c, b);
+      yield* c.runCheck;
+      // A0, first by label, held the one place; it goes away for good, and C stays behind NAT.
+      toA0.cut();
+      toC.cut();
+      while ((yield* Queue.take(c.keeperEvents)) !== "closed") continue;
+      yield* c.runCheck;
+      yield* c.advanceKeeperClock(Duration.hours(1));
+      yield* c.runCheck;
+      expect(yield* reaches(b, c)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay that refuses gives its place to the next one that relays", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", { keepsRelays: { ...KEEPS, maxRelays: 1 } });
+      // A0 relays but never pinned C, so it refuses C's hello.
+      const a0 = yield* machine("a0", { relayEnabled: true });
+      const b = yield* machine("b", { relayEnabled: true });
+      const toC = yield* cuttableTo(c.served.url);
+      const toA0 = yield* countingTo(a0.served.url);
+      yield* trust(b, c, toC.url);
+      yield* trust(c, a0, toA0.url);
+      yield* trust(c, b);
+      toC.cut();
+      yield* c.runCheck;
+      expect(yield* reaches(b, c)).toBe(true);
+      // The refusal stands: A0 is neither asked again nor given B's place.
+      const asked = toA0.connections();
+      yield* c.runCheck;
+      expect(toA0.connections()).toBe(asked);
+      expect(yield* reaches(b, c)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a machine keeps channels to no more relays than its cap", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", { keepsRelays: { ...KEEPS, maxRelays: 2 } });
+      for (const name of ["r1", "r2", "r3", "r4"]) {
+        const r = yield* machine(name, { relayEnabled: true });
+        yield* trust(r, c);
+        yield* trust(c, r);
+      }
+      yield* c.runCheck;
+      yield* c.runCheck;
+      let open = 0;
+      let most = 0;
+      for (const event of yield* Queue.takeAll(c.keeperEvents)) {
+        open += event === "kept" ? 1 : -1;
+        most = Math.max(most, open);
+      }
+      expect(most).toBe(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay's earlier relayed channel to a machine does not hide the one it keeps", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", { keepsRelays: KEEPS });
+      const d = yield* machine("d", { relayEnabled: true });
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      const toC = yield* cuttableTo(c.served.url);
+      yield* trust(d, c);
+      yield* trust(b, d);
+      yield* trust(b, c, toC.url);
+      yield* trust(c, b);
+      yield* trust(a, b);
+      toC.cut();
+      // B reaches C through D first, so it holds a relayed channel to C; then C keeps one to B.
+      expect(yield* reaches(b, c)).toBe(true);
+      yield* c.runCheck;
+      const onward = yield* ask(a, b, c);
+      onward.socket.destroy();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live(
+  "a relay that takes a kept channel and closes it at once is asked again ever more slowly",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const first = Duration.seconds(5);
+        const defaults = MeshChannelRoute.MeshChannelLimits.defaultValue();
+        const c = yield* machine("c", { keepsRelays: { backoffFirst: first } });
+        // B closes a trusted channel as soon as it goes quiet.
+        const b = yield* machine("b", {
+          relayEnabled: true,
+          channelLimits: {
+            authenticated: { ...defaults.authenticated, idleLimit: Duration.millis(50) },
+          },
+        });
+        const toC = yield* cuttableTo(c.served.url);
+        const toB = yield* countingTo(b.served.url);
+        yield* trust(b, c, toC.url);
+        yield* trust(c, b, toB.url);
+        toC.cut();
+        const attemptAfter = (after: Duration.Duration) =>
+          Effect.gen(function* () {
+            yield* c.advanceKeeperClock(after);
+            const before = toB.connections();
+            yield* c.runCheck;
+            const made = toB.connections() - before;
+            if (made > 0) while ((yield* Queue.take(c.keeperEvents)) !== "closed") continue;
+            return made;
+          });
+        expect(yield* attemptAfter(Duration.zero)).toBeGreaterThan(0);
+        // Each is taken and closed at once, so each counts as a failure: 5 s, then 10 s.
+        expect(yield* attemptAfter(first)).toBeGreaterThan(0);
+        expect(yield* attemptAfter(first)).toBe(0);
+        expect(yield* attemptAfter(first)).toBeGreaterThan(0);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a machine offers no kept channel to a link whose descriptor says it does not relay", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", { keepsRelays: KEEPS });
+      const a0 = yield* machine("a0");
+      const toA0 = yield* countingTo(a0.served.url);
+      yield* trust(c, a0, toA0.url);
+      // Its descriptor is read over the channel linking left open, so a kept one is a new one.
+      const before = toA0.connections();
+      yield* c.runCheck;
+      expect(toA0.connections()).toBe(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

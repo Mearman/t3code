@@ -232,11 +232,16 @@ export const evictionFor = <P extends Provisional>(
   return undefined;
 };
 
-export interface RouteState {
+/** The pools and tickets of a route that admits channels itself; a relayed one has neither. */
+interface RoutePools {
   readonly provisional: Set<Provisional>;
   readonly anonymous: ReturnType<typeof makeChannelAdmissions>;
   readonly authenticated: ReturnType<typeof makeChannelAdmissions>;
   readonly tickets: ReturnType<typeof makeTickets>;
+}
+
+export interface RouteState {
+  readonly pools?: RoutePools;
   readonly key: MeshChannelKey.MeshChannelKey["Service"];
   readonly settings: ServerSettings.ServerSettingsService["Service"];
   readonly limits: Limits;
@@ -273,10 +278,15 @@ export const markMeshStream = (stream: object, origin: MeshStreamOrigin) => {
  */
 export const MeshInbound = Context.Reference("t3/mesh/MeshChannelRoute/MeshInbound", {
   defaultValue: () => ({
+    /**
+     * Decides a hello. `promote` moves the channel to the authenticated pool and says whether it
+     * had room; a hello is taken only once it has, so a taken channel is never left anonymous.
+     */
     hello: (_input: {
       readonly statement: Uint8Array;
       readonly handshakeHash: Uint8Array;
       readonly channel: MeshChannel;
+      readonly promote: () => boolean;
     }): Effect.Effect<boolean> => Effect.succeed(false),
   }),
 });
@@ -313,12 +323,16 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   };
   state.open.add(closeNow);
   yield* Effect.addFinalizer(() => Effect.sync(() => state.open.delete(closeNow)));
+  const { pools } = state;
   // A ticket admits a channel to the authenticated pool, but it stays only once a credential shows:
-  // a ticket read off the wire buys no more than an anonymous channel's life.
-  let credentialSeen = false;
+  // a ticket read off the wire buys no more than an anonymous channel's life. A channel admitted
+  // elsewhere, as a relayed one is on the relay's session, needs none here.
+  let credentialSeen = pools === undefined;
   // On a ticket alone, this channel's slot is one a credentialed channel may take, from admission:
-  // an upgrade that never finishes its handshake holds nothing a linked machine cannot have.
-  const provisional: Provisional | undefined = input.authenticated
+  // an upgrade that never finishes its handshake holds nothing a linked machine cannot have. A
+  // channel admitted elsewhere holds no slot here, so none can take it.
+  const provisional: Provisional | undefined =
+    pools !== undefined && input.authenticated
     ? {
         source: input.clientAddress,
         evict: () => {
@@ -328,10 +342,10 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
         },
       }
     : undefined;
-  if (provisional !== undefined) state.provisional.add(provisional);
+  if (provisional !== undefined) pools?.provisional.add(provisional);
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
-      if (provisional !== undefined) state.provisional.delete(provisional);
+      if (provisional !== undefined) pools?.provisional.delete(provisional);
     }),
   );
   const socket = yield* input.request.upgrade;
@@ -371,46 +385,50 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     Effect.forkScoped,
   );
   const sendTicket = () => {
-    channel.open("control", encoder.encode(`ticket ${state.tickets.issue()}`), silent);
+    if (pools === undefined) return;
+    channel.open("control", encoder.encode(`ticket ${pools.tickets.issue()}`), silent);
   };
   /**
    * An authenticated slot, taking one held on a ticket alone if the pool is full. Its own source
    * at its cap can gain only by freeing one of that source's; otherwise any source's will do.
    */
-  const acquireAuthenticated = () => {
-    const acquired = state.authenticated.acquire(input.clientAddress);
+  const acquireAuthenticated = (admitting: RoutePools) => {
+    const acquired = admitting.authenticated.acquire(input.clientAddress);
     if (acquired !== undefined) return acquired;
     const candidate = evictionFor(
-      state.provisional,
+      admitting.provisional,
       provisional,
       input.clientAddress,
-      state.authenticated,
+      admitting.authenticated,
     );
     if (candidate === undefined) return undefined;
-    state.provisional.delete(candidate);
+    admitting.provisional.delete(candidate);
     candidate.evict();
-    return state.authenticated.acquire(input.clientAddress);
+    return admitting.authenticated.acquire(input.clientAddress);
   };
   /**
    * A credential seen inside: the channel is a trusted machine's. It moves to the authenticated
    * pool when it has room, and only now is handed a ticket for its next channel.
    */
   let ticketIssued = false;
+  /** Whether the channel now holds an authenticated slot; false when the pool had no room. */
   const promote = () => {
-    if (channel.closed) return;
+    if (channel.closed) return false;
     credentialSeen = true;
-    if (provisional !== undefined) state.provisional.delete(provisional);
+    if (provisional !== undefined) pools?.provisional.delete(provisional);
     if (!input.authenticated) {
       // A full pool leaves it anonymous for now; a later credentialed request tries again.
-      const release = acquireAuthenticated();
-      if (release === undefined) return;
+      const release = pools === undefined ? undefined : acquireAuthenticated(pools);
+      if (release === undefined) return false;
       input.release();
       input.release = release;
       input.authenticated = true;
     }
-    if (ticketIssued) return;
-    ticketIssued = true;
-    sendTicket();
+    if (!ticketIssued) {
+      ticketIssued = true;
+      sendTicket();
+    }
+    return true;
   };
   const channel: MeshChannel = createMeshChannel({
     transport: handshake.transport,
@@ -431,21 +449,26 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
         const answer = (taken: boolean) => {
           if (channel.closed) return;
           if (!taken) return channel.reset(streamId, "refused");
-          // A proved identity this machine pinned is a trusted machine's channel, as a credential.
-          promote();
           channel.send(streamId, TAKEN);
           channel.end(streamId);
         };
         runFork(
           inbound
-            .hello({ statement: head, handshakeHash: handshake.transport.handshakeHash, channel })
+            .hello({
+              statement: head,
+              handshakeHash: handshake.transport.handshakeHash,
+              channel,
+              promote,
+            })
             .pipe(Effect.match({ onFailure: () => answer(false), onSuccess: answer })),
         );
         return CONTROL_IGNORED;
       }
       if (kind !== "http") return undefined;
       const stream = new MeshStreamSocket(channel, addresses);
-      stream.onAuthenticated = promote;
+      stream.onAuthenticated = () => {
+        promote();
+      };
       stream.attach(streamId);
       markMeshStream(stream, origin);
       origin.server.emit("connection", stream);
@@ -455,7 +478,7 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => channel.close()));
   // The handshake bought what the ticket was for, so it is spent; it never earns the next one.
-  if (input.ticket !== undefined) state.tickets.spend(input.ticket);
+  if (input.ticket !== undefined) pools?.tickets.spend(input.ticket);
   const anonymous = limits.anonymous;
   const drainAt = openedAt + Duration.toMillis(anonymous.lifetime);
   const hardAt = drainAt + Duration.toMillis(anonymous.drainGrace);
@@ -513,13 +536,15 @@ const handler = Effect.fn("MeshChannel.handle")(function* (
   }
   // A ticket this attempt alone has claimed goes to the authenticated pool, or to the anonymous
   // one if that is full; an offer of a ticket another attempt holds counts as no ticket.
+  const pools = state.pools;
+  if (pools === undefined) return HttpServerResponse.text("Not Found", { status: 404 });
   const offered = request.headers[TICKET_HEADER];
-  const ticket = state.tickets.claim(offered) ? offered : undefined;
-  const ticketSlot = ticket === undefined ? undefined : state.authenticated.acquire(clientAddress);
+  const ticket = pools.tickets.claim(offered) ? offered : undefined;
+  const ticketSlot = ticket === undefined ? undefined : pools.authenticated.acquire(clientAddress);
   const ticketed = ticketSlot !== undefined;
   // A ticket that bought no slot stays for a later offer.
-  if (ticket !== undefined && !ticketed) state.tickets.release(ticket);
-  const release = ticketSlot ?? state.anonymous.acquire(clientAddress);
+  if (ticket !== undefined && !ticketed) pools.tickets.release(ticket);
+  const release = ticketSlot ?? pools.anonymous.acquire(clientAddress);
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,
@@ -551,7 +576,7 @@ const handler = Effect.fn("MeshChannel.handle")(function* (
       Effect.sync(() => {
         admitted.release();
         // A no-op once the handshake has spent it; otherwise the attempt failed.
-        if (admitted.ticket !== undefined) state.tickets.fail(admitted.ticket);
+        if (admitted.ticket !== undefined) pools.tickets.fail(admitted.ticket);
       }),
     ),
   );
@@ -559,13 +584,15 @@ const handler = Effect.fn("MeshChannel.handle")(function* (
 });
 
 /**
- * What one route answering channels holds: its pools, tickets and the channels it admitted, which
- * turning linking off closes, handshaking ones included.
+ * What one route answering channels holds: the channels it admitted, which turning linking off
+ * closes, handshaking ones included, and with `pools` its pools and tickets. A route whose
+ * channels are admitted elsewhere, as relayed ones are, has neither.
  */
 export const makeRouteState = Effect.fn("MeshChannel.makeRouteState")(function* (
   key: MeshChannelKey.MeshChannelKey["Service"],
   settings: ServerSettings.ServerSettingsService["Service"],
   limits: Limits,
+  withPools = true,
 ) {
   const clock = yield* Clock.Clock;
   const open = new Set<() => void>();
@@ -578,11 +605,16 @@ export const makeRouteState = Effect.fn("MeshChannel.makeRouteState")(function* 
     ),
     Effect.forkScoped,
   );
+  const pools: RoutePools | undefined = withPools
+    ? {
+        provisional: new Set(),
+        anonymous: makeChannelAdmissions(limits.anonymous),
+        authenticated: makeChannelAdmissions(limits.authenticated),
+        tickets: makeTickets(limits.ticketLifetime, () => clock.currentTimeMillisUnsafe()),
+      }
+    : undefined;
   return {
-    provisional: new Set(),
-    anonymous: makeChannelAdmissions(limits.anonymous),
-    authenticated: makeChannelAdmissions(limits.authenticated),
-    tickets: makeTickets(limits.ticketLifetime, () => clock.currentTimeMillisUnsafe()),
+    ...(pools === undefined ? {} : { pools }),
     key,
     settings,
     limits,

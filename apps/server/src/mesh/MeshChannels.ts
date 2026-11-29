@@ -413,6 +413,10 @@ const makeMeshChannels = (options: {
    */
   const connect = (fingerprint: string, allowRelay = true): Promise<LiveChannel> => {
     const key = normalisedKey(fingerprint);
+    // A channel the machine keeps here is a direct route, so it wins over any channel in the cache,
+    // which may have come through a relay.
+    const kept = inbound.get(key);
+    if (kept !== undefined && !kept.closed) return Promise.resolve({ channel: kept });
     const current = open.get(key);
     if (current !== undefined) {
       return allowRelay
@@ -421,8 +425,6 @@ const makeMeshChannels = (options: {
             relayedChannels.has(live.channel) ? Promise.reject(channelError("no_route")) : live,
           );
     }
-    const kept = inbound.get(key);
-    if (kept !== undefined && !kept.closed) return Promise.resolve({ channel: kept });
     const route = resolveRoute(key);
     const relay = allowRelay ? options.relay() : undefined;
     if (route === undefined && relay === undefined) {
@@ -536,7 +538,7 @@ const makeMeshChannels = (options: {
     inbound.clear();
   };
 
-  /** A channel to `fingerprint` at its own addresses, never cached nor relayed, kept by its owner. */
+  /** A channel to `fingerprint` at its own addresses, not cached or relayed, kept by its owner. */
   const openStanding = (
     fingerprint: string,
     standing: MeshStandingOptions,

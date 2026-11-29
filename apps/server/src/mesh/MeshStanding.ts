@@ -41,6 +41,8 @@ export const MeshStandingLimits = Context.Reference("t3/mesh/MeshStanding/Limits
     /** After a channel closes or fails: the first wait, doubled per failure up to the last. */
     backoffFirst: Duration.seconds(5),
     backoffLast: Duration.minutes(10),
+    /** A kept channel that closes sooner than this after it was taken counts as a failure. */
+    stableAfter: Duration.minutes(1),
     /** A relay that refuses the channel, or does not answer in time, is asked again after this. */
     refusedWait: Duration.minutes(30),
     answerDeadline: Duration.seconds(10),
@@ -98,6 +100,8 @@ interface Kept {
   /** Whether the machine said it relays, and until when that answer stands. */
   relays: boolean | undefined;
   relaysKnownUntilMillis: number;
+  /** When the current channel was taken. */
+  keptAtMillis: number;
 }
 
 /**
@@ -149,6 +153,9 @@ const keepChannels = Effect.gen(function* () {
         onClosed: (channel) => {
           if (state.channel !== channel) return;
           state.channel = undefined;
+          // One that lasted is a fresh start; one closed at once backs off as a failure would.
+          const lasted = now() - state.keptAtMillis >= Duration.toMillis(limits.stableAfter);
+          if (lasted) state.failures = 0;
           state.retryAtMillis = Math.max(state.retryAtMillis, now() + backoff(state.failures));
           schedule.changed("closed");
           Queue.offerUnsafe(woken, undefined);
@@ -160,16 +167,16 @@ const keepChannels = Effect.gen(function* () {
       return;
     }
     state.channel = opened.value;
+    state.keptAtMillis = now();
     const taken = yield* Deferred.await(answer).pipe(Effect.timeoutOption(limits.answerDeadline));
     if (Option.isSome(taken) && taken.value) {
-      state.failures = 0;
       schedule.changed("kept");
       return;
     }
-    // Refused or unanswered: not asked again, nor counted as a relay, until its answer is stale.
-    state.retryAtMillis = now() + Duration.toMillis(limits.refusedWait);
+    // Refused or unanswered: taken for a machine that does not relay, so it is neither asked
+    // again nor given a place until that answer is stale.
     state.relays = false;
-    state.relaysKnownUntilMillis = state.retryAtMillis;
+    state.relaysKnownUntilMillis = now() + Duration.toMillis(limits.refusedWait);
     opened.value.close();
   });
 
@@ -180,32 +187,42 @@ const keepChannels = Effect.gen(function* () {
       current.linkedEnvironmentsEnabled &&
       (config.privateNetworkOnly !== true || current.meshRelayEnabled);
     const pinned = allowed ? yield* pinnedLinks(links) : [];
-    const wanted = new Set<string>();
+    const relaying: Array<{ readonly fingerprint: string; readonly state: Kept }> = [];
     for (const { fingerprint, environmentId: linked } of pinned) {
-      // Only machines that relay count towards the cap, so links that do not never crowd one out.
-      if (wanted.size >= limits.maxRelays) break;
       const state = kept.get(fingerprint) ?? {
         channel: undefined,
         failures: 0,
         retryAtMillis: 0,
         relays: undefined,
         relaysKnownUntilMillis: 0,
+        keptAtMillis: 0,
       };
       kept.set(fingerprint, state);
       if (state.relays === undefined || now() >= state.relaysKnownUntilMillis) {
         const resolved = yield* links.resolve(linked).pipe(Effect.option);
-        // Unreached, it says nothing; it is asked again at the next check.
-        if (Option.isSome(resolved)) {
-          state.relays = resolved.value.capabilities.meshRelay === true;
-          state.relaysKnownUntilMillis = now() + Duration.toMillis(limits.refusedWait);
-        }
+        // Unreached, it says nothing, and an earlier answer no longer stands.
+        state.relays = Option.isSome(resolved)
+          ? resolved.value.capabilities.meshRelay === true
+          : undefined;
+        state.relaysKnownUntilMillis = now() + Duration.toMillis(limits.refusedWait);
       }
-      if (state.relays !== true) continue;
-      wanted.add(fingerprint);
-      if (state.channel !== undefined || now() < state.retryAtMillis) continue;
+      if (state.relays === true) relaying.push({ fingerprint, state });
+    }
+    // Channels already kept hold their places; the rest go to relays that are due, in order, so
+    // one that is unreachable or refuses never holds a place a reachable relay could take.
+    const wanted = new Set(
+      relaying
+        .filter(({ state }) => state.channel !== undefined)
+        .slice(0, limits.maxRelays)
+        .map(({ fingerprint }) => fingerprint),
+    );
+    for (const { fingerprint, state } of relaying) {
+      if (wanted.size >= limits.maxRelays) break;
+      if (wanted.has(fingerprint) || now() < state.retryAtMillis) continue;
       // Counted before it opens: a channel that closes at once backs off like one that failed.
       state.failures += 1;
       yield* keep(fingerprint, state);
+      if (state.channel !== undefined) wanted.add(fingerprint);
     }
     // What a link answered is kept while it is pinned, so a refusal is remembered.
     const stillPinned = new Set(pinned.map((link) => link.fingerprint));
@@ -268,6 +285,8 @@ const adoptChannels = Effect.gen(function* () {
       if (!verified.ok) return false;
       const link = keys.get(verified.environmentId);
       if (link === undefined) return false;
+      // Taken only once it leaves the anonymous pool, where it would drain and close.
+      if (!input.promote()) return false;
       yield* paths.adoptInbound(link.fingerprint, input.channel);
       return true;
     }),
