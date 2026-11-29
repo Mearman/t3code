@@ -84,14 +84,23 @@ so a signature for one never verifies as another.
   IPv6 stack carries on with IPv4 alone. The `meshDiscovery` capability says the server can do this,
   so clients can offer the switch; the setting says whether it is on.
 - **Announced IPv6 addresses.** The addresses announced are those the server's direct endpoints
-  list, and for IPv6 those are unique-local addresses (`fc00::/7`) an interface holds, listed only
-  when the server is bound to `::` or to that address, since an IPv4 wildcard socket takes no IPv6
-  connection. Global addresses are never listed, as public IPv4 ones are not: the credential travels
-  over plain http. Tunnel, container and peer-to-peer interfaces contribute no IPv6 address. Node
-  does not report which addresses are temporary (privacy) ones, so a held temporary unique-local
-  address can be announced; it leaves the announcement once the interface drops it. A network that
-  has only global IPv6 addresses is still heard and listed but announces no address, since reaching
-  one would send the credential over plain http beyond the local network.
+  list. For IPv6 those are the unique-local addresses (`fc00::/7`) an interface holds, listed when
+  the server is bound to `::` or to that address in any spelling, since an IPv4 wildcard socket
+  takes no IPv6 connection. The service default binds `::` where the host has IPv6 on a network and
+  `0.0.0.0` otherwise, and its private-network gate serves IPv6 loopback and unique-local peers as
+  well as private IPv4 ones, so an IPv6-only network is discovered and linked without an explicit
+  host. Global addresses are never listed, as public IPv4 ones are not: the credential travels over
+  plain http. A network with only global IPv6 addresses is therefore heard and listed but announces
+  no address. Tunnel, container, bridge-port, isolated-bridge and peer-to-peer interfaces contribute
+  no IPv6 address; an explicit tailnet IPv6 bind is still a direct endpoint but is held by a tunnel,
+  so discovery never announces it. On Linux the kernel's flags (`/proc/net/if_inet6`) exclude
+  temporary, deprecated and tentative addresses, so the stable one is listed. Node's data does not
+  say so on macOS or Windows, so there a held temporary address can be listed until the interface
+  drops it. A presence is link-scoped (hop limit 1, `ff02`) and already carries the stable
+  environment id and key, so a temporary address adds no stable identifier. Tailscale's IPv6 range
+  is tagged tailnet only on a tunnel interface, since any host on a link can advertise that range.
+  VPNs that present a normal-looking adapter, and overlay or container networks whose names are not
+  on the list, cannot be told apart from a LAN.
 
 ## Trust
 

@@ -87,6 +87,13 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
 - Plain HTTP on a LAN or tailnet is the user's choice. `t3 serve` warns when
   advertising a non-loopback HTTP address. The iOS app allows arbitrary loads so
   it can reach these addresses.
+- The background service listens on private networks only. Where the host has IPv6 on a network
+  it binds `::`, which also takes IPv4 peers, and the same gate serves a connection only when both
+  its ends are loopback, private IPv4, tailnet or IPv6 unique-local (`fc00::/7`). A global IPv6
+  address is public, as a public IPv4 one is, and a link-local one is refused as 169.254 is, so
+  binding `::` opens no connection from outside the private networks. Tailscale's IPv6 range is
+  tagged tailnet only on a tunnel interface, since any host on a link can advertise that range in a
+  router advertisement.
 - `access-control-allow-origin: *` on the environment API. Auth is a bearer
   header, so the wildcard grants nothing a caller without a token lacks.
 - Rendered Markdown loads remote images and media from the host its author
