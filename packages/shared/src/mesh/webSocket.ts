@@ -45,6 +45,8 @@ const MeshWebSocketErrorReason = Schema.Literals([
   "invalid_input",
   /** The stream under the connection was reset or failed. */
   "stream_failed",
+  /** The random source threw or gave the wrong length, so no frame could be masked. */
+  "random_failed",
 ]);
 export type MeshWebSocketErrorReason = typeof MeshWebSocketErrorReason.Type;
 
@@ -133,8 +135,38 @@ export function encodeWebSocketFrame(frame: {
     return out;
   }
   out.set(mask, 2 + lengthBytes);
-  for (let index = 0; index < payload.length; index += 1) {
-    out[headerBytes + index] = (payload[index] ?? 0) ^ (mask[index % WEBSOCKET_MASK_BYTES] ?? 0);
+  out.set(payload, headerBytes);
+  applyMask(
+    out.subarray(headerBytes),
+    new DataView(mask.buffer, mask.byteOffset, WEBSOCKET_MASK_BYTES),
+    0,
+  );
+  return out;
+}
+
+/** XORs `bytes` in place with `mask`, starting `at` bytes into the frame's payload. */
+function applyMask(bytes: Uint8Array, mask: DataView, at: number) {
+  for (const [index, byte] of bytes.entries()) {
+    bytes[index] = byte ^ mask.getUint8((at + index) % WEBSOCKET_MASK_BYTES);
+  }
+}
+
+/** `bound` as given, after checking it is a whole number of bytes. */
+function checkBound(bound: number | undefined, fallback: number, name: string): number {
+  if (bound === undefined) return fallback;
+  if (!Number.isSafeInteger(bound) || bound < 0)
+    throw invalidInput(`${name} is a whole number of bytes.`);
+  return bound;
+}
+
+function joinBytes(parts: ReadonlyArray<Uint8Array>, total: number): Uint8Array {
+  const [only, ...more] = parts;
+  if (only !== undefined && more.length === 0) return only;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
   }
   return out;
 }
@@ -165,46 +197,60 @@ function decodeUtf8(bytes: Uint8Array, what: string): string {
 }
 
 /**
- * Reads frames from bytes in any split, reassembling fragmented messages and passing control frames through as they come. `role` is the reader's side: a client refuses masked frames and a server unmasked ones. A frame over `maxFrameBytes` is refused from its header, before its payload is held. Throws `MeshWebSocketError` with the close code the connection fails with; once it has thrown or read a close, the reader takes nothing more.
+ * Reads frames from bytes in any split, reassembling fragmented messages and passing control frames through as they come. `role` is the reader's side: a client refuses masked frames and a server unmasked ones. A frame over `maxFrameBytes` is refused from its header; no payload is held beyond the bytes that have arrived, and a message's payload is copied once, when it is whole. Throws `MeshWebSocketError` with the close code the connection fails with; once it has thrown or read a close, the reader takes nothing more. Bounds that are not whole numbers of bytes are refused as `invalid_input`.
  */
 export function createWebSocketFrameReader(options: {
   readonly role: "client" | "server";
   readonly maxFrameBytes?: number;
   readonly maxMessageBytes?: number;
 }) {
-  const maxFrameBytes = options.maxFrameBytes ?? WEBSOCKET_DEFAULT_MAX_FRAME_BYTES;
-  const maxMessageBytes = options.maxMessageBytes ?? WEBSOCKET_DEFAULT_MAX_MESSAGE_BYTES;
+  const maxFrameBytes = checkBound(
+    options.maxFrameBytes,
+    WEBSOCKET_DEFAULT_MAX_FRAME_BYTES,
+    "maxFrameBytes",
+  );
+  const maxMessageBytes = checkBound(
+    options.maxMessageBytes,
+    WEBSOCKET_DEFAULT_MAX_MESSAGE_BYTES,
+    "maxMessageBytes",
+  );
   const expectMasked = options.role === "server";
   // At most 2 + 8 + 4 bytes of header.
   const header = new Uint8Array(14);
+  const headerView = new DataView(header.buffer);
   let headerFilled = 0;
   let frame:
     | {
         readonly fin: boolean;
         readonly opcode: number;
-        readonly mask: Uint8Array | undefined;
-        readonly payload: Uint8Array;
-        filled: number;
+        readonly mask: DataView | undefined;
+        readonly length: number;
+        received: number;
+        /** A control frame's own pieces; a data frame's go straight to its message. */
+        readonly pieces: Array<Uint8Array>;
       }
     | undefined;
   let message:
-    | { readonly opcode: number; readonly parts: Array<Uint8Array>; bytes: number }
+    | {
+        readonly opcode: number;
+        readonly parts: Array<Uint8Array>;
+        bytes: number;
+        received: number;
+      }
     | undefined;
   let over = false;
 
-  /** The header's length once `headerFilled` bytes say enough to know it, else undefined. */
+  /** The header's length once its first two bytes are in. */
   const headerLength = () => {
-    if (headerFilled < 2) return undefined;
-    const lengthCode = (header[1] ?? 0) & 0x7f;
+    const second = headerView.getUint8(1);
+    const lengthCode = second & 0x7f;
     const lengthBytes = lengthCode === 126 ? 2 : lengthCode === 127 ? 8 : 0;
-    const masked = ((header[1] ?? 0) & 0x80) !== 0;
-    return 2 + lengthBytes + (masked ? WEBSOCKET_MASK_BYTES : 0);
+    return 2 + lengthBytes + ((second & 0x80) !== 0 ? WEBSOCKET_MASK_BYTES : 0);
   };
 
   const startFrame = () => {
-    const first = header[0] ?? 0;
-    const second = header[1] ?? 0;
-    const view = new DataView(header.buffer);
+    const first = headerView.getUint8(0);
+    const second = headerView.getUint8(1);
     const fin = (first & 0x80) !== 0;
     if ((first & 0x70) !== 0)
       throw protocolError("A reserved bit is set, and no extension was agreed.");
@@ -220,10 +266,10 @@ export function createWebSocketFrameReader(options: {
     const lengthCode = second & 0x7f;
     let length = lengthCode;
     if (lengthCode === 126) {
-      length = view.getUint16(2);
+      length = headerView.getUint16(2);
       if (length < 126) throw protocolError("A 16-bit length is not the shortest form.");
     } else if (lengthCode === 127) {
-      const wide = view.getBigUint64(2);
+      const wide = headerView.getBigUint64(2);
       if (wide >> 63n !== 0n) throw protocolError("A 64-bit length has its top bit set.");
       if (wide < 65536n) throw protocolError("A 64-bit length is not the shortest form.");
       if (wide > BigInt(maxFrameBytes)) throw tooBig("A frame exceeds the frame bound.");
@@ -243,61 +289,70 @@ export function createWebSocketFrameReader(options: {
     if (!isControl(opcode) && (message?.bytes ?? 0) + length > maxMessageBytes) {
       throw tooBig("A message exceeds the message bound.");
     }
+    if (!isControl(opcode)) {
+      message ??= { opcode, parts: [], bytes: 0, received: 0 };
+      message.bytes += length;
+    }
     const maskAt = 2 + (lengthCode === 126 ? 2 : lengthCode === 127 ? 8 : 0);
     frame = {
       fin,
       opcode,
-      mask: masked ? header.slice(maskAt, maskAt + WEBSOCKET_MASK_BYTES) : undefined,
-      payload: new Uint8Array(length),
-      filled: 0,
+      mask: masked
+        ? new DataView(header.slice(maskAt, maskAt + WEBSOCKET_MASK_BYTES).buffer)
+        : undefined,
+      length,
+      received: 0,
+      pieces: [],
     };
     headerFilled = 0;
+  };
+
+  const takePiece = (piece: Uint8Array) => {
+    const current = frame;
+    if (current === undefined || piece.length === 0) return;
+    // A client's bytes are the reader's own (see `ByteStream`); unmasking writes, so a server unmasks a copy of each piece.
+    const bytes = current.mask === undefined ? piece : piece.slice();
+    if (current.mask !== undefined) applyMask(bytes, current.mask, current.received);
+    current.received += bytes.length;
+    if (isControl(current.opcode)) current.pieces.push(bytes);
+    else if (message !== undefined) {
+      message.parts.push(bytes);
+      message.received += bytes.length;
+    }
   };
 
   const finishFrame = (events: Array<WebSocketEvent>) => {
     const current = frame;
     if (current === undefined) return;
     frame = undefined;
-    const { payload, mask } = current;
-    if (mask !== undefined) {
-      for (let index = 0; index < payload.length; index += 1) {
-        payload[index] = (payload[index] ?? 0) ^ (mask[index % WEBSOCKET_MASK_BYTES] ?? 0);
+    if (isControl(current.opcode)) {
+      const payload = joinBytes(current.pieces, current.length);
+      switch (current.opcode) {
+        case OPCODES.ping:
+          return events.push({ type: "ping", data: payload });
+        case OPCODES.pong:
+          return events.push({ type: "pong", data: payload });
+        default: {
+          if (payload.length === 1)
+            throw protocolError("A close payload of one byte has half a code.");
+          over = true;
+          if (payload.length === 0)
+            return events.push({ type: "close", code: undefined, reason: "" });
+          const code = new DataView(payload.buffer, payload.byteOffset, 2).getUint16(0);
+          if (!isWebSocketCloseCode(code))
+            throw protocolError(`Close code ${code} may not be sent.`);
+          return events.push({
+            type: "close",
+            code,
+            reason: decodeUtf8(payload.subarray(2), "close reason"),
+          });
+        }
       }
     }
-    switch (current.opcode) {
-      case OPCODES.ping:
-        return events.push({ type: "ping", data: payload });
-      case OPCODES.pong:
-        return events.push({ type: "pong", data: payload });
-      case OPCODES.close: {
-        if (payload.length === 1)
-          throw protocolError("A close payload of one byte has half a code.");
-        over = true;
-        if (payload.length === 0)
-          return events.push({ type: "close", code: undefined, reason: "" });
-        const code = new DataView(payload.buffer).getUint16(0);
-        if (!isWebSocketCloseCode(code)) throw protocolError(`Close code ${code} may not be sent.`);
-        return events.push({
-          type: "close",
-          code,
-          reason: decodeUtf8(payload.subarray(2), "close reason"),
-        });
-      }
-    }
-    const whole = message ?? { opcode: current.opcode, parts: [], bytes: 0 };
-    whole.parts.push(payload);
-    whole.bytes += payload.length;
-    if (!current.fin) {
-      message = whole;
-      return;
-    }
+    const whole = message;
+    if (whole === undefined || !current.fin) return;
     message = undefined;
-    const data = new Uint8Array(whole.bytes);
-    let offset = 0;
-    for (const part of whole.parts) {
-      data.set(part, offset);
-      offset += part.length;
-    }
+    const data = joinBytes(whole.parts, whole.received);
     events.push(
       whole.opcode === OPCODES.text
         ? { type: "text", data: decodeUtf8(data, "text message") }
@@ -312,19 +367,19 @@ export function createWebSocketFrameReader(options: {
       // A close ends the connection's frames; whatever follows it is never read.
       if (over) break;
       if (frame === undefined) {
-        header[headerFilled] = chunk[offset] ?? 0;
-        headerFilled += 1;
-        offset += 1;
-        const length = headerLength();
-        if (length === undefined || headerFilled < length) continue;
+        const needed = headerFilled < 2 ? 2 : headerLength();
+        const take = Math.min(needed - headerFilled, chunk.length - offset);
+        header.set(chunk.subarray(offset, offset + take), headerFilled);
+        headerFilled += take;
+        offset += take;
+        if (headerFilled < 2 || headerFilled < headerLength()) continue;
         startFrame();
       } else {
-        const take = Math.min(frame.payload.length - frame.filled, chunk.length - offset);
-        frame.payload.set(chunk.subarray(offset, offset + take), frame.filled);
-        frame.filled += take;
+        const take = Math.min(frame.length - frame.received, chunk.length - offset);
+        takePiece(chunk.subarray(offset, offset + take));
         offset += take;
       }
-      if (frame !== undefined && frame.filled === frame.payload.length) finishFrame(events);
+      if (frame !== undefined && frame.received === frame.length) finishFrame(events);
     }
     return events;
   };
@@ -355,8 +410,11 @@ export function createWebSocketKey(random: (length: number) => Uint8Array): stri
   return Base64.encode(nonce);
 }
 
+// List elements are separated by commas with optional SP and HTAB (RFC 9110 section 5.6.1).
 const tokens = (values: ReadonlyArray<string>) =>
-  values.flatMap((value) => value.split(",")).map((token) => token.trim().toLowerCase());
+  values
+    .flatMap((value) => value.split(","))
+    .map((token) => token.replace(/^[\t ]+|[\t ]+$/gu, "").toLowerCase());
 
 /**
  * Checks the server's answer to an opening handshake (RFC 6455 section 4.1): a 101 that upgrades to websocket, accepts `key`, agrees no extension, and picks at most one protocol of `offered`.
