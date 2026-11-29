@@ -20,7 +20,10 @@ import {
 } from "@t3tools/shared/remote";
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
-import { waitForPrimaryEnvironmentTarget } from "./target";
+import {
+  DesktopPrimaryEnvironmentUnavailableError,
+  waitForPrimaryEnvironmentTarget,
+} from "./target";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
@@ -362,7 +365,11 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   stripPairingTokenFromUrl();
 }
 
-// Lets the desktop app reload a window that shows the error page once its local server is ready.
+const isDesktopPrimaryEnvironmentUnavailableError = Schema.is(
+  DesktopPrimaryEnvironmentUnavailableError,
+);
+
+// Lets the desktop app reload a window that shows the local server unavailable once it is ready.
 function reportPrimaryUnavailableShown(shown: boolean): void {
   const bridge = window.desktopBridge;
   if (bridge !== undefined) void bridge.setPrimaryUnavailableShown(shown);
@@ -410,7 +417,7 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
         return result;
       },
       (error: unknown) => {
-        reportPrimaryUnavailableShown(true);
+        reportPrimaryUnavailableShown(isDesktopPrimaryEnvironmentUnavailableError(error));
         throw error;
       },
     )

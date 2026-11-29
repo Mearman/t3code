@@ -189,7 +189,7 @@ export const setPrimaryUnavailableShown = DesktopIpc.makeIpcMethod({
   payload: Schema.Struct({ load: Schema.Number, shown: Schema.Boolean }),
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.window.setPrimaryUnavailableShown")(function* ({ load, shown }) {
-    const { mainPage } = yield* DesktopState.DesktopState;
+    const { mainPage, primaryUnavailableReloadAvailable } = yield* DesktopState.DesktopState;
     const current = yield* Ref.updateAndGet(mainPage, (page) =>
       page.load === load ? { ...page, showsPrimaryUnavailable: shown } : page,
     );
@@ -197,6 +197,8 @@ export const setPrimaryUnavailableShown = DesktopIpc.makeIpcMethod({
     // A primary that became ready before this report arrived already passed its reload check.
     const primary = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
     if (!(yield* primary.snapshot).ready) return;
+    // One reload per readiness: a page that fails again while the primary stays ready keeps it.
+    if (!(yield* Ref.getAndSet(primaryUnavailableReloadAvailable, false))) return;
     yield* DesktopBackendPool.reloadMainOncePerPageLoad(
       mainPage,
       yield* DesktopWindow.DesktopWindow,

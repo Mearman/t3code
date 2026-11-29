@@ -390,6 +390,18 @@ describe("resolveInitialServerAuthGateState", () => {
     },
   );
 
+  it("does not report the local server unavailable for another bootstrap failure", async () => {
+    // A server that answers but fails the session request in a way no retry fixes.
+    __setPrimaryHttpRunnerForTests(() => Promise.reject(new Error("decode failed")));
+    const main = installDesktopBridge(installDesktopSchemeBrowser(), [READY_ATTACHED_PRIMARY]);
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+
+    await expect(resolveInitialServerAuthGateState()).rejects.toMatchObject({
+      _tag: "PrimaryEnvironmentRequestError",
+    });
+    expect(main.unavailableShown).toEqual([false]);
+  });
+
   it("gives up at the safety cap when the main process never reports the primary failing", async () => {
     await installLivePrimaryRunner();
     const main = installDesktopBridge(installDesktopSchemeBrowser(), [PENDING_ATTACHED_PRIMARY]);
