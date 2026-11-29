@@ -318,6 +318,12 @@ describe("the opening handshake", () => {
 
   it("accepts a good answer and the protocol it picked from those offered", () => {
     expect(checkWebSocketHandshake(head(good), KEY, [])).toEqual({ protocol: undefined });
+    // Upgrade is an ASCII case-insensitive match for "websocket" (RFC 6455 section 4.1).
+    expect(
+      checkWebSocketHandshake(head([["upgrade", "WEBSOCKET"], good[1], good[2]]), KEY, []),
+    ).toEqual({
+      protocol: undefined,
+    });
     expect(
       checkWebSocketHandshake(head([...good, ["sec-websocket-protocol", "t3"]]), KEY, ["a", "t3"]),
     ).toEqual({ protocol: "t3" });
@@ -346,6 +352,21 @@ describe("the opening handshake", () => {
         good[1],
         ["sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".toLowerCase()],
       ]),
+      [],
+    ],
+    [
+      "websocket followed by another protocol",
+      head([["upgrade", "websocket, foo"], good[1], good[2]]),
+      [],
+    ],
+    [
+      "another protocol followed by websocket",
+      head([["upgrade", "foo, websocket"], good[1], good[2]]),
+      [],
+    ],
+    [
+      "websocket named twice",
+      head([["upgrade", "websocket"], ["upgrade", "websocket"], good[1], good[2]]),
       [],
     ],
     [
@@ -384,7 +405,7 @@ describe("opcodes", () => {
 const lengthOf = (value: unknown) =>
   value instanceof Uint8Array || Array.isArray(value) ? value.length : 0;
 
-describe("what the inspection found in the frame reader", () => {
+describe("what a server can make the frame reader hold", () => {
   it("holds no more than the bytes that have arrived, whatever length a header declares", () => {
     const reader = createWebSocketFrameReader({ role: "client" });
     const before = process.memoryUsage().arrayBuffers;
@@ -393,7 +414,7 @@ describe("what the inspection found in the frame reader", () => {
     expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(1024 * 1024);
   });
 
-  it("copies a fragmented message's payload once, into the message", () => {
+  it("copies a fragmented message's payload under three times, into the message", () => {
     const part = new Uint8Array(10_000).fill(5);
     const input = joined(
       serverFrame({ opcode: 2, fin: false, payload: part }),
@@ -408,7 +429,8 @@ describe("what the inspection found in the frame reader", () => {
       const copied =
         set.mock.calls.reduce((total, [source]) => total + lengthOf(source), 0) +
         slice.mock.results.reduce((total, result) => total + lengthOf(result.value), 0);
-      expect(copied).toBeLessThanOrEqual(3 * part.length + 64);
+      // In once as each piece arrives, and under twice more across the buffer's doublings.
+      expect(copied).toBeLessThan(3 * 3 * part.length);
     } finally {
       set.mockRestore();
       slice.mockRestore();
@@ -436,5 +458,121 @@ describe("what the inspection found in the frame reader", () => {
       reason: "invalid_input",
       closeCode: undefined,
     });
+  });
+});
+
+describe("how much the frame reader holds for a message", () => {
+  it.each([
+    ["a client", "client"],
+    ["a server", "server"],
+  ] as const)(
+    "as %s, keeps no view of a read once push returns, so a read never stays pinned",
+    (_name, role) => {
+      const reader = createWebSocketFrameReader({ role, maxMessageBytes: 1024 });
+      const frame = (first: number, payload: number) => {
+        const masked = role === "server";
+        const bytes = masked
+          ? encodeWebSocketFrame({
+              fin: (first & 0x80) !== 0,
+              opcode: (first & 0x0f) === 2 ? "binary" : "continuation",
+              payload: Uint8Array.of(payload),
+              mask: MASK,
+            })
+          : Uint8Array.of(first, 1, payload);
+        // Each read is a large buffer of which the frame takes a few bytes, as a mux record can be.
+        const buffer = new ArrayBuffer(60_000);
+        new Uint8Array(buffer).set(bytes);
+        const events = reader.push(new Uint8Array(buffer, 0, bytes.length));
+        // Detaching the read's buffer empties any view of it the reader kept.
+        buffer.transfer();
+        return events;
+      };
+      frame(0x02, 0x61);
+      for (let index = 0; index < 256; index += 1) frame(0x00, 0x62);
+      const [message] = frame(0x80, 0x63);
+      if (message?.type !== "binary") throw new Error("no message");
+      expect([...message.data]).toEqual([0x61, ...new Array<number>(256).fill(0x62), 0x63]);
+      // The message's bytes live in a buffer of their own, sized near their count.
+      expect(message.data.buffer.byteLength).toBeLessThanOrEqual(2 * 258 + 64);
+    },
+  );
+
+  it("keeps no view of a read for a pong either", () => {
+    const reader = createWebSocketFrameReader({ role: "client" });
+    const buffer = new ArrayBuffer(60_000);
+    new Uint8Array(buffer).set([0x8a, 2, 7, 8]);
+    const [pong] = reader.push(new Uint8Array(buffer, 0, 4));
+    buffer.transfer();
+    expect(pong).toEqual({ type: "pong", data: Uint8Array.of(7, 8) });
+  });
+
+  it.each([
+    ["one frame read a byte at a time", false],
+    ["one-byte fragments", true],
+  ])(
+    "grows the message buffer by doubling for %s, copying each byte under three times",
+    (_name, fragmented) => {
+      const reader = createWebSocketFrameReader({ role: "client" });
+      const total = 64 * 1024;
+      const set = vi.spyOn(Uint8Array.prototype, "set");
+      try {
+        if (fragmented) {
+          reader.push(Uint8Array.of(0x02, 1, 0));
+          for (let index = 1; index < total - 1; index += 1)
+            reader.push(Uint8Array.of(0x00, 1, index & 0xff));
+          expect(reader.push(Uint8Array.of(0x80, 1, 0))).toMatchObject([{ type: "binary" }]);
+        } else {
+          reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0));
+          for (let index = 0; index < total; index += 1) reader.push(Uint8Array.of(index & 0xff));
+        }
+        const copied = set.mock.calls.reduce((sum, [source]) => sum + lengthOf(source), 0);
+        // The header bytes go through `set` too, two to ten per frame.
+        const headers = fragmented ? 2 * total : 10;
+        expect(copied - headers).toBeLessThan(3 * total);
+      } finally {
+        set.mockRestore();
+      }
+    },
+  );
+
+  it("grows the message buffer by doubling, copying each byte a bounded number of times", () => {
+    const reader = createWebSocketFrameReader({ role: "client" });
+    const total = 256 * 1024;
+    reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0, 4, 0, 0));
+    const set = vi.spyOn(Uint8Array.prototype, "set");
+    try {
+      for (let index = 0; index < total; index += 1) reader.push(Uint8Array.of(index & 0xff));
+      const copied = set.mock.calls.reduce((sum, [source]) => sum + lengthOf(source), 0);
+      // One copy in as each byte arrives, plus at most one more per byte across all the doublings.
+      expect(copied).toBeLessThanOrEqual(2 * total + 64 * 20);
+    } finally {
+      set.mockRestore();
+    }
+  });
+});
+
+describe("masking", () => {
+  it("masks with work that does not grow per byte in iterator or DataView calls", () => {
+    // The calls one frame costs, at two payload sizes: per-byte calls would differ by the sizes' difference.
+    const callsFor = (size: number) => {
+      const entries = vi.spyOn(Uint8Array.prototype, "entries");
+      const getUint8 = vi.spyOn(DataView.prototype, "getUint8");
+      try {
+        const frame = encodeWebSocketFrame({
+          fin: true,
+          opcode: "binary",
+          payload: new Uint8Array(size).fill(0x61),
+          mask: MASK,
+        });
+        expect(createWebSocketFrameReader({ role: "server" }).push(frame)).toMatchObject([
+          { type: "binary" },
+        ]);
+        return entries.mock.calls.length + getUint8.mock.calls.length;
+      } finally {
+        entries.mockRestore();
+        getUint8.mockRestore();
+      }
+    };
+    expect(callsFor(64 * 1024)).toBe(callsFor(1024));
   });
 });
