@@ -25,7 +25,11 @@ const RECORD_HEADER_BYTES = 2;
 export const MESH_CERTIFICATE_MAX_BYTES = 1024;
 /** The first NK message is an ephemeral key and an empty payload's tag. */
 const MESH_HANDSHAKE_MESSAGE_BYTES = 48;
-const DEFAULT_MAX_STREAMS = 32;
+/**
+ * Streams one side may have open on a channel. Both ends use this one value, so an initiator that
+ * waits for a free stream never meets the responder's cap, and a refusal it gets means a drain.
+ */
+export const MESH_MAX_STREAMS = 32;
 
 /** The responder's first record: its static key certificate as JSON. */
 export function meshCertificateRecord(certificate: MeshStaticKeyCertificate): Uint8Array {
@@ -252,6 +256,11 @@ export interface MeshChannel {
   reset(streamId: number, code: MeshResetCode): void;
   consume(streamId: number, bytes: number): void;
   credit(streamId: number): number;
+  /**
+   * Takes no new streams from the peer from now on. Each is refused without `accept` and without
+   * counting towards `MESH_MAX_REFUSED_STREAMS`: the peer may have sent it before it heard why.
+   */
+  drain(): void;
   close(): void;
   readonly closed: boolean;
   /** Streams open in either direction. */
@@ -287,6 +296,7 @@ export function createMeshChannel(options: {
   let closed = false;
   const keepalives = (options.features & MESH_FEATURE_KEEPALIVE) !== 0;
   let refused = 0;
+  let draining = false;
   // Only an initiator checks its route, and only when the responder offered keepalives.
   const liveness =
     options.role === "initiator" && keepalives
@@ -302,7 +312,7 @@ export function createMeshChannel(options: {
   let writingKeepalive = false;
   const mux = createMeshMux({
     role: options.role,
-    maxStreams: options.maxStreams ?? DEFAULT_MAX_STREAMS,
+    maxStreams: options.maxStreams ?? MESH_MAX_STREAMS,
     write: (frame) => {
       if (!closed) {
         options.write(
@@ -362,6 +372,10 @@ export function createMeshChannel(options: {
   };
   const dispatchStream = (event: Exclude<MeshMuxEvent, { type: "ping" | "pong" }>) => {
     if (event.type === "open") {
+      if (draining) {
+        mux.reset(event.streamId, "refused");
+        return;
+      }
       const accepted = options.accept?.(event.streamId, event.kind, event.head);
       if (accepted !== undefined) {
         handlers.set(event.streamId, accepted);
@@ -416,6 +430,9 @@ export function createMeshChannel(options: {
         });
       }
       if (!closed) keepalive(() => mux.ping(data));
+    },
+    drain() {
+      draining = true;
     },
     keepaliveTick() {
       if (!closed) liveness?.tick();
