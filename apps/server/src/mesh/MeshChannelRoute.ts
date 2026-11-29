@@ -131,34 +131,49 @@ export const makeChannelAdmissions = (limits: Pick<PoolLimits, "maxOpen" | "maxP
   };
 };
 
-/** Sources whose rate is tracked at once; past this the source used least recently is forgotten. */
+/** Sources whose rate is tracked at once; beyond them, untracked sources share one bucket. */
 export const MAX_RATED_SOURCES = 4096;
 
 /**
- * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. The table never refuses a newcomer: when it is full, the source used least recently is forgotten and starts again with a burst, so a sender with more sources than the table holds gets a burst per source, as any sender with many sources gets slots (#82).
+ * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through.
  */
 export const makeAdmissionRate = (
   limits: { readonly admissionBurst: number; readonly admissionRefill: Duration.Duration },
   now: () => number,
 ) => {
-  // In order of last use: every take moves its source to the end, so the first is the one to forget.
-  const buckets = new Map<string, { tokens: number; at: number }>();
+  type Bucket = { tokens: number; at: number };
+  // In order of last use: every take moves its source to the end, so the first has waited longest.
+  const buckets = new Map<string, Bucket>();
+  let untracked: Bucket = { tokens: limits.admissionBurst, at: now() };
   const refillMillis = Duration.toMillis(limits.admissionRefill);
-  const tokensAt = (bucket: { tokens: number; at: number }, t: number) =>
+  const tokensAt = (bucket: Bucket, t: number) =>
     Math.min(limits.admissionBurst, bucket.tokens + (t - bucket.at) / refillMillis);
+  /** Spends one token if the bucket holds one, and records it as of `t`. */
+  const spend = (tokens: number, t: number): [boolean, Bucket] =>
+    tokens >= 1 ? [true, { tokens: tokens - 1, at: t }] : [false, { tokens, at: t }];
   return {
     take(address: string) {
       const source = sourceOf(address);
       const t = now();
       const bucket = buckets.get(source);
-      buckets.delete(source);
       if (bucket === undefined && buckets.size >= MAX_RATED_SOURCES) {
-        const leastRecent = buckets.keys().next();
-        if (leastRecent.done !== true) buckets.delete(leastRecent.value);
+        const leastRecent = buckets.entries().next();
+        if (
+          leastRecent.done !== true &&
+          tokensAt(leastRecent.value[1], t) < limits.admissionBurst
+        ) {
+          const [admitted, next] = spend(tokensAt(untracked, t), t);
+          untracked = next;
+          return admitted;
+        }
+        if (leastRecent.done !== true) buckets.delete(leastRecent.value[0]);
       }
-      const tokens = bucket === undefined ? limits.admissionBurst : tokensAt(bucket, t);
-      const admitted = tokens >= 1;
-      buckets.set(source, { tokens: admitted ? tokens - 1 : tokens, at: t });
+      buckets.delete(source);
+      const [admitted, next] = spend(
+        bucket === undefined ? limits.admissionBurst : tokensAt(bucket, t),
+        t,
+      );
+      buckets.set(source, next);
       return admitted;
     },
   };

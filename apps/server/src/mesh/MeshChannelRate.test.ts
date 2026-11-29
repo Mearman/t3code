@@ -50,37 +50,64 @@ describe("makeAdmissionRate", () => {
 });
 
 describe("a full table of sources", () => {
-  const drainedTable = () => {
+  const BURST = 2;
+  const sources = (count: number) =>
+    Array.from(
+      { length: count },
+      (_, index) => `10.${index >> 16}.${(index >> 8) & 255}.${index & 255}`,
+    );
+
+  it("holds a sender cycling more sources than it tracks to one burst each and one shared burst", () => {
+    const t = 0;
+    const rate = makeAdmissionRate(
+      { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
+      () => t,
+    );
+    const cycled = sources(MAX_RATED_SOURCES + 1);
+    let admitted = 0;
+    for (let round = 0; round < 4; round += 1) {
+      for (const source of cycled) if (rate.take(source)) admitted += 1;
+    }
+    // No time passes: each tracked source has its burst, every untracked one shares one more.
+    expect(admitted).toBeLessThanOrEqual(MAX_RATED_SOURCES * BURST + BURST);
+  });
+
+  it("forgets a source only once its bucket has refilled, which loses nothing", () => {
+    let t = 0;
+    const rate = makeAdmissionRate(
+      { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
+      () => t,
+    );
+    const tracked = sources(MAX_RATED_SOURCES);
+    for (const source of tracked) expect(rate.take(source)).toBe(true);
+    // Every bucket is below full: a newcomer is admitted from the shared burst, then held to it.
+    expect(rate.take("192.0.2.1")).toBe(true);
+    expect(rate.take("192.0.2.2")).toBe(true);
+    expect(rate.take("192.0.2.3")).toBe(false);
+    // Once the source used least recently has refilled, a newcomer takes its place with a burst.
+    t += Duration.toMillis(Duration.seconds(2));
+    expect(rate.take("192.0.2.4")).toBe(true);
+    expect(rate.take("192.0.2.4")).toBe(true);
+    expect(rate.take("192.0.2.4")).toBe(false);
+  });
+
+  it("orders sources by their last use", () => {
     let t = 0;
     const rate = makeAdmissionRate(
       { admissionBurst: 1, admissionRefill: Duration.seconds(2) },
       () => t,
     );
-    const sources = Array.from(
-      { length: MAX_RATED_SOURCES },
-      (_, index) => `10.${index >> 16}.${(index >> 8) & 255}.${index & 255}`,
-    );
-    for (const source of sources) {
+    const tracked = sources(MAX_RATED_SOURCES);
+    for (const source of tracked) {
       expect(rate.take(source)).toBe(true);
-      t += 0.1;
+      t += 1;
     }
-    return { rate, sources };
-  };
-
-  it("still admits a newcomer, forgetting the source used least recently", () => {
-    const { rate, sources } = drainedTable();
-    expect(rate.take("192.0.2.1")).toBe(true);
-    // The first source was forgotten, so it starts again with a burst; the rest are still drained.
-    expect(rate.take(sources[0] ?? "")).toBe(true);
-    expect(rate.take(sources[2] ?? "")).toBe(false);
-  });
-
-  it("keeps a source that was just refused, since refusing it used it", () => {
-    const { rate, sources } = drainedTable();
-    expect(rate.take(sources[0] ?? "")).toBe(false);
-    expect(rate.take("192.0.2.1")).toBe(true);
-    expect(rate.take(sources[0] ?? "")).toBe(false);
-    // The source used least recently went in its place.
-    expect(rate.take(sources[1] ?? "")).toBe(true);
+    t += Duration.toMillis(Duration.seconds(2));
+    // Using the least recent source moves it to the end, drained; newcomers forget the refilled ones after it.
+    expect(rate.take(tracked[0] ?? "")).toBe(true);
+    for (const newcomer of ["192.0.2.1", "192.0.2.2", "192.0.2.3"]) {
+      expect(rate.take(newcomer), newcomer).toBe(true);
+    }
+    expect(rate.take(tracked[0] ?? "")).toBe(false);
   });
 });
