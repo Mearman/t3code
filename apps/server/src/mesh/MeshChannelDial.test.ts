@@ -1,0 +1,161 @@
+// @effect-diagnostics nodeBuiltinImport:off - A raw listener stands in for a machine that stalls or quits mid-handshake.
+import * as NodeNet from "node:net";
+import * as NodeTimers from "node:timers";
+
+import { NodeHttpServer } from "@effect/platform-node";
+import {
+  generateMeshIdentityKeyPair,
+  meshIdentityFingerprint,
+  signMeshStaticKeyCertificate,
+} from "@t3tools/shared/mesh/identity";
+import { generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
+import { expect, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
+
+import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
+import { certified, entryFor, linking, serveMachine, withIdentity } from "./MeshChannel.testkit.ts";
+import * as MeshChannelKey from "./MeshChannelKey.ts";
+import { darkeningProxy } from "./MeshProxy.testkit.ts";
+
+const laptop = descriptorOf("environment-laptop", "Laptop");
+const box = descriptorOf("environment-box", "Box");
+// The dial's bound on connecting, the answer and the handshake, stated apart from the constant.
+const DIAL_DEADLINE = Duration.seconds(10);
+
+/** Lets fibers and sockets the clock just woke run, with no time passing on either clock. */
+const settle = Effect.gen(function* () {
+  for (let turn = 0; turn < 5; turn += 1) {
+    yield* Effect.yieldNow;
+    yield* Effect.promise(() => new Promise<void>((resolve) => NodeTimers.setImmediate(resolve)));
+  }
+});
+
+/** A listener that answers the upgrade with a 101 and then does `then` with the socket. */
+const upgradeThen = (then: (socket: NodeNet.Socket) => void) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<{ readonly url: string; readonly server: NodeNet.Server }>((resolve) => {
+          const sockets = new Set<NodeNet.Socket>();
+          const server = NodeNet.createServer((socket) => {
+            sockets.add(socket);
+            socket.on("error", () => {});
+            socket.once("data", () => {
+              socket.write(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: t3-mesh\r\n\r\n",
+              );
+              then(socket);
+            });
+          });
+          server.on("close", () => {
+            for (const socket of sockets) socket.destroy();
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const address = server.address();
+            const port = typeof address === "object" && address !== null ? address.port : 0;
+            resolve({ url: `http://127.0.0.1:${port}/`, server });
+          });
+        }),
+    ),
+    ({ server }) => Effect.sync(() => server.close()),
+  );
+
+const openAt = (url: string) =>
+  Effect.gen(function* () {
+    const identity = generateMeshIdentityKeyPair();
+    const a = yield* linking(laptop);
+    const entry = yield* entryFor(box, identity, url);
+    yield* a.channels.setRoutes(() => [entry]);
+    return { a, open: a.channels.open(meshIdentityFingerprint(identity.publicKey), "Box") };
+  });
+
+it.effect(
+  "a machine that stalls after the upgrade is unreachable once the dial deadline passes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const silent = yield* upgradeThen(() => {});
+        const { open } = yield* openAt(silent.url);
+        const opening = yield* Effect.forkScoped(Effect.flip(open));
+        yield* settle;
+        yield* TestClock.adjust(Duration.subtract(DIAL_DEADLINE, Duration.millis(1)));
+        yield* settle;
+        expect(opening.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust(Duration.millis(1));
+        yield* settle;
+        // Settled by the clock alone: no real time has passed.
+        expect(opening.pollUnsafe()).toBeDefined();
+        const refused = yield* Fiber.join(opening);
+        expect(refused.message).toMatch(/did not answer at any address/u);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a machine that ends the connection mid-handshake is unreachable", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const quitting = yield* upgradeThen((socket) => socket.end());
+      const { open } = yield* openAt(quitting.url);
+      const refused = yield* Effect.flip(open);
+      expect(refused.message).toMatch(/did not answer at any address/u);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "the approved identity's own expired certificate is reported as that identity not reached",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.adjust(Duration.seconds(1_000));
+        const identity = generateMeshIdentityKeyPair();
+        // Signed by the approved identity, for this machine, and past its date by the dialler's clock.
+        const expired = MeshChannelKey.make(generateNoiseKeyPair(), (ownKey) =>
+          signMeshStaticKeyCertificate({
+            identityPrivateKey: identity.privateKey,
+            environmentId: box.environmentId,
+            staticPublicKey: ownKey,
+            notAfter: 500,
+          }),
+        );
+        const b = yield* serveMachine({
+          descriptor: withIdentity(box, identity),
+          proof: identity,
+          channel: expired,
+        });
+        const a = yield* linking(laptop);
+        const entry = yield* entryFor(box, identity, b.url);
+        yield* a.channels.setRoutes(() => [entry]);
+        const refused = yield* Effect.flip(
+          a.channels.open(meshIdentityFingerprint(identity.publicKey), "Box"),
+        );
+        expect(refused.message).toMatch(/did not prove the identity you approved/u);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("an open channel outlives the dial deadline and keeps serving", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const identity = generateMeshIdentityKeyPair();
+      const b = yield* serveMachine({
+        descriptor: withIdentity(box, identity),
+        proof: identity,
+        channel: certified(identity, box.environmentId),
+      });
+      const proxy = yield* darkeningProxy(b.url);
+      const a = yield* linking(laptop);
+      const entry = yield* entryFor(box, identity, proxy.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      const fingerprint = meshIdentityFingerprint(identity.publicKey);
+      yield* a.channels.open(fingerprint, "Box");
+      yield* TestClock.adjust(Duration.sum(DIAL_DEADLINE, Duration.seconds(1)));
+      yield* settle;
+      yield* a.channels.open(fingerprint, "Box");
+      expect(proxy.connections()).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
