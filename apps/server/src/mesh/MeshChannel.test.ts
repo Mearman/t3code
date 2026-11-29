@@ -6,9 +6,9 @@ import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
-  MESH_MAX_STREAMS,
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
+import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/mux";
 import {
   generateMeshIdentityKeyPair,
   meshIdentityFingerprint,

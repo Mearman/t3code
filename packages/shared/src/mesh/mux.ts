@@ -24,7 +24,12 @@ const MESH_MAX_OPEN_HEAD_BYTES = MAX_FRAME_BYTES - HEADER_BYTES - 1;
 export const MESH_STREAM_WINDOW_BYTES = 256 * 1024;
 // The largest credit a stream may hold, as in HTTP/2, so a sum of grants cannot overflow.
 const MAX_WINDOW_BYTES = 2 ** 31 - 1;
-const MESH_DEFAULT_MAX_STREAMS = 128;
+/**
+ * Streams each side may have open on a channel: a protocol constant both ends share, so an
+ * initiator that waits for a free stream never meets the responder's cap, and a refusal it gets
+ * always means a drain.
+ */
+export const MESH_MAX_STREAMS = 32;
 
 export type MeshFrame =
   | {
@@ -156,16 +161,7 @@ export function createMeshMux(options: {
   /** The side that opened the channel uses odd stream ids, the other side even ones. */
   readonly role: "initiator" | "responder";
   readonly write: (frame: Uint8Array) => void;
-  /** Concurrent streams each side may open; more from the peer are refused. */
-  readonly maxStreams?: number;
 }): MeshMux {
-  const maxStreams = options.maxStreams ?? MESH_DEFAULT_MAX_STREAMS;
-  if (!Number.isSafeInteger(maxStreams) || maxStreams < 1) {
-    throw new MeshProtocolError({
-      reason: "invalid_input",
-      detail: "maxStreams must be a whole number of at least 1.",
-    });
-  }
   const streams = new Map<number, Stream>();
   const parity = options.role === "initiator" ? 1 : 0;
   let nextLocalId = options.role === "initiator" ? 1 : 2;
@@ -217,7 +213,7 @@ export function createMeshMux(options: {
           detail: "The stream head exceeds one frame.",
         });
       }
-      if (localOpen >= maxStreams) {
+      if (localOpen >= MESH_MAX_STREAMS) {
         throw new MeshProtocolError({
           reason: "stream_limit",
           detail: "Too many streams are open on this channel.",
@@ -306,7 +302,7 @@ export function createMeshMux(options: {
           });
         }
         lastRemoteId = streamId;
-        if (remoteOpen >= maxStreams) {
+        if (remoteOpen >= MESH_MAX_STREAMS) {
           send({ type: "reset", streamId, code: "refused" });
           return undefined;
         }

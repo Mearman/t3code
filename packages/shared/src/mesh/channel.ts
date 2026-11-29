@@ -25,11 +25,6 @@ const RECORD_HEADER_BYTES = 2;
 export const MESH_CERTIFICATE_MAX_BYTES = 1024;
 /** The first NK message is an ephemeral key and an empty payload's tag. */
 const MESH_HANDSHAKE_MESSAGE_BYTES = 48;
-/**
- * Streams one side may have open on a channel. Both ends use this one value, so an initiator that
- * waits for a free stream never meets the responder's cap, and a refusal it gets means a drain.
- */
-export const MESH_MAX_STREAMS = 32;
 
 /** The responder's first record: its static key certificate as JSON. */
 export function meshCertificateRecord(certificate: MeshStaticKeyCertificate): Uint8Array {
@@ -289,7 +284,6 @@ export function createMeshChannel(options: {
     head: Uint8Array,
   ) => MeshChannelStreamHandlers | undefined;
   readonly onClose: (violation: unknown) => void;
-  readonly maxStreams?: number;
 }): MeshChannel {
   const { transport } = options;
   const handlers = new Map<number, MeshChannelStreamHandlers>();
@@ -312,7 +306,6 @@ export function createMeshChannel(options: {
   let writingKeepalive = false;
   const mux = createMeshMux({
     role: options.role,
-    maxStreams: options.maxStreams ?? MESH_MAX_STREAMS,
     write: (frame) => {
       if (!closed) {
         options.write(
