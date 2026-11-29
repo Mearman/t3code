@@ -172,13 +172,14 @@ export const getPrimaryStartupFailing = DesktopIpc.makeSyncIpcMethod({
   }),
 });
 
-// The main window's preload reads this once, so its reports name the page that made them.
-export const getMainPageLoad = DesktopIpc.makeSyncIpcMethod({
-  channel: IpcChannels.GET_MAIN_PAGE_LOAD_CHANNEL,
+// The main window's preload calls this once per document, so the page changes only when a
+// document actually loads, never for a navigation that is cancelled or does not commit.
+export const startMainPage = DesktopIpc.makeSyncIpcMethod({
+  channel: IpcChannels.START_MAIN_PAGE_CHANNEL,
   result: Schema.Number,
-  handler: Effect.fn("desktop.ipc.window.getMainPageLoad")(function* () {
+  handler: Effect.fn("desktop.ipc.window.startMainPage")(function* () {
     const { mainPage } = yield* DesktopState.DesktopState;
-    return (yield* Ref.get(mainPage)).load;
+    return (yield* Ref.updateAndGet(mainPage, DesktopState.nextMainPage)).load;
   }),
 });
 
@@ -202,6 +203,16 @@ export const setPrimaryUnavailableShown = DesktopIpc.makeIpcMethod({
     );
   }),
 });
+
+/** Registers the IPC the main window's renderer uses to report its view of the primary. */
+export const installPrimaryStartupIpc = Effect.fn("desktop.ipc.window.installPrimaryStartup")(
+  function* () {
+    const ipc = yield* DesktopIpc.DesktopIpc;
+    yield* ipc.handleSync(getPrimaryStartupFailing);
+    yield* ipc.handleSync(startMainPage);
+    yield* ipc.handle(setPrimaryUnavailableShown);
+  },
+);
 
 export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL,

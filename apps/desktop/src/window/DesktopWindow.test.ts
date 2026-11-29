@@ -688,7 +688,7 @@ describe("DesktopWindow", () => {
       }),
   );
 
-  it.effect("starts a new main page on each main-frame load and when the window closes", () =>
+  it.effect("keeps the main page across navigations and ends it when the window closes", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
       const layer = layerTest({
@@ -700,27 +700,26 @@ describe("DesktopWindow", () => {
       yield* Effect.gen(function* () {
         const { mainPage } = yield* DesktopState.DesktopState;
         yield* (yield* DesktopWindow.DesktopWindow).createMain;
-        const navigate = fakeWindow.webContentsListeners.get("did-start-navigation");
-        const firstLoad = (yield* Ref.get(mainPage)).load;
         yield* Ref.update(mainPage, (page) => ({ ...page, showsPrimaryUnavailable: true }));
+        const shown = yield* Ref.get(mainPage);
 
-        navigate?.({ isMainFrame: true, isSameDocument: true });
-        navigate?.({ isMainFrame: false, isSameDocument: false });
-        assert.deepEqual(yield* Ref.get(mainPage), {
-          load: firstLoad,
-          showsPrimaryUnavailable: true,
-          reloadRequested: false,
-        });
+        // A navigation that is cancelled or never commits leaves the document, and its page, as is.
+        for (const eventName of ["did-start-navigation", "did-navigate", "did-frame-navigate"]) {
+          fakeWindow.webContentsListeners.get(eventName)?.({
+            isMainFrame: true,
+            isSameDocument: false,
+          });
+        }
+        yield* Effect.yieldNow;
+        assert.deepEqual(yield* Ref.get(mainPage), shown);
 
-        navigate?.({ isMainFrame: true, isSameDocument: false });
+        fakeWindow.windowListeners.get("closed")?.();
+        yield* Effect.yieldNow;
         assert.deepEqual(yield* Ref.get(mainPage), {
-          load: firstLoad + 1,
+          load: shown.load + 1,
           showsPrimaryUnavailable: false,
           reloadRequested: false,
         });
-
-        fakeWindow.windowListeners.get("closed")?.();
-        assert.equal((yield* Ref.get(mainPage)).load, firstLoad + 2);
       }).pipe(Effect.provide(layer));
     }),
   );

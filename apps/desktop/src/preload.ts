@@ -70,8 +70,8 @@ const syncHtmlFullscreen = () => {
 syncHtmlFullscreen();
 document.addEventListener("fullscreenchange", syncHtmlFullscreen);
 
-// Read once per page, so a report this page sends after a reload is told apart from the next one's.
-const mainPageLoad: unknown = ipcRenderer.sendSync(IpcChannels.GET_MAIN_PAGE_LOAD_CHANNEL);
+// Each document starts its own page in main, so its later reports name this document.
+const mainPageLoad: unknown = ipcRenderer.sendSync(IpcChannels.START_MAIN_PAGE_CHANNEL);
 let primaryPasteEnabled = true;
 try {
   primaryPasteEnabled =

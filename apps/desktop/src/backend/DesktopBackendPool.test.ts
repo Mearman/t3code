@@ -126,7 +126,9 @@ function layerPool(
     // The recovery worker is a real process with wall-clock deadlines the test clock cannot move.
     readonly withoutRecoveryWorker?: boolean;
   } = {},
-): Layer.Layer<DesktopBackendPool.DesktopBackendPool | DesktopState.DesktopState> {
+): Layer.Layer<
+  DesktopBackendPool.DesktopBackendPool | DesktopState.DesktopState | DesktopWindow.DesktopWindow
+> {
   const poolLayer =
     options.withoutRecoveryWorker === true
       ? DesktopBackendPool.layerWithRecoveryWorker.pipe(
@@ -731,6 +733,27 @@ describe("DesktopBackendPool", () => {
             assert.deepEqual(events, ["ready", "reload", "ready"]);
           }).pipe(Effect.provide(pool.layer));
         }),
+    );
+
+    it.effect("does not reload again for a page already being reloaded", () =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const readyRuns = yield* Queue.unbounded<void>();
+        const pool = restartablePool(events, readyRuns);
+        yield* Effect.gen(function* () {
+          const { mainPage } = yield* DesktopState.DesktopState;
+          // The page reported the error page, and a reload of it was already requested.
+          yield* Ref.update(mainPage, (page) => ({
+            ...page,
+            showsPrimaryUnavailable: true,
+            reloadRequested: true,
+          }));
+          yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+          yield* awaitReady(readyRuns);
+
+          assert.deepEqual(events, ["ready"]);
+        }).pipe(Effect.provide(pool.layer));
+      }),
     );
 
     it.effect("reloads the main window once per page, however many reasons arrive", () =>

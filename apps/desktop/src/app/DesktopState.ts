@@ -13,7 +13,7 @@ export type PrimaryBackendStartup =
   | { readonly _tag: "Ready" }
   | ({ readonly _tag: "Failing" } & BackendStartupFailure);
 
-/** The page the main window has loaded: each load, navigation or close starts a new one. */
+/** The document the main window shows: its preload starts each one, and a close ends it. */
 export interface MainPageState {
   readonly load: number;
   /** The page's renderer reported that it shows the local environment as unavailable. */

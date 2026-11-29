@@ -43,9 +43,7 @@ import {
   getAppBranding,
   getDatabaseMigrationProgress,
   getLocalEnvironmentBootstraps,
-  getMainPageLoad,
-  getPrimaryStartupFailing,
-  setPrimaryUnavailableShown,
+  installPrimaryStartupIpc,
   getLocalEnvironmentBearerToken,
   installRelayTelemetryEnabled,
   getSystemLocale,
@@ -116,9 +114,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handleSync(getPrimaryPasteEnabled);
   yield* ipc.handleSync(getWindowFullscreenState);
   yield* ipc.handleSync(getLocalEnvironmentBootstraps);
-  yield* ipc.handleSync(getPrimaryStartupFailing);
-  yield* ipc.handleSync(getMainPageLoad);
-  yield* ipc.handle(setPrimaryUnavailableShown);
+  yield* installPrimaryStartupIpc();
   yield* ipc.handleSync(getLocalEnvironmentEnabled);
   yield* ipc.handle(setLocalEnvironmentEnabled);
   yield* ipc.handle(getHostEnvironmentId);

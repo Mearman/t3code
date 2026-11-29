@@ -42,12 +42,13 @@ import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import {
   getLocalEnvironmentBootstraps,
-  getMainPageLoad,
   getPrimaryStartupFailing,
+  installPrimaryStartupIpc,
   installRelayTelemetryEnabled,
   pickProjectFavicon,
   probeRemoteEditors,
   setPrimaryUnavailableShown,
+  startMainPage,
   readMedia,
   syncHtmlFullscreen,
   toLocalBackendPath,
@@ -274,12 +275,16 @@ describe("getLocalEnvironmentBootstraps", () => {
 });
 
 describe("the main window's primary startup reports", () => {
-  const readMainPageLoad = getMainPageLoad.handler().pipe(
+  // What the main window's preload does as each document loads.
+  const startPage = startMainPage.handler().pipe(
     Effect.filterOrElse(
       (load): load is number => typeof load === "number",
       () => Effect.die("page load is not a number"),
     ),
   );
+
+  const report = (load: number, shown: boolean) =>
+    setPrimaryUnavailableShown.handler({ load, shown });
 
   const primaryLayer = (ready: boolean, reloads: string[]) =>
     Layer.mergeAll(
@@ -318,41 +323,77 @@ describe("the main window's primary startup reports", () => {
     }).pipe(Effect.provide(DesktopState.layer)),
   );
 
-  it.effect("records what the current page reports and ignores a previous page's report", () =>
+  it.effect("starts a page for each document and ignores a previous document's report", () =>
     Effect.gen(function* () {
       const { mainPage } = yield* DesktopState.DesktopState;
-      yield* Ref.update(mainPage, DesktopState.nextMainPage);
-      const load = yield* readMainPageLoad;
-      assert.equal(load, 1);
+      const first = yield* startPage;
+      const second = yield* startPage;
+      assert.equal(second, first + 1);
 
-      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+      yield* report(second, true);
       assert.isTrue((yield* Ref.get(mainPage)).showsPrimaryUnavailable);
-      yield* setPrimaryUnavailableShown.handler({ load, shown: false });
+      yield* report(second, false);
       assert.isFalse((yield* Ref.get(mainPage)).showsPrimaryUnavailable);
-      // A report the previous page sent before its reload arrives late.
-      yield* setPrimaryUnavailableShown.handler({ load: load - 1, shown: true });
+      // A report the previous document sent before its reload arrives late.
+      yield* report(first, true);
       assert.isFalse((yield* Ref.get(mainPage)).showsPrimaryUnavailable);
     }).pipe(Effect.provide(primaryLayer(false, []))),
   );
 
-  it.effect("reloads a page that reports the error page after the primary became ready", () => {
+  it.effect("reloads a page that reports the primary unavailable after it became ready", () => {
     const reloads: string[] = [];
     return Effect.gen(function* () {
-      const load = yield* readMainPageLoad;
-      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
-      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+      const load = yield* startPage;
+      yield* report(load, true);
+      yield* report(load, true);
       assert.deepEqual(reloads, ["reload"]);
+    }).pipe(Effect.provide(primaryLayer(true, reloads)));
+  });
+
+  it.effect("never reloads for a healthy page's report or a previous page's", () => {
+    const reloads: string[] = [];
+    return Effect.gen(function* () {
+      const previous = yield* startPage;
+      const current = yield* startPage;
+      yield* report(current, false);
+      yield* report(previous, true);
+      assert.deepEqual(reloads, []);
+      assert.isFalse(
+        (yield* Ref.get((yield* DesktopState.DesktopState).mainPage)).showsPrimaryUnavailable,
+      );
     }).pipe(Effect.provide(primaryLayer(true, reloads)));
   });
 
   it.effect("leaves the reload to readiness while the primary is not ready yet", () => {
     const reloads: string[] = [];
     return Effect.gen(function* () {
-      const load = yield* readMainPageLoad;
-      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+      yield* report(yield* startPage, true);
       assert.deepEqual(reloads, []);
     }).pipe(Effect.provide(primaryLayer(false, reloads)));
   });
+
+  it.effect("registers every primary startup channel for the main window", () =>
+    Effect.gen(function* () {
+      const invoke = new Map<string, DesktopIpc.DesktopIpcHandleListener>();
+      const sync = new Map<string, DesktopIpc.DesktopIpcSyncListener>();
+      yield* installPrimaryStartupIpc().pipe(
+        Effect.provide(
+          DesktopIpc.layerTest({
+            removeHandler: (channel) => void invoke.delete(channel),
+            handle: (channel, listener) => void invoke.set(channel, listener),
+            removeAllListeners: (channel) => void sync.delete(channel),
+            on: (channel, listener) => void sync.set(channel, listener),
+          }),
+        ),
+      );
+      const event = { sender: { id: 1 }, returnValue: undefined as unknown };
+      sync.get(IpcChannels.START_MAIN_PAGE_CHANNEL)?.(event);
+      assert.equal(event.returnValue, 1);
+      sync.get(IpcChannels.GET_PRIMARY_STARTUP_FAILING_CHANNEL)?.(event);
+      assert.equal(event.returnValue, false);
+      assert.isTrue(invoke.has(IpcChannels.SET_PRIMARY_UNAVAILABLE_SHOWN_CHANNEL));
+    }).pipe(Effect.scoped, Effect.provide(primaryLayer(false, []))),
+  );
 });
 
 describe("toLocalBackendPath", () => {
