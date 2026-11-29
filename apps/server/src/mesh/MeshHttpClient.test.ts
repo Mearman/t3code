@@ -229,9 +229,7 @@ const corpus: ReadonlyArray<readonly [string, string]> = [
   ["a lower-case version", "GET /test/capture http/1.1\r\nHost: h\r\n\r\n"],
 ];
 
-// Requests Node reads but the shared parser refuses, each a framing it will not guess at: TE in
-// HTTP/1.0 (RFC 9112 section 6.1 calls the framing faulty), a coding before chunked, a second
-// Host, and a leading empty line. A row moving into or out of this list is a change in agreement.
+// Requests Node reads but the shared parser refuses, each a framing it will not guess at: TE in HTTP/1.0 (RFC 9112 section 6.1 calls the framing faulty), a coding before chunked, a second Host, and a leading empty line. A row moving into or out of this list is a change in agreement.
 const STRICTER = [
   "transfer-encoding in HTTP/1.0",
   "gzip then chunked",

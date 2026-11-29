@@ -953,7 +953,7 @@ it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: true, mesh: false },
   { subject: "one-time-token", extensions: "permessage-deflate", framed: false, mesh: false },
   { subject: "cloud-connect", extensions: "permessage-deflate", framed: false, mesh: false },
-  // The shared client inside a mesh channel offers no extension, so none is agreed.
+  // A session the server would compress for (the one-time-token row above agrees permessage-deflate), reached by the shared client inside a channel: it offers no extension and its handshake fails if one is agreed, so a ping and a clean close prove none was.
   { subject: "one-time-token", extensions: "", framed: false, mesh: true },
 ])(
   "negotiates compression for $subject sessions (framed=$framed, mesh=$mesh)",
