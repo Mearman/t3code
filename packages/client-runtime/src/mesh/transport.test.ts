@@ -500,6 +500,21 @@ describe("mesh channels", () => {
     ).toBe(false);
   });
 
+  it("rejects a request aborted on its way to the queue", async () => {
+    const { machine, network, transport } = setup({ answer: () => new Promise<never>(() => {}) });
+    const held = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`).catch(() => undefined),
+    );
+    while (network.heard.length < 32) await settle(1);
+    const controller = new AbortController();
+    const queued = transport.fetch(`${machine.origin}/queued`, { signal: controller.signal });
+    // Aborted after the fetch's own check and before it waits for a slot.
+    controller.abort(new Error("left"));
+    await expect(queued).rejects.toThrow("left");
+    transport.close();
+    await Promise.all(held);
+  });
+
   it("rejects a queued socket at once when its signal aborts", async () => {
     const { machine, network, transport } = setup({ answer: () => new Promise<never>(() => {}) });
     const held = Array.from({ length: 32 }, (_, index) =>
