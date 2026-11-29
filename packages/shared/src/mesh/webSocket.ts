@@ -11,13 +11,13 @@ export const WEBSOCKET_MAX_CONTROL_PAYLOAD_BYTES = 125;
 /** A close reason's bound: a control payload less its two-byte code. */
 export const WEBSOCKET_MAX_CLOSE_REASON_BYTES = WEBSOCKET_MAX_CONTROL_PAYLOAD_BYTES - 2;
 /** The frame bound a reader applies unless the caller sets its own. */
-export const WEBSOCKET_DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024;
+const WEBSOCKET_DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024;
 /** The bound on one message across its fragments, unless the caller sets its own. */
-export const WEBSOCKET_DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+const WEBSOCKET_DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 /** The masking key's length (RFC 6455 section 5.3). */
 export const WEBSOCKET_MASK_BYTES = 4;
 /** The nonce in `Sec-WebSocket-Key` (RFC 6455 section 4.1). */
-export const WEBSOCKET_KEY_BYTES = 16;
+const WEBSOCKET_KEY_BYTES = 16;
 const ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /** Close codes (RFC 6455 section 7.4.1) this client sends or reports. */
@@ -148,7 +148,7 @@ export type WebSocketEvent =
   | { readonly type: "close"; readonly code: number | undefined; readonly reason: string };
 
 /** Whether a peer may send `code` in a close frame: 1000 to 1014 less the reserved ones, and 3000 to 4999. */
-export function isWebSocketCloseCode(code: number): boolean {
+function isWebSocketCloseCode(code: number): boolean {
   return (
     (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) ||
     (code >= 3000 && code <= 4999)
@@ -308,7 +308,9 @@ export function createWebSocketFrameReader(options: {
   const step = (chunk: Uint8Array): Array<WebSocketEvent> => {
     const events: Array<WebSocketEvent> = [];
     let offset = 0;
-    while (offset < chunk.length && !over) {
+    while (offset < chunk.length) {
+      // A close ends the connection's frames; whatever follows it is never read.
+      if (over) break;
       if (frame === undefined) {
         header[headerFilled] = chunk[offset] ?? 0;
         headerFilled += 1;

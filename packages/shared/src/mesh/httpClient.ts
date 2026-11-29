@@ -30,7 +30,7 @@ export interface MeshHttpRequest {
   readonly body?: Uint8Array | AsyncIterable<Uint8Array>;
   /** Aborting resets the stream and fails the request, or its body if the head has come. */
   readonly signal?: MeshAbortSignal;
-  /** Bounds the response body; see `HTTP_DEFAULT_MAX_BODY_BYTES`. */
+  /** Bounds the response body, in place of the parser's default bound. */
   readonly maxBodyBytes?: number;
 }
 
@@ -293,13 +293,16 @@ async function exchange(
       async *[Symbol.asyncIterator]() {
         if (taken) throw invalidInput("The body is read once.");
         taken = true;
+        // A response with no body completed at its head.
+        if (complete) return;
         try {
-          while (!complete) {
+          while (true) {
             const event = await next();
             if (event.type === "body") {
               if (event.data.length > 0) yield event.data;
             } else if (event.type === "complete") {
               await completed(event);
+              return;
             }
           }
         } finally {
