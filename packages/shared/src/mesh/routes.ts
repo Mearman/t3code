@@ -1,4 +1,6 @@
-// Chooses how to reach one machine among every route known to it. Pure: the caller dials, times each measurement and passes a monotonic clock in, so the same router serves a server and a client.
+// Chooses how to reach one machine among every route known to it. Pure: the caller dials, times
+// each measurement and passes a monotonic clock in, so the same router serves a server and a
+// client.
 
 /** How a route reaches the machine. A relay route (#67) joins as another kind with its own cost. */
 export type MeshRouteKind = "direct";
@@ -70,11 +72,13 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
   /** Every route in the order to dial: active, standby, working by cost, untried, then down. */
   order(): ReadonlyArray<C>;
   /**
-   * The routes to measure now, least recently measured first. Those in `free` cost the caller nothing to measure, so they spend no budget; the rest spend the probe budget.
+   * The routes to measure now, least recently measured first. Those in `free` cost the caller
+   * nothing to measure, so they spend no budget; the rest spend the probe budget.
    */
   dueProbes(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
   /**
-   * The routes a request may dial now, in order: down ones only once their wait has passed, and those not in `free` within the dial budget.
+   * The routes a request may dial now, in order: down ones only once their wait has passed, and
+   * those not in `free` within the dial budget.
    */
   dialPlan(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
   /** A measurement over `key` completed after `rttMs`. */
