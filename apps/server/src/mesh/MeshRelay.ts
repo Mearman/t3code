@@ -99,10 +99,19 @@ export class MeshRelay extends Context.Service<
   }
 >()("t3/mesh/MeshRelay") {}
 
-const pinnedLinks = (links: PeerLinks.PeerLinks["Service"]) =>
-  links.list.pipe(
-    Effect.map((all) =>
-      all.flatMap((link): ReadonlyArray<PinnedLink> => {
+/**
+ * The links this machine pinned at an identity key, from what is stored: asking each peer whether
+ * it answers, as `list` does, would probe every linked machine on every relay request.
+ */
+export const pinnedLinks = (links: PeerLinks.PeerLinks["Service"]) =>
+  links.names.pipe(
+    Effect.flatMap((names) =>
+      Effect.forEach(names, (name) => links.get(name.environmentId), { concurrency: "unbounded" }),
+    ),
+    Effect.map((stored) =>
+      stored.flatMap((found): ReadonlyArray<PinnedLink> => {
+        if (Option.isNone(found)) return [];
+        const link = found.value;
         if (link.meshIdentityKey === undefined) return [];
         const key = decodeMeshIdentityKey(link.meshIdentityKey);
         if (key === undefined) return [];
