@@ -3,6 +3,19 @@ import * as NodeStream from "node:stream";
 import * as NodeTimers from "node:timers";
 
 import type { MeshChannel, MeshChannelStreamHandlers } from "@t3tools/shared/mesh/channel";
+import * as Schema from "effect/Schema";
+
+/**
+ * Why a stream ended early. `refused` means the peer declined the stream before anything on it
+ * reached its listener, so the request on it was never processed and may be sent again.
+ */
+export class MeshStreamReset extends Schema.TaggedError<MeshStreamReset>()("MeshStreamReset", {
+  code: Schema.Literals(["cancel", "refused", "internal"]),
+}) {
+  override get message() {
+    return `The mesh stream was reset (${this.code}).`;
+  }
+}
 
 /** The addresses a stream reports, which the server reads as the connection's own. */
 export interface MeshStreamAddresses {
@@ -59,7 +72,7 @@ export class MeshStreamSocket extends NodeStream.Duplex {
       this.push(null);
     },
     reset: (code) => {
-      this.destroy(new Error(`The mesh stream was reset (${code}).`));
+      this.destroy(new MeshStreamReset({ code }));
     },
     credit: () => this.#flush(),
   };
