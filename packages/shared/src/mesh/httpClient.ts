@@ -304,7 +304,8 @@ async function exchange(
           }
         } finally {
           // Leaving early abandons the rest of the body, which only a reset stops.
-          if (!complete) fail(new MeshHttpError({ reason: "aborted", detail: "The body was abandoned." }));
+          if (!complete)
+            fail(new MeshHttpError({ reason: "aborted", detail: "The body was abandoned." }));
         }
       },
     },
