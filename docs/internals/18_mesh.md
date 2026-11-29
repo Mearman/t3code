@@ -190,25 +190,33 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   announcement, cannot finish the handshake. Each channel has fresh ephemeral keys on both sides, so
   a recorded session replayed to the responder fails at its first transport message. A changed
   identity key is refused with `identity_changed` before any code is sent.
-- **Two pools.** A channel is anonymous until a request inside it presents a credential this
-  machine issued (a link's bearer, an MCP client's or a client session); then it moves to an
-  authenticated pool that anonymous channels cannot fill. The anonymous pool is small, with a short
-  idle limit and a short lifetime; the authenticated pool has an idle limit and no lifetime, so a
-  linked thread or a long wait is never cut. Each pool caps channels in total and per source (an
-  IPv6 /64 counting as one). An authenticated channel is handed a single-use ticket that admits the
-  initiator's next channel straight to the authenticated pool, so a machine already linked
-  reconnects past a full anonymous pool; a ticket alone buys only an anonymous channel's life, as a
-  credential must still show inside before that ends. Tickets live in memory, so after a restart a
-  linked machine's first channel is anonymous until its first request.
+- **Two pools.** A channel is anonymous until a request inside it presents a credential this machine
+  issued (a link's bearer, an MCP client's or a client session); then it moves to an authenticated
+  pool that anonymous channels cannot fill. The anonymous pool is small, with a short idle limit and
+  a short lifetime; the authenticated pool has an idle limit and no lifetime. A stream must show
+  traffic within its pool's idle limit, which every long-lived one here does (the linked thread
+  relay sends a heartbeat, and forwarded waits are bounded well inside it). Each pool caps channels
+  in total and per source (an IPv6 /64 counting as one).
+- **Tickets.** Only a channel on which a credential has shown is handed a ticket, once: it admits
+  the initiator's next channel to the authenticated pool, so a linked machine reconnects past a full
+  anonymous pool. A ticket is spent only once it has bought a slot and a finished handshake, so a
+  dead address or a full pool leaves it for the next try. A channel on a ticket alone earns no
+  ticket and closes at the anonymous lifetime and grace unless a credential shows, and its slot is
+  the first a credentialed channel takes when the authenticated pool is full, so tickets with
+  nothing behind them never keep a linked machine out. The ticket travels in the upgrade request,
+  before the handshake, so a party in between can read it: spending it first gains at most one such
+  channel and makes the real machine's next channel start anonymous. Tickets live in memory, so
+  after a restart a linked machine's first channel is anonymous until its first request.
 - **Lifetime with drain.** At an anonymous channel's lifetime the responder takes no new streams
-  and tells the initiator, which opens a fresh channel for new requests; streams already open get
-  a bounded grace before the channel closes. Turning linking off closes every channel, handshaking
-  ones included, and a channel closes when its initiator is slow to finish the handshake, when
-  nothing has passed either way for its pool's idle limit, or when its initiator stops reading the
-  replies.
+  and tells the initiator, which opens a fresh channel for new requests and closes the drained one
+  once its last stream ends. A stream that reached the responder after the drain began is refused
+  before anything on it is read, and the initiator sends it again on the fresh channel. The streams
+  already open get a bounded grace. Turning linking off closes every channel, handshaking ones
+  included, and a channel closes when its initiator is slow to finish the handshake, when nothing
+  has passed either way for its pool's idle limit, or when its initiator stops reading the replies.
 - **Features.** The responder lists what it offers as bits in its handshake reply's payload,
   which is encrypted and part of the handshake hash, so nothing in between can read or strip it;
-  an empty payload, as an earlier build sends, offers nothing, and unknown bits are ignored. A
+  a reply without the list is refused, and unknown bits are ignored. A
   feature the responder did not offer is never used: the initiator refuses to send it and the
   responder refuses to receive it. Each new frame type or behaviour gets a bit, so builds of
   different ages keep a channel up.
@@ -218,27 +226,25 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   arrives, so a busy route is never probed. A quiet one is sent a PING on the reserved stream 0
   carrying an 8-byte counter, and only a PONG echoing the latest counter answers it. After a fixed
   number unanswered in a row the initiator publishes the route on `MeshChannels.routeFailures` and
-  closes the channel, so the next request opens another; nothing on this branch reads that
-  stream yet ([#66](https://github.com/Mearman/t3code/issues/66) will). Only an initiator pings: a
-  PING reaching an initiator closes the channel. The responder never counts a keepalive as
+  closes the channel, so the next request opens another; the route chooser
+  ([#66](https://github.com/Mearman/t3code/issues/66)) is that stream's reader. Only an initiator
+  pings: a PING reaching an initiator closes the channel. The responder never counts a keepalive as
   activity, so keepalives cannot keep a channel open past its idle limit; an anonymous channel's
   idle limit is shorter than a dark route takes to be reported, so in practice keepalives watch
   authenticated channels. A relay ([#67](https://github.com/Mearman/t3code/issues/67)) sees only
-  ciphertext and cannot tell a PING from traffic, so that guarantee holds at the end responder,
-  not at a relay's own limits; and a path that delays or drops records can make a route look
-  failed, which can steer the choice among a machine's routes but opens nothing.
+  ciphertext and cannot tell a PING from traffic, so that guarantee holds at the end responder, not
+  at a relay's own limits; and a path that delays or drops records can make a route look failed,
+  which can steer the choice among a machine's routes but opens nothing.
 - **What it does not.** It does not hide that two machines talk, when, or how much. A sender with
   many source addresses can fill the anonymous pool and keep it full by reopening channels as they
   close, which delays a new, unlinked machine's first contact (trust) and a linked machine's first
-  channel after a restart, until its first request is in; channels already authenticated, and
-  linked machines holding a ticket, are unaffected
-  ([#82](https://github.com/Mearman/t3code/issues/82)). A ticket read off the wire by an on-path
-  observer is spent by whoever uses it first, which can make the real machine's next channel start
-  anonymous. A leaked static key and its certificate stay usable until the certificate expires,
-  which can be up to a day after the leak, even across a restart: the running server certifies the
-  same key afresh twice a day, and the verifier checks only expiry. Only HTTP streams are carried
-  ([#78](https://github.com/Mearman/t3code/issues/78)), and only servers open channels
-  ([#79](https://github.com/Mearman/t3code/issues/79)).
+  channel after a restart, until its first request is in; channels already authenticated, and linked
+  machines holding an unspent ticket, are unaffected
+  ([#82](https://github.com/Mearman/t3code/issues/82)). A leaked static key and its certificate stay
+  usable until the certificate expires, which can be up to a day after the leak, even across a
+  restart: the running server certifies the same key afresh twice a day, and the verifier checks
+  only expiry. Only HTTP streams are carried ([#78](https://github.com/Mearman/t3code/issues/78)),
+  and only servers open channels ([#79](https://github.com/Mearman/t3code/issues/79)).
 
 ## Relay
 
