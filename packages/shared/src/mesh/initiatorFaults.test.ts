@@ -22,6 +22,7 @@ import {
   seededRandom,
   serveResponder,
 } from "./initiator.testkit.ts";
+import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { createNkResponder } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
@@ -152,6 +153,32 @@ describe("a hook that throws", () => {
     expect({ closed: channel.closed, resets: a.resets, errors: microtasks.errors }).toEqual({
       closed: false,
       resets: [],
+      errors: [bug],
+    });
+  });
+
+  it("in onMissed still closes the dark route's channel, and surfaces as the caller's", async () => {
+    using microtasks = collectingMicrotaskErrors();
+    const pinned = pinnedResponder();
+    let dark = false;
+    const { a, b } = memoryTransportPair({ towardsB: () => !dark });
+    serveResponder(b.transport, { ...pinned, features: MESH_FEATURE_KEEPALIVE });
+    const heard = initiatorHooks();
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+      hooks: heard,
+      onMissed: () => {
+        throw bug;
+      },
+    }).opening;
+    dark = true;
+    const [timer] = heard.heard.timers;
+    if (timer === undefined) throw new Error("no keepalive timer");
+    // A check past the miss limit reports the route, so the hook's throw would escape the timer were it called there.
+    for (let check = 0; check <= MESH_KEEPALIVE_MAX_MISSES + 1; check += 1) timer.tick();
+    await microtasks.first;
+    expect({ closed: channel.closed, resets: a.resets, errors: microtasks.errors }).toEqual({
+      closed: true,
+      resets: ["local"],
       errors: [bug],
     });
   });
