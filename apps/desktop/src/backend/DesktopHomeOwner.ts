@@ -1,7 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - Probes the server's native SQLite ownership lock.
 import * as NodeSqlite from "node:sqlite";
 
-import { ExecutionEnvironmentDescriptor, ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts";
+import {
+  DESKTOP_HOME_OWNER_PROBE_TIMEOUT_MS,
+  ExecutionEnvironmentDescriptor,
+  ORCHESTRATION_PROTOCOL_VERSION,
+} from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -76,7 +80,7 @@ const isServiceServing = Effect.fn("DesktopHomeOwner.isServiceServing")(function
 // A quitting app's backend holds the lock until it exits, which can outlast the relaunch of an update.
 const HOME_OWNERSHIP_RELEASE_GRACE = Duration.sum(BACKEND_QUIT_STOP_TIMEOUT, Duration.seconds(3));
 const HOME_OWNER_POLL_INTERVAL = Duration.millis(250);
-const HOME_OWNER_PROBE_TIMEOUT = Duration.seconds(2);
+const HOME_OWNER_PROBE_TIMEOUT = Duration.millis(DESKTOP_HOME_OWNER_PROBE_TIMEOUT_MS);
 // A server publishes its runtime record only once HTTP is up, after its migrations.
 const HOME_OWNER_ANSWER_GRACE = Duration.minutes(1);
 
