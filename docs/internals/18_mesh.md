@@ -301,9 +301,25 @@ are in [`relay.ts`](../../packages/shared/src/mesh/relay.ts).
   the router of [#66](https://github.com/Mearman/t3code/issues/66) can rank it beside direct
   addresses, with a cost of its own so a direct route wins a near tie. Until then a relay is tried
   only after every direct address failed, each pinned machine in turn.
-- **Not yet.** A relay can carry a channel only to a machine it can itself open a channel to.
-  Machines behind NAT holding outbound channels to their peers, so a relay can reach them, need
-  streams opened by the responder ([#85](https://github.com/Mearman/t3code/issues/85)).
+- **Kept channels.** A machine B cannot dial (behind NAT, or on a network B is not on) keeps
+  one outbound channel to each machine it pinned, up to a few, so they can reach it. Once the
+  handshake is done it opens a `control` stream whose head is an initiator hello: its
+  environment, signed by its identity key over the channel's handshake hash, so the hello
+  cannot be replayed into another channel. B takes the channel only while relayed connections
+  are on there and only when the hello verifies against an identity B itself pinned; it answers
+  one byte and END, or refuses with RESET, and the keeper waits a long while before asking a
+  machine that refused. B then uses the kept channel as its route to that machine, opening
+  streams in it (responder-opened streams take the even stream ids, as the frame layer already
+  splits them), so its own link traffic and the relays it carries reach the machine with every
+  check above unchanged: the streams arrive at the machine's own routes, from no address, and
+  need B's link token there. A channel the machine opened for any other reason refuses streams
+  from the far end. Kept channels close like any other (idle, lifetime, linking off); the
+  keeper opens another after a backoff that doubles on each failure, and it sends nothing to
+  keep one open. A private-network-only machine keeps none unless its owner turns relayed
+  connections on.
+- **Wire format.** Nothing new is framed: the hello rides the existing `control` stream kind, and
+  streams in both directions use the parity rule the frame layer has always had (the
+  initiator's ids are odd, the responder's even).
 
 ## Migration from tunnel links
 
