@@ -42,10 +42,18 @@ so a signature for one never verifies as another.
   interface's membership (libuv's `if_nametoindex` returns 0 for it, so Linux reads the zone as
   scope zero for IPv6, and macOS matches the group on a null interface for IPv4). After any leave
   every membership still wanted is rejoined, a join the interface already holds counts as joined,
-  and a missing one is retried at the next poll. On Windows the join, send and leave by interface
-  index follow libuv's parsing of the zone (`src/win/util.c` copies a hardware address only when its
-  length is 6, so Wintun and Teredo read as all zeros, which is why the no-address rule is also
-  applied there); they have not been run on a Windows host.
+  and a missing one is retried at the next poll. On Windows the scope is the interface index,
+  because libuv reads a name as scope zero. The Windows CI job (a GitHub-hosted runner, in the
+  `Check` gate) runs the transport, discovery, endpoint and `startupAccess` tests and recorded what
+  Windows reports: only the loopback pseudo-interface has an all-zero hardware address, tunnel
+  adapters such as 6to4, IP-HTTPS and Teredo are absent from `os.networkInterfaces()`, so the
+  no-hardware-address rule filters nothing beyond loopback there, and on each link-local adapter a
+  socket joined `ff02::5433`, set it as the multicast interface, sent to it, heard its own datagram
+  and left it, with the scope spelt as name, index or absent and with the group spelt with an index,
+  while a second leave of the same membership fails with `EADDRNOTAVAIL`. That probe was one socket
+  talking to itself on virtual adapters, so delivery between two hosts, physical adapters, and
+  third-party VPN adapters that carry a hardware address have not been exercised on Windows
+  (Mearman/t3code#63, #92, #93).
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
