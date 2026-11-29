@@ -943,6 +943,26 @@ describe("mesh tickets", () => {
     expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-2");
   });
 
+  it("reports a store call that fails after its bound only once", async () => {
+    let failLate: () => void = () => {};
+    const { clock, machine, storeFailures, transport } = setup({
+      store: (memory) => ({
+        ...memory,
+        load: () =>
+          new Promise((_resolve, reject) => {
+            failLate = () => reject(new Error("failed late"));
+          }),
+      }),
+    });
+    const outcome = transport.fetch(`${machine.origin}/`);
+    await settle();
+    clock.fire(MESH_TICKET_STORE_TIMEOUT_MS);
+    expect((await outcome).status).toBe(200);
+    failLate();
+    await settle();
+    expect(storeFailures).toHaveLength(1);
+  });
+
   it("bounds a store call within a route's own handshake bound", () => {
     expect(MESH_TICKET_STORE_TIMEOUT_MS).toBeLessThan(MESH_CHANNEL_OPEN_TIMEOUT_MS);
   });
@@ -1387,6 +1407,33 @@ describe("mesh socket failures", () => {
     expect(
       isMeshTransportError(error) ? error.retryAfterSeconds : "not a mesh error",
     ).toBeUndefined();
+  });
+
+  it("refuses a socket offering a subprotocol that is not a token, as a request the caller got wrong", async () => {
+    const { machine, transport } = setup();
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: ["not a token"],
+      signal: new AbortController().signal,
+    });
+    expect(await failureOf(socket)).toBe("invalid_request");
+  });
+
+  it("fails a socket whose random source fails once its channel is open, as random_failed", async () => {
+    const random = seededRandom(9);
+    let failing = false;
+    const { machine, transport } = setup({
+      randomBytes: (length) => {
+        if (failing) throw new Error("no entropy");
+        return random.randomBytes(length);
+      },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    failing = true;
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: new AbortController().signal,
+    });
+    expect(await failureOf(socket)).toBe("random_failed");
   });
 
   it("rejects a socket aborted during its upgrade with the signal's reason", async () => {
