@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopBridge,
+  type DesktopEnvironmentBootstrap,
   type DesktopSshEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts";
@@ -437,6 +438,8 @@ describe("desktop-local bearer cache across token changes", () => {
   });
 });
 
+const TOPOLOGY_WARNING = "Could not read the primary environment topology.";
+
 describe("primary topology cache", () => {
   const registration = {} as never;
   const cached = {
@@ -460,7 +463,8 @@ describe("primary topology cache", () => {
     );
   });
 
-  it.effect("waits for a desktop primary's address without a warning on every poll", () =>
+  // Polls the platform source three times against a desktop bridge with these bootstraps.
+  const pollDesktopTopology = (bootstraps: ReadonlyArray<DesktopEnvironmentBootstrap>) =>
     Effect.gen(function* () {
       const location = new URL("t3code://app/");
       // Electron gives its registered app scheme a real origin; Node's URL reports "null" for it.
@@ -470,7 +474,7 @@ describe("primary topology cache", () => {
         desktopBridge: {
           getClientPlatform: () => "darwin",
           getLocalEnvironmentEnabled: () => true,
-          getLocalEnvironmentBootstraps: () => [],
+          getLocalEnvironmentBootstraps: () => bootstraps,
         },
       });
       const logs: unknown[] = [];
@@ -487,9 +491,30 @@ describe("primary topology cache", () => {
         Effect.forkChild,
       );
       yield* TestClock.adjust("10 seconds");
+      return { registrations: yield* Fiber.join(polls), logs };
+    });
 
-      expect(yield* Fiber.join(polls)).toEqual([[], [], []]);
+  it.effect("waits for a desktop primary's address without a warning on every poll", () =>
+    Effect.gen(function* () {
+      const { registrations, logs } = yield* pollDesktopTopology([]);
+
+      expect(registrations).toEqual([[], [], []]);
       expect(logs).toEqual([]);
+    }),
+  );
+
+  it.effect("still warns on every poll when the desktop primary's bootstrap is broken", () =>
+    Effect.gen(function* () {
+      const { logs } = yield* pollDesktopTopology([
+        {
+          id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+          label: "Local",
+          httpBaseUrl: "http://127.0.0.1:3773/",
+          wsBaseUrl: null,
+        },
+      ]);
+
+      expect(logs.flat().filter((message) => message === TOPOLOGY_WARNING)).toHaveLength(3);
     }),
   );
 });
