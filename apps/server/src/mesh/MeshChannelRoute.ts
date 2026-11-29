@@ -9,6 +9,7 @@ import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
+  MESH_SUPPORTED_FEATURES,
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
 import { MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
@@ -62,6 +63,8 @@ export const MeshChannelLimits = Context.Reference("t3/mesh/MeshChannelRoute/Lim
     authenticated: { maxOpen: 32, maxPerSource: 8, idleLimit: Duration.minutes(5) },
     /** An initiator that has not sent its handshake message by then is dropped. */
     handshakeDeadline: Duration.seconds(10),
+    /** What the handshake offers initiators; an earlier build offered none. */
+    features: MESH_SUPPORTED_FEATURES,
     /** A resumption ticket admits one later channel straight to the authenticated pool. */
     ticketLifetime: Duration.hours(24),
     // Data waits on credit, so a reader that keeps up never queues more than every stream's window.
@@ -189,15 +192,20 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   const reader = yield* socket.reader;
   const writer = yield* socket.writer;
   const nextRecord = recordsFrom(reader);
-  const transport = yield* Effect.gen(function* () {
+  const handshake = yield* Effect.gen(function* () {
     yield* writer.write(yield* key.certificateRecord);
     const first = yield* nextRecord;
     const accepted = yield* Effect.try({
-      try: () => acceptMeshInitiator({ staticPrivateKey: key.staticPrivateKey, first }),
+      try: () =>
+        acceptMeshInitiator({
+          staticKey: key.staticKey,
+          first,
+          features: state.limits.features,
+        }),
       catch: (cause) => new MeshHandshakeRefused({ cause }),
     });
     yield* writer.write(accepted.reply);
-    return accepted.transport;
+    return accepted;
   }).pipe(
     Effect.timeout(limits.handshakeDeadline),
     Effect.raceFirst(Queue.take(closing).pipe(Effect.andThen(Effect.interrupt))),
@@ -242,7 +250,8 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     sendTicket();
   };
   const channel: MeshChannel = createMeshChannel({
-    transport,
+    transport: handshake.transport,
+    features: handshake.features,
     role: "responder",
     maxStreams: MESH_CHANNEL_MAX_STREAMS,
     write: (record, kind) => {

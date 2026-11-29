@@ -715,6 +715,10 @@
       "types": "./src/mesh/channel.ts",
       "import": "./src/mesh/channel.ts"
     },
+    "./mesh/keepalive": {
+      "types": "./src/mesh/keepalive.ts",
+      "import": "./src/mesh/keepalive.ts"
+    },
     "./mesh/origin": {
       "types": "./src/mesh/origin.ts",
       "import": "./src/mesh/origin.ts"

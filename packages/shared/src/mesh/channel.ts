@@ -1,6 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 
 import { MeshProtocolError } from "./errors.ts";
+import { createMeshKeepalive } from "./keepalive.ts";
 import { type MeshStaticKeyCertificate, verifyMeshStaticKeyCertificate } from "./identity.ts";
 import {
   createMeshMux,
@@ -12,6 +13,7 @@ import {
   createNkInitiator,
   createNkResponder,
   NOISE_MAX_MESSAGE_BYTES,
+  type NoiseKeyPair,
   type NoiseTransport,
 } from "./noise.ts";
 
@@ -21,7 +23,7 @@ import {
 const RECORD_HEADER_BYTES = 2;
 /** A certificate is a few hundred bytes; anything longer is refused unread. */
 export const MESH_CERTIFICATE_MAX_BYTES = 1024;
-/** Both NK handshake messages carry an ephemeral key and an empty payload's tag. */
+/** The first NK message is an ephemeral key and an empty payload's tag. */
 const MESH_HANDSHAKE_MESSAGE_BYTES = 48;
 const DEFAULT_MAX_STREAMS = 32;
 
@@ -95,13 +97,40 @@ export function createMeshRecordReader() {
   };
 }
 
+/**
+ * Features the responder offers, as bits in its handshake reply's payload. That payload is
+ * encrypted and in the handshake hash, so a party in between can neither read nor strip it.
+ * An empty payload, as an earlier build sends, offers nothing; unknown bits are ignored.
+ */
+export const MESH_FEATURE_KEEPALIVE = 1;
+/** Every feature this build can use: add each new feature's bit here. */
+export const MESH_SUPPORTED_FEATURES = [MESH_FEATURE_KEEPALIVE].reduce((all, bit) => all | bit, 0);
+const FEATURE_BYTES = 4;
+
+function encodeFeatures(features: number): Uint8Array {
+  const out = new Uint8Array(FEATURE_BYTES);
+  new DataView(out.buffer).setUint32(0, features);
+  return out;
+}
+
+function decodeFeatures(payload: Uint8Array): number {
+  if (payload.length < FEATURE_BYTES) return 0;
+  return new DataView(payload.buffer, payload.byteOffset).getUint32(0) & MESH_SUPPORTED_FEATURES;
+}
+
+/** A finished handshake: the transport, and the features both sides may use on it. */
+export interface MeshHandshake {
+  readonly transport: NoiseTransport;
+  readonly features: number;
+}
+
 export type MeshInitiatorStart =
   | {
       readonly ok: true;
       /** The first handshake message, framed. */
       readonly first: Uint8Array;
       /** Reads the responder's reply; throws `MeshProtocolError` when it does not authenticate. */
-      readonly finish: (second: Uint8Array) => NoiseTransport;
+      readonly finish: (second: Uint8Array) => MeshHandshake;
     }
   | {
       readonly ok: false;
@@ -146,7 +175,10 @@ export function startMeshInitiator(input: {
   return {
     ok: true,
     first: meshRecord(initiator.writeFirst()),
-    finish: (second) => initiator.readSecond(second).transport,
+    finish: (second) => {
+      const { payload, transport } = initiator.readSecond(second);
+      return { transport, features: decodeFeatures(payload) };
+    },
   };
 }
 
@@ -155,9 +187,12 @@ export function startMeshInitiator(input: {
  * a message of the wrong shape costs nothing. Throws `MeshProtocolError` on a bad message.
  */
 export function acceptMeshInitiator(input: {
-  readonly staticPrivateKey: Uint8Array;
+  /** The responder's static key pair, derived once when the key was made. */
+  readonly staticKey: NoiseKeyPair;
   readonly first: Uint8Array;
-}): { readonly reply: Uint8Array; readonly transport: NoiseTransport } {
+  /** What this responder offers; the reply carries it. */
+  readonly features: number;
+}): { readonly reply: Uint8Array; readonly transport: NoiseTransport; readonly features: number } {
   if (input.first.length !== MESH_HANDSHAKE_MESSAGE_BYTES) {
     throw new MeshProtocolError({
       reason:
@@ -167,10 +202,11 @@ export function acceptMeshInitiator(input: {
       detail: "The first NK message is an ephemeral key and an empty payload.",
     });
   }
-  const responder = createNkResponder({ staticPrivateKey: input.staticPrivateKey });
+  const responder = createNkResponder({ staticKey: input.staticKey });
   responder.readFirst(input.first);
-  const { message, transport } = responder.writeSecond();
-  return { reply: meshRecord(message), transport };
+  const features = input.features & MESH_SUPPORTED_FEATURES;
+  const { message, transport } = responder.writeSecond(encodeFeatures(features));
+  return { reply: meshRecord(message), transport, features };
 }
 
 /** What a stream's owner hears from the other side. */
@@ -182,11 +218,6 @@ export interface MeshChannelStreamHandlers {
   credit(): void;
 }
 
-/** How often an initiator sends a keepalive on a channel it holds. */
-export const MESH_KEEPALIVE_INTERVAL_MS = 15_000;
-/** Keepalives left unanswered in a row before the initiator counts the route as failed. */
-export const MESH_KEEPALIVE_MAX_MISSES = 3;
-
 /** What a record or a write was: a keepalive, or anything a stream carried. */
 export type MeshRecordKind = "keepalive" | "traffic";
 
@@ -196,8 +227,13 @@ export interface MeshChannel {
    * channel. A keepalive is never activity, so it cannot keep an idle channel open.
    */
   receive(record: Uint8Array): MeshRecordKind;
-  /** Sends a keepalive carrying `data`; its pong reaches `onPong`. */
+  /** Sends a keepalive carrying `data` now, outside the regular check. */
   ping(data: Uint8Array): void;
+  /**
+   * Runs one keepalive check, once per `MESH_KEEPALIVE_INTERVAL_MS`: a PING if the route has been
+   * quiet, `onMissed` and a close once too many go unanswered. Does nothing on a responder.
+   */
+  keepaliveTick(): void;
   open(kind: MeshStreamKind, head: Uint8Array, handlers: MeshChannelStreamHandlers): number;
   /** Sends at most the stream's credit; see `MeshMux.send`. */
   send(streamId: number, data: Uint8Array): void;
@@ -220,8 +256,13 @@ export function createMeshChannel(options: {
   readonly transport: NoiseTransport;
   readonly role: "initiator" | "responder";
   readonly write: (record: Uint8Array, kind: MeshRecordKind) => void;
-  /** A pong to a keepalive this side sent, with its payload. */
-  readonly onPong?: (data: Uint8Array) => void;
+  /** The features the handshake settled; a feature not in it is never used, either way. */
+  readonly features: number;
+  /**
+   * An initiator's route missed its keepalives (see `keepalive.ts`); the channel closes right
+   * after. Never called on a responder, or when keepalives were not agreed.
+   */
+  readonly onMissed?: () => void;
   readonly accept?: (
     streamId: number,
     kind: MeshStreamKind,
@@ -233,6 +274,18 @@ export function createMeshChannel(options: {
   const { transport } = options;
   const handlers = new Map<number, MeshChannelStreamHandlers>();
   let closed = false;
+  const keepalives = (options.features & MESH_FEATURE_KEEPALIVE) !== 0;
+  // Only an initiator checks its route, and only when the responder offered keepalives.
+  const liveness =
+    options.role === "initiator" && keepalives
+      ? createMeshKeepalive({
+          ping: (payload) => keepalive(() => mux.ping(payload)),
+          onMissed: () => {
+            options.onMissed?.();
+            close(undefined);
+          },
+        })
+      : undefined;
   // Set while the mux writes a keepalive, so the write is labelled as one.
   let writingKeepalive = false;
   const mux = createMeshMux({
@@ -267,13 +320,28 @@ export function createMeshChannel(options: {
     const event = mux.receive(transport.decrypt(record));
     if (event === undefined) return "traffic";
     if (event.type === "ping") {
+      // Only an initiator pings, and only when the responder offered keepalives.
+      if (options.role === "initiator" || !keepalives) {
+        throw new MeshProtocolError({
+          reason: "malformed_frame",
+          detail: "A keepalive this channel did not agree on.",
+        });
+      }
       keepalive(() => mux.pong(event.data));
       return "keepalive";
     }
     if (event.type === "pong") {
-      options.onPong?.(event.data);
+      if (liveness === undefined) {
+        throw new MeshProtocolError({
+          reason: "malformed_frame",
+          detail: "A keepalive answer this channel did not ask for.",
+        });
+      }
+      liveness.pong(event.data);
       return "keepalive";
     }
+    // Anything else the peer sends shows the route is alive, however slow it is.
+    liveness?.traffic();
     dispatchStream(event);
     return "traffic";
   };
@@ -315,7 +383,16 @@ export function createMeshChannel(options: {
       }
     },
     ping(data) {
+      if (liveness === undefined) {
+        throw new MeshProtocolError({
+          reason: "invalid_input",
+          detail: "Only an initiator pings, and only when the responder offered keepalives.",
+        });
+      }
       if (!closed) keepalive(() => mux.ping(data));
+    },
+    keepaliveTick() {
+      if (!closed) liveness?.tick();
     },
     open(kind, head, streamHandlers) {
       const streamId = mux.open(kind, head);

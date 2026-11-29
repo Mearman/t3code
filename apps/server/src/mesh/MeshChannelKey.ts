@@ -25,7 +25,7 @@ const MESH_CERTIFICATE_LIFETIME_SECONDS = 24 * 60 * 60;
 export class MeshChannelKey extends Context.Service<
   MeshChannelKey,
   {
-    readonly staticPrivateKey: Uint8Array;
+    readonly staticKey: NoiseKeyPair;
     /** The certificate as the channel's first record: one signature per half lifetime. */
     readonly certificateRecord: Effect.Effect<Uint8Array>;
   }
@@ -48,7 +48,7 @@ export const make = Effect.fn("MeshChannelKey.make")(function* (
     yield* Ref.set(cached, { record, notAfter });
     return record;
   });
-  return MeshChannelKey.of({ staticPrivateKey: staticKey.privateKey, certificateRecord });
+  return MeshChannelKey.of({ staticKey, certificateRecord });
 });
 
 /** A fresh static key certified by `identity` for `environmentId`. */

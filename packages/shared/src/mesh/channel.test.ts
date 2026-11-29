@@ -1,19 +1,25 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { x25519 } from "@noble/curves/ed25519";
 import { vi } from "vite-plus/test";
 
 import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
+  MESH_FEATURE_KEEPALIVE,
+  MESH_SUPPORTED_FEATURES,
+  type MeshRecordKind,
   MESH_CERTIFICATE_MAX_BYTES,
   type MeshChannelStreamHandlers,
   meshRecord,
   startMeshInitiator,
 } from "./channel.ts";
 import { reasonOf } from "./errors.testkit.ts";
+import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
+import { encodeMeshFrame } from "./mux.ts";
 import { generateMeshIdentityKeyPair, signMeshStaticKeyCertificate } from "./identity.ts";
-import { generateNoiseKeyPair } from "./noise.ts";
+import { createNkResponder, generateNoiseKeyPair } from "./noise.ts";
 import { meshHostFingerprint, meshOriginFingerprint, meshOriginFor } from "./origin.ts";
 
 const environmentId = EnvironmentId.make("environment-box");
@@ -102,10 +108,11 @@ describe("handshake", () => {
     });
     if (!started.ok) throw new Error(started.reason);
     const accepted = acceptMeshInitiator({
-      staticPrivateKey: staticKey.privateKey,
+      staticKey,
       first: unpacked(started.first),
+      features: MESH_SUPPORTED_FEATURES,
     });
-    const initiator = started.finish(unpacked(accepted.reply));
+    const initiator = started.finish(unpacked(accepted.reply)).transport;
     expect(initiator.handshakeHash).toEqual(accepted.transport.handshakeHash);
     const sealed = initiator.encrypt(encoder.encode("pairing code"));
     expect(new TextDecoder().decode(accepted.transport.decrypt(sealed))).toBe("pairing code");
@@ -139,8 +146,9 @@ describe("handshake", () => {
       expect(
         reasonOf(() =>
           acceptMeshInitiator({
-            staticPrivateKey: staticKey.privateKey,
+            staticKey,
             first: new Uint8Array(size),
+            features: MESH_SUPPORTED_FEATURES,
           }),
         ),
       ).toBe(size < 48 ? "message_too_short" : "unexpected_payload");
@@ -166,13 +174,15 @@ describe("channel", () => {
     });
     if (!started.ok) throw new Error(started.reason);
     const accepted = acceptMeshInitiator({
-      staticPrivateKey: staticKey.privateKey,
+      staticKey,
       first: unpacked(started.first),
+      features: 0,
     });
     const resets: Array<string> = [];
     const closes: Array<unknown> = [];
     const responder = createMeshChannel({
       transport: accepted.transport,
+      features: 0,
       role: "responder",
       write: () => {},
       accept: () => ({ ...silent, reset: (code) => resets.push(code) }),
@@ -180,7 +190,8 @@ describe("channel", () => {
     });
     const toResponder: Array<Uint8Array> = [];
     const initiator = createMeshChannel({
-      transport: started.finish(unpacked(accepted.reply)),
+      transport: started.finish(unpacked(accepted.reply)).transport,
+      features: 0,
       role: "initiator",
       write: (framed) => toResponder.push(unpacked(framed)),
       onClose: () => {},
@@ -195,14 +206,105 @@ describe("channel", () => {
   });
 });
 
-const lastRecord = (writes: ReadonlyArray<readonly [Uint8Array, string]>) => {
+/** A channel pair in memory whose responder offers `offered`; records are delivered by hand. */
+function channelPair(offered: number) {
+  const { identity, staticKey, record } = certificateRecord();
+  const started = startMeshInitiator({
+    certificateRecord: record,
+    identityPublicKey: identity.publicKey,
+    environmentId,
+    nowSeconds: NOW,
+  });
+  if (!started.ok) throw new Error(started.reason);
+  const accepted = acceptMeshInitiator({
+    staticKey,
+    first: unpacked(started.first),
+    features: offered,
+  });
+  const handshake = started.finish(unpacked(accepted.reply));
+  const toResponder: Array<[Uint8Array, MeshRecordKind]> = [];
+  const toInitiator: Array<[Uint8Array, MeshRecordKind]> = [];
+  const missed: Array<string> = [];
+  const closes: Array<string> = [];
+  const silent = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
+  const responder = createMeshChannel({
+    transport: accepted.transport,
+    features: accepted.features,
+    role: "responder",
+    write: (framed, kind) => toInitiator.push([unpacked(framed), kind]),
+    accept: () => silent,
+    onClose: (violation) =>
+      closes.push(
+        `responder ${reasonOf(() => {
+          throw violation;
+        })}`,
+      ),
+  });
+  const initiator = createMeshChannel({
+    transport: handshake.transport,
+    features: handshake.features,
+    role: "initiator",
+    write: (framed, kind) => toResponder.push([unpacked(framed), kind]),
+    onMissed: () => missed.push("missed"),
+    onClose: (violation) =>
+      closes.push(
+        `initiator ${reasonOf(() => {
+          throw violation;
+        })}`,
+      ),
+  });
+  return { handshake, accepted, responder, initiator, toResponder, toInitiator, missed, closes };
+}
+
+const lastRecord = (writes: ReadonlyArray<readonly [Uint8Array, MeshRecordKind]>) => {
   const last = writes.at(-1);
   if (last === undefined) throw new Error("nothing written");
   return last[0];
 };
 
-describe("keepalive", () => {
-  it("answers a ping with a pong, and labels both as keepalives, never traffic", () => {
+const PAYLOAD = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1);
+
+describe("cost", () => {
+  it("costs each side three X25519 operations per handshake", () => {
+    const { identity, staticKey, record } = certificateRecord();
+    const derive = vi.spyOn(x25519, "getPublicKey");
+    const agree = vi.spyOn(x25519, "getSharedSecret");
+    try {
+      const started = startMeshInitiator({
+        certificateRecord: record,
+        identityPublicKey: identity.publicKey,
+        environmentId,
+        nowSeconds: NOW,
+      });
+      if (!started.ok) throw new Error(started.reason);
+      const initiatorFirst = derive.mock.calls.length + agree.mock.calls.length;
+      const accepted = acceptMeshInitiator({
+        staticKey,
+        first: unpacked(started.first),
+        features: MESH_SUPPORTED_FEATURES,
+      });
+      const responder = derive.mock.calls.length + agree.mock.calls.length - initiatorFirst;
+      started.finish(unpacked(accepted.reply));
+      const initiator = derive.mock.calls.length + agree.mock.calls.length - responder;
+      // Each derives its ephemeral public key once and agrees twice (es and ee); the
+      // responder's static public key comes with the key pair it already holds.
+      expect({ initiator, responder }).toEqual({ initiator: 3, responder: 3 });
+    } finally {
+      derive.mockRestore();
+      agree.mockRestore();
+    }
+  });
+});
+
+describe("features", () => {
+  it("are what the responder offered, and an earlier build's empty reply offers none", () => {
+    expect(channelPair(MESH_SUPPORTED_FEATURES).handshake.features).toBe(MESH_FEATURE_KEEPALIVE);
+    expect(channelPair(0).handshake.features).toBe(0);
+    // Bits this build does not know are never taken as offered.
+    expect(channelPair(0xffff_ffff).handshake.features).toBe(MESH_SUPPORTED_FEATURES);
+  });
+
+  it("take only bits this build knows from what a responder sends", () => {
     const { identity, staticKey, record } = certificateRecord();
     const started = startMeshInitiator({
       certificateRecord: record,
@@ -211,43 +313,125 @@ describe("keepalive", () => {
       nowSeconds: NOW,
     });
     if (!started.ok) throw new Error(started.reason);
-    const accepted = acceptMeshInitiator({
-      staticPrivateKey: staticKey.privateKey,
-      first: unpacked(started.first),
-    });
-    const toResponder: Array<[Uint8Array, string]> = [];
-    const toInitiator: Array<[Uint8Array, string]> = [];
-    const pongs: Array<Uint8Array> = [];
-    const responder = createMeshChannel({
-      transport: accepted.transport,
-      role: "responder",
-      write: (framed, kind) => toInitiator.push([unpacked(framed), kind]),
-      accept: () => ({ data: () => {}, end: () => {}, reset: () => {}, credit: () => {} }),
-      onClose: () => {},
-    });
-    const initiator = createMeshChannel({
-      transport: started.finish(unpacked(accepted.reply)),
-      role: "initiator",
-      write: (framed, kind) => toResponder.push([unpacked(framed), kind]),
-      onPong: (data) => pongs.push(data),
-      onClose: () => {},
-    });
-    const payload = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1);
-    initiator.ping(payload);
-    expect(toResponder.map(([, kind]) => kind)).toEqual(["keepalive"]);
-    expect(responder.receive(lastRecord(toResponder))).toBe("keepalive");
-    expect(toInitiator.map(([, kind]) => kind)).toEqual(["keepalive"]);
-    expect(initiator.receive(lastRecord(toInitiator))).toBe("keepalive");
-    expect(pongs).toEqual([payload]);
+    // A later build's responder, offering features this one has never heard of.
+    const responder = createNkResponder({ staticKey });
+    responder.readFirst(unpacked(started.first));
+    const everything = new Uint8Array(4).fill(0xff);
+    const { message } = responder.writeSecond(everything);
+    expect(started.finish(message).features).toBe(MESH_SUPPORTED_FEATURES);
+  });
+
+  it("are never used unless offered: no keepalive is sent to a responder that did not offer one", () => {
+    const link = channelPair(0);
+    expect(reasonOf(() => link.initiator.ping(PAYLOAD))).toBe("invalid_input");
+    expect(link.toResponder).toEqual([]);
+  });
+
+  it("refuse a keepalive the channel did not agree on, from an initiator that pings anyway", () => {
+    const link = channelPair(0);
+    // Sealed with the initiator's own transport, as an initiator that ignored the reply would send.
+    const rogue = encodeMeshFrame({ type: "ping", streamId: 0, data: PAYLOAD });
+    expect(
+      link.responder.receive(meshRecord(link.handshake.transport.encrypt(rogue)).slice(2)),
+    ).toBe("traffic");
+    expect(link.responder.closed).toBe(true);
+    expect(link.closes).toEqual(["responder malformed_frame"]);
+    expect(link.toInitiator).toEqual([]);
+  });
+
+  it("never let a responder ping", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    expect(reasonOf(() => link.responder.ping(PAYLOAD))).toBe("invalid_input");
+    expect(link.toInitiator).toEqual([]);
+  });
+});
+
+describe("keepalive", () => {
+  it("answers a ping with a pong, and labels both as keepalives, never traffic", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    link.initiator.ping(PAYLOAD);
+    expect(link.toResponder.map(([, kind]) => kind)).toEqual(["keepalive"]);
+    expect(link.responder.receive(lastRecord(link.toResponder))).toBe("keepalive");
+    expect(link.toInitiator.map(([, kind]) => kind)).toEqual(["keepalive"]);
+    expect(link.initiator.receive(lastRecord(link.toInitiator))).toBe("keepalive");
     // A stream's frames are traffic, both ways.
-    initiator.open("http", new Uint8Array(0), {
+    link.initiator.open("http", new Uint8Array(0), {
       data: () => {},
       end: () => {},
       reset: () => {},
       credit: () => {},
     });
-    expect(toResponder.at(-1)?.[1]).toBe("traffic");
-    expect(responder.receive(lastRecord(toResponder))).toBe("traffic");
+    expect(link.toResponder.at(-1)?.[1]).toBe("traffic");
+    expect(link.responder.receive(lastRecord(link.toResponder))).toBe("traffic");
+  });
+
+  const toResponderNow = (link: ReturnType<typeof channelPair>) => {
+    for (const [record] of link.toResponder.splice(0)) link.responder.receive(record);
+  };
+
+  it("reports a quiet route after the miss limit, then closes the channel", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    // The PINGs go out, and nothing at all comes back.
+    for (let tick = 0; tick < MESH_KEEPALIVE_MAX_MISSES; tick += 1) {
+      link.initiator.keepaliveTick();
+      toResponderNow(link);
+      link.toInitiator.splice(0);
+    }
+    expect(link.missed).toEqual([]);
+    expect(link.initiator.closed).toBe(false);
+    link.initiator.keepaliveTick();
+    expect(link.missed).toEqual(["missed"]);
+    expect(link.initiator.closed).toBe(true);
+  });
+
+  it("never reports a slow but busy route, whose answers all arrive too late", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    const stream = link.initiator.open("http", new Uint8Array(0), {
+      data: () => {},
+      end: () => {},
+      reset: () => {},
+      credit: () => {},
+    });
+    toResponderNow(link);
+    // Everything the responder sends arrives in order, an interval late: each PONG lands after
+    // the next PING has gone, so it is stale, and only the traffic shows the route is up.
+    const lag = 1;
+    const inFlight: Array<Array<[Uint8Array, MeshRecordKind]>> = [];
+    for (let tick = 0; tick < MESH_KEEPALIVE_MAX_MISSES * 6; tick += 1) {
+      link.initiator.keepaliveTick();
+      link.responder.send(stream, Uint8Array.of(tick));
+      toResponderNow(link);
+      inFlight.push(link.toInitiator.splice(0));
+      if (inFlight.length > lag) {
+        for (const [record] of inFlight.shift() ?? []) link.initiator.receive(record);
+      }
+    }
+    expect([link.missed, link.closes]).toEqual([[], []]);
+    expect(link.initiator.closed).toBe(false);
+  });
+
+  it("does nothing on a responder, or when keepalives were not agreed", () => {
+    const offered = channelPair(MESH_SUPPORTED_FEATURES);
+    const unagreed = channelPair(0);
+    for (let tick = 0; tick < MESH_KEEPALIVE_MAX_MISSES * 2; tick += 1) {
+      offered.responder.keepaliveTick();
+      unagreed.initiator.keepaliveTick();
+    }
+    expect([offered.toInitiator, unagreed.toResponder, offered.missed, unagreed.missed]).toEqual([
+      [],
+      [],
+      [],
+      [],
+    ]);
+  });
+
+  it("closes an initiator that is sent a PING, as only initiators ping", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    // Encrypted for the initiator's receive direction, as a responder that pinged would send it.
+    const rogue = encodeMeshFrame({ type: "ping", streamId: 0, data: PAYLOAD });
+    link.initiator.receive(meshRecord(link.accepted.transport.encrypt(rogue)).slice(2));
+    expect(link.initiator.closed).toBe(true);
+    expect(link.closes).toEqual(["initiator malformed_frame"]);
   });
 });
 

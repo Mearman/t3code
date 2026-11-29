@@ -13,6 +13,7 @@ import {
   createMeshChannel,
   createMeshRecordReader,
   type MeshChannel,
+  type MeshHandshake,
   startMeshInitiator,
 } from "@t3tools/shared/mesh/channel";
 import { meshIdentityFingerprint, type MeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
@@ -257,6 +258,8 @@ export interface RawChannel {
   readonly status: string | undefined;
   readonly channel: MeshChannel | undefined;
   readonly transport: NoiseTransport | undefined;
+  /** What the responder offered in its handshake reply. */
+  readonly features: number | undefined;
   readonly socket: NodeNet.Socket;
   /** Settles when the connection closes. */
   readonly closed: Promise<void>;
@@ -297,12 +300,18 @@ export const rawChannel = (
           let head = Buffer.alloc(0);
           let headDone = false;
           const split = createMeshRecordReader();
-          let finish: ((second: Uint8Array) => NoiseTransport) | undefined;
+          let finish: ((second: Uint8Array) => MeshHandshake) | undefined;
           let channel: MeshChannel | undefined;
           socket.on("error", () => {});
           socket.on("close", () => {
             channel?.close();
-            if (!headDone) done({ status: "closed", channel: undefined, transport: undefined });
+            if (!headDone)
+              done({
+                status: "closed",
+                channel: undefined,
+                transport: undefined,
+                features: undefined,
+              });
           });
           socket.on("data", (chunk: Buffer) => {
             let rest: Uint8Array = chunk;
@@ -313,7 +322,12 @@ export const rawChannel = (
               headDone = true;
               const status = head.subarray(0, head.indexOf("\r\n")).toString();
               if (!status.includes(" 101 ")) {
-                return done({ status, channel: undefined, transport: undefined });
+                return done({
+                  status,
+                  channel: undefined,
+                  transport: undefined,
+                  features: undefined,
+                });
               }
               rest = head.subarray(end + 4);
             }
@@ -329,14 +343,21 @@ export const rawChannel = (
                 });
                 if (!started.ok) throw new Error(started.reason);
                 if (options.handshake === false) {
-                  return done({ status: undefined, channel: undefined, transport: undefined });
+                  return done({
+                    status: undefined,
+                    channel: undefined,
+                    transport: undefined,
+                    features: undefined,
+                  });
                 }
                 finish = started.finish;
                 socket.write(started.first);
               } else {
-                const transport = finish(record);
+                const handshake = finish(record);
+                const transport = handshake.transport;
                 channel = createMeshChannel({
                   transport,
+                  features: handshake.features,
                   role: "initiator",
                   write: (bytes) => socket.write(bytes),
                   accept: (_streamId, kind, head) => {
@@ -348,7 +369,7 @@ export const rawChannel = (
                   },
                   onClose: () => socket.destroy(),
                 });
-                done({ status: undefined, channel, transport });
+                done({ status: undefined, channel, transport, features: handshake.features });
               }
             }
           });
