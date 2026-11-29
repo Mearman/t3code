@@ -11,6 +11,8 @@ import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -32,15 +34,20 @@ import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../../shell/DesktopShellEnvironment.ts";
 import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
+import * as DesktopState from "../../app/DesktopState.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import {
   getLocalEnvironmentBootstraps,
+  getMainPageLoad,
+  getPrimaryStartupFailing,
   installRelayTelemetryEnabled,
   pickProjectFavicon,
   probeRemoteEditors,
+  setPrimaryUnavailableShown,
   readMedia,
   syncHtmlFullscreen,
   toLocalBackendPath,
@@ -263,6 +270,88 @@ describe("getLocalEnvironmentBootstraps", () => {
       const result = yield* getLocalEnvironmentBootstraps.handler();
       assert.deepEqual(result, []);
     }).pipe(Effect.provide(bootstrapsLayer([stoppedInstance])));
+  });
+});
+
+describe("the main window's primary startup reports", () => {
+  const readMainPageLoad = getMainPageLoad.handler().pipe(
+    Effect.filterOrElse(
+      (load): load is number => typeof load === "number",
+      () => Effect.die("page load is not a number"),
+    ),
+  );
+
+  const primaryLayer = (ready: boolean, reloads: string[]) =>
+    Layer.mergeAll(
+      DesktopState.layer,
+      DesktopBackendPool.layerTest([
+        {
+          ...defaultWslInstance,
+          id: DesktopBackendManager.PRIMARY_INSTANCE_ID,
+          snapshot: Effect.succeed({
+            desiredRunning: true,
+            ready,
+            activePid: Option.some(123),
+            restartAttempt: 0,
+            restartScheduled: false,
+          }),
+        },
+      ]),
+      Layer.mock(DesktopWindow.DesktopWindow)({
+        runMainContentsCommand: (command) => Effect.sync(() => void reloads.push(command)),
+      }),
+    );
+
+  it.effect("reports the primary failing only while main reports its startup failing", () =>
+    Effect.gen(function* () {
+      const { primaryBackendStartup } = yield* DesktopState.DesktopState;
+      const failing = [];
+      for (const startup of [
+        { _tag: "Starting" } as const,
+        { _tag: "Ready" } as const,
+        { _tag: "Failing", reason: "not answering", managedPolicy: false, output: "" } as const,
+      ]) {
+        yield* SubscriptionRef.set(primaryBackendStartup, startup);
+        failing.push(yield* getPrimaryStartupFailing.handler());
+      }
+      assert.deepEqual(failing, [false, false, true]);
+    }).pipe(Effect.provide(DesktopState.layer)),
+  );
+
+  it.effect("records what the current page reports and ignores a previous page's report", () =>
+    Effect.gen(function* () {
+      const { mainPage } = yield* DesktopState.DesktopState;
+      yield* Ref.update(mainPage, DesktopState.nextMainPage);
+      const load = yield* readMainPageLoad;
+      assert.equal(load, 1);
+
+      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+      assert.isTrue((yield* Ref.get(mainPage)).showsPrimaryUnavailable);
+      yield* setPrimaryUnavailableShown.handler({ load, shown: false });
+      assert.isFalse((yield* Ref.get(mainPage)).showsPrimaryUnavailable);
+      // A report the previous page sent before its reload arrives late.
+      yield* setPrimaryUnavailableShown.handler({ load: load - 1, shown: true });
+      assert.isFalse((yield* Ref.get(mainPage)).showsPrimaryUnavailable);
+    }).pipe(Effect.provide(primaryLayer(false, []))),
+  );
+
+  it.effect("reloads a page that reports the error page after the primary became ready", () => {
+    const reloads: string[] = [];
+    return Effect.gen(function* () {
+      const load = yield* readMainPageLoad;
+      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+      assert.deepEqual(reloads, ["reload"]);
+    }).pipe(Effect.provide(primaryLayer(true, reloads)));
+  });
+
+  it.effect("leaves the reload to readiness while the primary is not ready yet", () => {
+    const reloads: string[] = [];
+    return Effect.gen(function* () {
+      const load = yield* readMainPageLoad;
+      yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+      assert.deepEqual(reloads, []);
+    }).pipe(Effect.provide(primaryLayer(false, reloads)));
   });
 });
 

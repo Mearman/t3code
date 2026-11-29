@@ -13,6 +13,27 @@ export type PrimaryBackendStartup =
   | { readonly _tag: "Ready" }
   | ({ readonly _tag: "Failing" } & BackendStartupFailure);
 
+/** The page the main window has loaded: each load, navigation or close starts a new one. */
+export interface MainPageState {
+  readonly load: number;
+  /** The page's renderer reported that it shows the local environment as unavailable. */
+  readonly showsPrimaryUnavailable: boolean;
+  /** A reload of this page was already requested. */
+  readonly reloadRequested: boolean;
+}
+
+const INITIAL_MAIN_PAGE: MainPageState = {
+  load: 0,
+  showsPrimaryUnavailable: false,
+  reloadRequested: false,
+};
+
+/** The state of the main window's next page. */
+export const nextMainPage = (page: MainPageState): MainPageState => ({
+  ...INITIAL_MAIN_PAGE,
+  load: page.load + 1,
+});
+
 export class DesktopState extends Context.Service<
   DesktopState,
   {
@@ -22,8 +43,7 @@ export class DesktopState extends Context.Service<
     readonly canInstallUpdates: Ref.Ref<boolean>;
     readonly primaryBackendStartup: SubscriptionRef.SubscriptionRef<PrimaryBackendStartup>;
     readonly databaseMigrationProgress: Ref.Ref<DatabaseMigrationProgress | null>;
-    /** Set while the main window shows the local environment as unavailable, per its renderer. */
-    readonly mainShowsPrimaryUnavailable: Ref.Ref<boolean>;
+    readonly mainPage: Ref.Ref<MainPageState>;
   }
 >()("@t3tools/desktop/app/DesktopState") {}
 
@@ -33,7 +53,7 @@ const make = Effect.all({
   canInstallUpdates: Ref.make(false),
   primaryBackendStartup: SubscriptionRef.make<PrimaryBackendStartup>({ _tag: "Starting" }),
   databaseMigrationProgress: Ref.make<DatabaseMigrationProgress | null>(null),
-  mainShowsPrimaryUnavailable: Ref.make(false),
+  mainPage: Ref.make(INITIAL_MAIN_PAGE),
 });
 
 export const layer = Layer.effect(DesktopState, make);

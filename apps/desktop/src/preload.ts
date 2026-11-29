@@ -70,6 +70,8 @@ const syncHtmlFullscreen = () => {
 syncHtmlFullscreen();
 document.addEventListener("fullscreenchange", syncHtmlFullscreen);
 
+// Read once per page, so a report this page sends after a reload is told apart from the next one's.
+const mainPageLoad: unknown = ipcRenderer.sendSync(IpcChannels.GET_MAIN_PAGE_LOAD_CHANNEL);
 let primaryPasteEnabled = true;
 try {
   primaryPasteEnabled =
@@ -159,7 +161,10 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   getPrimaryStartupFailing: () =>
     ipcRenderer.sendSync(IpcChannels.GET_PRIMARY_STARTUP_FAILING_CHANNEL) === true,
   setPrimaryUnavailableShown: (shown) =>
-    ipcRenderer.invoke(IpcChannels.SET_PRIMARY_UNAVAILABLE_SHOWN_CHANNEL, shown),
+    ipcRenderer.invoke(IpcChannels.SET_PRIMARY_UNAVAILABLE_SHOWN_CHANNEL, {
+      load: mainPageLoad,
+      shown,
+    }),
   getLocalEnvironmentBearerToken: () =>
     ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
   getLocalEnvironmentEnabled: () =>

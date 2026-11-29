@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as DesktopState from "../../app/DesktopState.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 
 import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfiguration.ts";
 import * as DesktopBackendManager from "../../backend/DesktopBackendManager.ts";
@@ -171,14 +172,34 @@ export const getPrimaryStartupFailing = DesktopIpc.makeSyncIpcMethod({
   }),
 });
 
-// Only the main window's main frame may call this, so the flag always describes the main window.
+// The main window's preload reads this once, so its reports name the page that made them.
+export const getMainPageLoad = DesktopIpc.makeSyncIpcMethod({
+  channel: IpcChannels.GET_MAIN_PAGE_LOAD_CHANNEL,
+  result: Schema.Number,
+  handler: Effect.fn("desktop.ipc.window.getMainPageLoad")(function* () {
+    const { mainPage } = yield* DesktopState.DesktopState;
+    return (yield* Ref.get(mainPage)).load;
+  }),
+});
+
+// Only the main window's main frame may call this, so the report always describes the main window.
 export const setPrimaryUnavailableShown = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.SET_PRIMARY_UNAVAILABLE_SHOWN_CHANNEL,
-  payload: Schema.Boolean,
+  payload: Schema.Struct({ load: Schema.Number, shown: Schema.Boolean }),
   result: Schema.Void,
-  handler: Effect.fn("desktop.ipc.window.setPrimaryUnavailableShown")(function* (shown) {
-    const { mainShowsPrimaryUnavailable } = yield* DesktopState.DesktopState;
-    yield* Ref.set(mainShowsPrimaryUnavailable, shown);
+  handler: Effect.fn("desktop.ipc.window.setPrimaryUnavailableShown")(function* ({ load, shown }) {
+    const { mainPage } = yield* DesktopState.DesktopState;
+    const current = yield* Ref.updateAndGet(mainPage, (page) =>
+      page.load === load ? { ...page, showsPrimaryUnavailable: shown } : page,
+    );
+    if (current.load !== load || !shown) return;
+    // A primary that became ready before this report arrived already passed its reload check.
+    const primary = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
+    if (!(yield* primary.snapshot).ready) return;
+    yield* DesktopBackendPool.reloadMainOncePerPageLoad(
+      mainPage,
+      yield* DesktopWindow.DesktopWindow,
+    );
   }),
 });
 
