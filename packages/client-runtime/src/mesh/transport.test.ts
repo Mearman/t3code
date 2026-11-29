@@ -982,6 +982,87 @@ describe("mesh tickets", () => {
     expect(storeFailures).toHaveLength(1);
   });
 
+  // A store call stalled past its bound must not hold what comes after it: loads go without a ticket at once, and writes wait, keeping only the latest per identity.
+  it("opens at once without a ticket while a store call is stalled, and loads nothing more", async () => {
+    let loads = 0;
+    const { clock, machine, network, storeFailures, transport } = setup({
+      store: (memory) => ({
+        ...memory,
+        load: () => {
+          loads += 1;
+          return new Promise(() => {});
+        },
+      }),
+    });
+    const first = transport.fetch(`${machine.origin}/`);
+    await settle();
+    clock.fire(MESH_TICKET_STORE_TIMEOUT_MS);
+    expect((await first).status).toBe(200);
+    network.served[0]?.notice("drain");
+    await settle();
+    // No timer fires: a load while the store is stalled does not wait for one.
+    expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    expect(loads).toBe(1);
+    expect(storeFailures).toHaveLength(1);
+  });
+
+  it("keeps only the latest ticket to save while the store is stalled, and saves it once the store answers", async () => {
+    let release: () => void = () => {};
+    let saves = 0;
+    const machine = meshMachine();
+    const { clock, network, tickets, transport } = setup({
+      machine,
+      store: (memory) => ({
+        ...memory,
+        save: (fingerprint, ticket) => {
+          saves += 1;
+          if (saves > 1) return memory.save(fingerprint, ticket);
+          return new Promise<void>((resolve) => {
+            release = () => void memory.save(fingerprint, ticket).then(resolve);
+          });
+        },
+      }),
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-1");
+    await settle();
+    clock.fire(MESH_TICKET_STORE_TIMEOUT_MS);
+    network.served[0]?.notice("ticket t-2");
+    network.served[0]?.notice("ticket t-3");
+    await settle();
+    expect(saves).toBe(1);
+    release();
+    await settle();
+    expect(saves).toBe(2);
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-3");
+  });
+
+  it("starts a store call's bound when the call starts, not when it is queued", async () => {
+    let releaseSave: () => void = () => {};
+    const machine = meshMachine();
+    const { network, storeFailures, transport } = setup({
+      machine,
+      store: (memory) => ({
+        ...memory,
+        save: (fingerprint, ticket) =>
+          new Promise<void>((resolve) => {
+            releaseSave = () => void memory.save(fingerprint, ticket).then(resolve);
+          }),
+      }),
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-1");
+    network.served[0]?.notice("drain");
+    await settle();
+    // The save is slow but within its bound; the load queues behind it.
+    const next = transport.fetch(`${machine.origin}/`);
+    await settle();
+    releaseSave();
+    expect((await next).status).toBe(200);
+    expect(storeFailures).toHaveLength(0);
+    expect(network.sockets[1]?.protocols).toEqual(["t3-mesh", "t3-mesh-ticket.t-1"]);
+  });
+
   it("bounds a store call within a route's own handshake bound", () => {
     expect(MESH_TICKET_STORE_TIMEOUT_MS).toBeLessThan(MESH_CHANNEL_OPEN_TIMEOUT_MS);
   });

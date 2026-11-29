@@ -101,7 +101,7 @@ const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 /** The statuses fetch treats as redirects. */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-/** A ticket store call that has not answered by then is given up: a ticket only spares an anonymous first contact, so an opening never waits on storage longer than a route's own handshake bound. */
+/** How long a ticket store call may run before its caller goes on without it and the store counts as stalled until it answers: a ticket only spares an anonymous first contact, so an opening never waits on storage longer than a route's own handshake bound. */
 export const MESH_TICKET_STORE_TIMEOUT_MS = 5_000;
 
 /** Requests waiting for a stream on one channel beyond this are refused: a caller that queues more is looping, and the queue would grow without bound. */
@@ -207,42 +207,87 @@ export function createMeshClientTransport(
   const entries = new Map<string, Promise<MeshChannel>>();
   const opened = new Set<MeshChannel>();
   let closed = false;
-  let ticketCalls: Promise<unknown> = Promise.resolve();
   // The platform's hook runs in its own microtask, so one that throws cannot break the store queue; its error surfaces as an event listener's does.
   const reportStoreFailure = (error: unknown) =>
     queueMicrotask(() => options.onTicketStoreFailure(error));
-  /**
-   * Runs ticket store calls strictly one after another: each starts only once the one before it has really answered, however late, so a ticket saved while an old one is being forgotten survives and no late answer overwrites a later call's. The caller waits at most the store bound: a call that fails, throws or has not answered by then is reported once and resolves undefined, so an opening goes on without the ticket. A store that never answers holds later store calls, never an opening.
-   */
-  const ticketCall = <A>(call: () => Promise<A>): Promise<A | undefined> => {
-    const run = ticketCalls.then(call);
-    ticketCalls = run.then(
-      () => undefined,
-      () => undefined,
+  interface StoreCall {
+    readonly kind: "load" | "write";
+    readonly fingerprint: string;
+    /** Runs the call and hands its value to the caller, unless the caller was let go first. */
+    readonly run: () => Promise<void>;
+    /** Lets the caller go on without the call's value; nothing once it has one. */
+    readonly giveUp: () => void;
+  }
+  // Ticket store calls run strictly one after another, so a ticket saved while an old one is being forgotten survives and no late answer overwrites a later call's.
+  const storeQueue: Array<StoreCall> = [];
+  // While a call is stalled past its bound: loads go without a ticket at once, and writes wait here, the latest per identity, until it answers.
+  const parkedWrites = new Map<string, StoreCall>();
+  let storeRunning = false;
+  let storeStalled = false;
+
+  const runNextStoreCall = () => {
+    if (storeRunning || storeStalled) return;
+    const next = storeQueue.shift();
+    if (next === undefined) return;
+    storeRunning = true;
+    let timedOut = false;
+    // The bound starts when the call starts, so a call is never reported for the time it waited behind another.
+    const cancel = after(options.every, MESH_TICKET_STORE_TIMEOUT_MS, () => {
+      timedOut = true;
+      storeStalled = true;
+      reportStoreFailure(new Error("The ticket store did not answer in time."));
+      next.giveUp();
+      for (const waiting of storeQueue.splice(0)) {
+        if (waiting.kind === "write") parkedWrites.set(waiting.fingerprint, waiting);
+        waiting.giveUp();
+      }
+    });
+    const settle = (failure?: { readonly error: unknown }) => {
+      cancel();
+      if (failure !== undefined && !timedOut) reportStoreFailure(failure.error);
+      next.giveUp();
+      storeRunning = false;
+      if (storeStalled) {
+        storeStalled = false;
+        storeQueue.push(...parkedWrites.values());
+        parkedWrites.clear();
+      }
+      runNextStoreCall();
+    };
+    next.run().then(
+      () => settle(),
+      (error: unknown) => settle({ error }),
     );
-    return new Promise<A | undefined>((resolve) => {
-      let settled = false;
-      const settle = (value: A | undefined, failure?: { readonly error: unknown }) => {
-        if (settled) return;
-        settled = true;
-        if (failure !== undefined) reportStoreFailure(failure.error);
+  };
+
+  /**
+   * Queues a ticket store call for `fingerprint`. Its caller waits at most the store bound: a call that fails, throws or has not answered by then is reported once and resolves undefined, so an opening goes on without the ticket. A call stalled past its bound holds none of what follows it: a load then resolves undefined at once, and a write waits, only the latest per identity kept, until the stalled call answers, so nothing grows without bound and no opening waits on it.
+   */
+  const storeCall = <A>(
+    kind: StoreCall["kind"],
+    fingerprint: string,
+    call: () => Promise<A>,
+  ): Promise<A | undefined> =>
+    new Promise<A | undefined>((resolve) => {
+      let answered = false;
+      const settleWith = (value: A | undefined) => {
+        if (answered) return;
+        answered = true;
         resolve(value);
       };
-      const cancel = after(options.every, MESH_TICKET_STORE_TIMEOUT_MS, () =>
-        settle(undefined, { error: new Error("The ticket store did not answer in time.") }),
-      );
-      run.then(
-        (value) => {
-          cancel();
-          settle(value);
-        },
-        (error: unknown) => {
-          cancel();
-          settle(undefined, { error });
-        },
-      );
+      const entry: StoreCall = {
+        kind,
+        fingerprint,
+        run: () => Promise.resolve().then(call).then(settleWith),
+        giveUp: () => settleWith(undefined),
+      };
+      if (storeStalled) {
+        if (kind === "write") parkedWrites.set(fingerprint, entry);
+        return entry.giveUp();
+      }
+      storeQueue.push(entry);
+      runNextStoreCall();
     });
-  };
 
   // Route failures that came from the pinned machine itself, which end the opening as they are.
   const final = new WeakSet<MeshTransportError>();
@@ -341,7 +386,9 @@ export function createMeshClientTransport(
       onTicket: (issued) => {
         // A ticket that cannot be offered as a subprotocol token is of no use and is not kept.
         if (!TOKEN.test(issued)) return;
-        void ticketCall(() => options.tickets.save(fingerprint, { ticket: issued, route }));
+        void storeCall("write", fingerprint, () =>
+          options.tickets.save(fingerprint, { ticket: issued, route }),
+        );
       },
       onMissed: () => {},
       onClose: (channel) => {
@@ -406,7 +453,7 @@ export function createMeshClientTransport(
       // Two spellings of one URL (a default port written or not) are one dial.
       if (!routes.includes(dialled)) routes.push(dialled);
     }
-    const stored = await ticketCall(() => options.tickets.load(fingerprint));
+    const stored = await storeCall("load", fingerprint, () => options.tickets.load(fingerprint));
     const ticket = stored !== undefined && TOKEN.test(stored.ticket) ? stored : undefined;
     let spent = false;
     const failures: Array<readonly [string, MeshTransportError]> = [];
@@ -422,7 +469,7 @@ export function createMeshClientTransport(
         opened.add(outcome);
         // A ticket offered on any route of this opening is spent; one the channel issued since replaces it.
         if (spent && ticket !== undefined) {
-          void ticketCall(async () => {
+          void storeCall("write", fingerprint, async () => {
             if ((await options.tickets.load(fingerprint))?.ticket === ticket.ticket) {
               await options.tickets.forget(fingerprint);
             }
