@@ -230,6 +230,8 @@ async function serveStream(
   if (head === undefined) return;
   heard.push({ head, body: Uint8Array.from(body) });
   if (httpHeaderValues(head.headers, "upgrade")[0]?.toLowerCase() === "websocket") {
+    // An upgrade to a path under /held is never answered.
+    if (head.target.startsWith("/held")) return;
     return echoWebSocket(stream, head, rest);
   }
   const reply = await answer({ head, body: Uint8Array.from(body) });
@@ -510,4 +512,29 @@ export const text = (bytes: Uint8Array) => decoder.decode(bytes);
 /** Lets every queued microtask and the promise chains they start run out. */
 export async function settle(turns = 50) {
   for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+}
+
+/** An abort signal that counts the listeners on it, and aborts with a reason of its own. */
+export function countingSignal() {
+  const listeners = new Set<() => void>();
+  const counts = { added: 0 };
+  const signal = {
+    aborted: false,
+    reason: new Error("aborted by the test"),
+    addEventListener: (_type: "abort", listener: () => void) => {
+      counts.added += 1;
+      listeners.add(listener);
+    },
+    removeEventListener: (_type: "abort", listener: () => void) => void listeners.delete(listener),
+  };
+  return {
+    signal,
+    counts,
+    /** Listeners still attached. */
+    live: () => listeners.size,
+    abort() {
+      signal.aborted = true;
+      for (const listener of listeners) listener();
+    },
+  };
 }

@@ -101,6 +101,9 @@ const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 /** The statuses fetch treats as redirects. */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+/** A ticket store call that has not answered by then is given up: a ticket only spares an anonymous first contact, so an opening never waits on storage longer than a route's own handshake bound. */
+export const MESH_TICKET_STORE_TIMEOUT_MS = 5_000;
+
 /** Requests waiting for a stream on one channel beyond this are refused: a caller that queues more is looping, and the queue would grow without bound. */
 export const MESH_QUEUED_STREAMS_MAX = 1024;
 const isMeshHttpError = Schema.is(MeshHttpError);
@@ -167,6 +170,28 @@ function routeFailure(
 const refusalOf = (error: unknown): unknown =>
   typeof error === "object" && error !== null && "reason" in error ? error.reason : undefined;
 
+/** Rejects with the signal's reason once it aborts, and leaves no listener behind once `work` settles. */
+function untilAborted<A>(work: Promise<A>, signal: MeshQueueSignal): Promise<A> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<A>((resolve, reject) => {
+    const abort = () => {
+      signal.removeEventListener("abort", abort);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", abort);
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * The mesh transport. A request for `http://<fingerprint>.t3-mesh.invalid` goes only through a channel to the identity pinned for that fingerprint, opened through the platform's WebSocket with the shared initiator, and never to the platform's `fetch`. Every request to one identity shares one channel; a drain notice sends later requests to a fresh one while open streams finish. No cookie crosses a channel, so a request asking to include credentials is refused: a mesh route authenticates with the bearer profile (and DPoP proof) the caller puts in its headers, which travel only inside the channel. An idle channel stays open with its keepalives until the responder closes it: the responder's idle limit counts keepalives as no activity, so it is the idle bound, and a closed channel leaves the pool at once.
  */
@@ -178,12 +203,35 @@ export function createMeshClientTransport(
   const opened = new Set<MeshChannel>();
   let closed = false;
   let ticketCalls: Promise<unknown> = Promise.resolve();
-  /** Runs ticket store calls one after another, so a ticket saved while an old one is being forgotten survives; a call that fails is reported and resolves undefined, and the next call still runs. */
+  // The platform's hook runs in its own microtask, so one that throws cannot break the store queue; its error surfaces as an event listener's does.
+  const reportStoreFailure = (error: unknown) =>
+    queueMicrotask(() => options.onTicketStoreFailure(error));
+  /**
+   * Runs ticket store calls one after another, so a ticket saved while an old one is being forgotten survives. A call that fails, throws or does not answer within the store bound is reported and resolves undefined, and the next call still runs.
+   */
   const ticketCall = <A>(call: () => Promise<A>): Promise<A | undefined> => {
-    const result = ticketCalls.then(call).catch((error: unknown) => {
-      options.onTicketStoreFailure(error);
-      return undefined;
-    });
+    const result = ticketCalls.then(
+      () =>
+        new Promise<A | undefined>((resolve) => {
+          const cancel = after(options.every, MESH_TICKET_STORE_TIMEOUT_MS, () => {
+            reportStoreFailure(new Error("The ticket store did not answer in time."));
+            resolve(undefined);
+          });
+          Promise.resolve()
+            .then(call)
+            .then(
+              (value) => {
+                cancel();
+                resolve(value);
+              },
+              (error: unknown) => {
+                cancel();
+                reportStoreFailure(error);
+                resolve(undefined);
+              },
+            );
+        }),
+    );
     ticketCalls = result;
     return result;
   };
@@ -279,7 +327,7 @@ export function createMeshClientTransport(
       onMissed: () => {},
       onClose: (channel) => {
         opened.delete(channel);
-        slotFreed(channel);
+        channelClosed(channel);
         if (entries.get(fingerprint) === entry()) entries.delete(fingerprint);
       },
     }).then(
@@ -386,53 +434,61 @@ export function createMeshClientTransport(
     return opening;
   };
 
-  // Requests waiting for a stream slot on each channel; every stream that closes, and the channel closing, wakes them all to try again.
-  const waiting = new Map<MeshChannel, Set<() => void>>();
-  const slotFreed = (channel: MeshChannel) => {
-    const woken = waiting.get(channel);
-    if (woken === undefined) return;
+  // Requests waiting for a stream slot on each channel, first come first served. A closing stream wakes the first; one woken too early (its slot not yet free) goes back to the front.
+  const waiting = new Map<MeshChannel, Array<() => void>>();
+  const slotFreed = (channel: MeshChannel) => waiting.get(channel)?.shift()?.();
+  const channelClosed = (channel: MeshChannel) => {
+    const woken = waiting.get(channel) ?? [];
     waiting.delete(channel);
     for (const wake of woken) wake();
   };
-  /** Waits for a slot on `channel`; an abort leaves the queue at once, giving up its place, and rejects with the signal's reason. */
-  const slot = (channel: MeshChannel, signal: MeshQueueSignal): Promise<void> => {
-    if (signal.aborted) return Promise.reject(signal.reason);
-    const queue = waiting.get(channel) ?? new Set();
-    if (queue.size >= MESH_QUEUED_STREAMS_MAX) {
-      return Promise.reject(failed("queue_full", "Too many requests wait for this machine."));
-    }
-    waiting.set(channel, queue);
-    return new Promise((resolve, reject) => {
-      const wake = () => {
-        signal.removeEventListener("abort", abort);
-        resolve();
-      };
-      const abort = () => {
-        queue.delete(wake);
-        reject(signal.reason);
-      };
-      queue.add(wake);
-      signal.addEventListener("abort", abort);
-    });
-  };
 
-  /** Opens an `http` stream on `channel`, waiting for a slot while it is at its stream limit; `undefined` once the channel takes no more streams. */
+  /**
+   * Opens an `http` stream on `channel`, waiting in its queue while it is at its stream limit; `undefined` once the channel takes no more streams (closed, or out of stream ids). An abort leaves the queue at once, giving up the place, and rejects with the signal's reason; the one abort listener goes once the stream opens.
+   */
   const openStream = async (
     channel: MeshChannel,
     handlers: ReturnType<typeof meshByteStream>["handlers"],
     signal: MeshQueueSignal,
   ): Promise<number | undefined> => {
-    while (true) {
-      try {
-        return channel.open("http", EMPTY, handlers);
-      } catch (error) {
-        const refusal = refusalOf(error);
-        if (refusal === "channel_closed" || refusal === "stream_ids_exhausted") return undefined;
-        if (refusal !== "stream_limit") {
-          throw failed("closed", `The channel took no stream: ${String(error)}`);
+    let queued: (() => void) | undefined;
+    let leave: ((error: unknown) => void) | undefined;
+    const abort = () => leave?.(signal.reason);
+    try {
+      while (true) {
+        try {
+          return channel.open("http", EMPTY, handlers);
+        } catch (error) {
+          const refusal = refusalOf(error);
+          if (refusal === "channel_closed" || refusal === "stream_ids_exhausted") return undefined;
+          if (refusal !== "stream_limit") {
+            throw failed("closed", `The channel took no stream: ${String(error)}`);
+          }
         }
+        if (signal.aborted) throw signal.reason;
+        const queue = waiting.get(channel) ?? [];
+        const again = queued !== undefined;
+        if (!again) {
+          if (queue.length >= MESH_QUEUED_STREAMS_MAX) {
+            throw failed("queue_full", "Too many requests wait for this machine.");
+          }
+          signal.addEventListener("abort", abort);
+        }
+        waiting.set(channel, queue);
+        await new Promise<void>((resolve, reject) => {
+          const wake = () => resolve();
+          queued = wake;
+          leave = (error) => {
+            const index = queue.indexOf(wake);
+            if (index !== -1) queue.splice(index, 1);
+            reject(error);
+          };
+          if (again) queue.unshift(wake);
+          else queue.push(wake);
+        });
       }
-      await slot(channel, signal);
+    } finally {
+      if (queued !== undefined) signal.removeEventListener("abort", abort);
     }
   };
 
@@ -443,16 +499,20 @@ export function createMeshClientTransport(
     fingerprint: string,
     identity: MeshPinnedIdentity,
     signal: MeshQueueSignal,
-    run: (stream: ByteStream) => Promise<A>,
+    run: (stream: ByteStream, ended: () => boolean) => Promise<A>,
   ): Promise<A> => {
+    if (signal.aborted) throw signal.reason;
     for (let attempt = 0; ; attempt += 1) {
       const pooled = channelFor(fingerprint, identity);
-      const channel = await pooled;
+      // An abort rejects the request at once; the channel it waited for stays pooled for the next one.
+      const channel = await untilAborted(pooled, signal);
       const retire = () => {
         if (entries.get(fingerprint) === pooled) entries.delete(fingerprint);
       };
       let answered = false;
       let refused = false;
+      // The stream was reset or its channel closed: the request failed for the channel, not the protocol.
+      let reset = false;
       // A slot frees when the stream closes, which is whichever end comes last: this side's end or reset, or the peer's.
       const port: MeshStreamPort = {
         send: (streamId, data) => channel.send(streamId, data),
@@ -481,6 +541,7 @@ export function createMeshClientTransport(
         reset: (code: string) => {
           // A refusal before any answer means the responder never saw the request.
           refused = code === "refused" && !answered;
+          reset = true;
           stream.handlers.reset(code);
           slotFreed(channel);
         },
@@ -493,7 +554,7 @@ export function createMeshClientTransport(
       }
       stream.attach(streamId);
       try {
-        return await run(stream.stream);
+        return await run(stream.stream, () => reset || channel.closed);
       } catch (error) {
         if (!refused || attempt > 0) throw error;
         // The responder takes no new streams on that channel: the next attempt opens a fresh one.
@@ -568,14 +629,18 @@ export function createMeshClientTransport(
     upgradeUrl.protocol = "http:";
     // With frame parts on, the server sends no message over one part, so that is this socket's bound; without them the WebSocket client's own bound holds.
     const framed = target.url.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
-    const socket = await onStream(target.fingerprint, identity, socketOptions.signal, (stream) =>
+    const { signal } = socketOptions;
+    const socket = await onStream(target.fingerprint, identity, signal, (stream, ended) =>
       connectMeshWebSocket(stream, {
         url: upgradeUrl.href,
         random: options.crypto.randomBytes,
         protocols: socketOptions.protocols,
-        signal: socketOptions.signal,
+        signal,
         ...(framed ? { maxMessageBytes: SOCKET_FRAME_PART_BYTES } : {}),
       }).catch((error: unknown) => {
+        // The client reports every failed upgrade as a handshake failure; an abort, a reset stream or a closed channel is the same transient end a fetch gets.
+        if (signal.aborted) throw signal.reason;
+        if (ended()) throw failed("closed", `The socket's stream ended: ${String(error)}`);
         throw webSocketFailure(error);
       }),
     );

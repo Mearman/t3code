@@ -7,6 +7,7 @@ import { vi } from "vite-plus/test";
 
 import { isMeshTransportError, type MeshTransportFailure } from "./failure.ts";
 import {
+  countingSignal,
   fakeMeshNetwork,
   manualClock,
   type MeshMachine,
@@ -22,6 +23,7 @@ import {
   createMeshClientTransport,
   MESH_CHANNEL_OPEN_TIMEOUT_MS,
   MESH_QUEUED_STREAMS_MAX,
+  MESH_TICKET_STORE_TIMEOUT_MS,
   MESH_SOCKET_CLOSE_TIMEOUT_MS,
   type MeshClientTransportOptions,
   type MeshStoredTicket,
@@ -342,9 +344,15 @@ describe("mesh fetch", () => {
   it("cancels the open bound once the channel opens", async () => {
     const { machine, clock, transport } = setup();
     await transport.fetch(`${machine.origin}/`);
-    const [deadline] = clock.timers;
-    expect(deadline?.ms).toBe(MESH_CHANNEL_OPEN_TIMEOUT_MS);
+    // The first timer of the open bound's length is the deadline; the keepalive comes after it.
+    const deadline = clock.timers.find((timer) => timer.ms === MESH_CHANNEL_OPEN_TIMEOUT_MS);
     expect(deadline?.stopped).toBe(true);
+    expect(
+      clock.timers.filter((timer) => timer.ms === MESH_TICKET_STORE_TIMEOUT_MS),
+    ).not.toHaveLength(0);
+    expect(
+      clock.timers.every((timer) => timer.ms !== MESH_TICKET_STORE_TIMEOUT_MS || timer.stopped),
+    ).toBe(true);
   });
 
   it("dials a route without its default port", async () => {
@@ -538,7 +546,7 @@ describe("mesh channels", () => {
     await Promise.all(held);
   });
 
-  it("starts a queued request only when the client reads the server's close, as M30 orders it", async () => {
+  it("starts a queued request only once this side reads the server's close", async () => {
     const { machine, network, transport } = setup();
     const url = `${machine.origin.replace("http:", "ws:")}/ws`;
     const sockets = [];
@@ -828,6 +836,83 @@ describe("mesh tickets", () => {
     expect(storeFailures).toEqual([failure]);
   });
 
+  it("opens without a ticket when the store never answers, once the store bound passes", async () => {
+    const machine = meshMachine();
+    const { clock, network, storeFailures, transport } = setup({
+      machine,
+      store: (memory) => ({ ...memory, load: () => new Promise(() => {}) }),
+    });
+    const outcome = transport.fetch(`${machine.origin}/`);
+    await settle();
+    clock.fire(MESH_TICKET_STORE_TIMEOUT_MS);
+    expect((await outcome).status).toBe(200);
+    expect(network.sockets[0]?.protocols).toEqual(["t3-mesh"]);
+    expect(storeFailures).toHaveLength(1);
+  });
+
+  it("goes on after a save that never answers, once the store bound passes", async () => {
+    const machine = meshMachine();
+    const { clock, network, transport } = setup({
+      machine,
+      store: (memory) => ({ ...memory, save: () => new Promise(() => {}) }),
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-2");
+    network.served[0]?.notice("drain");
+    await settle();
+    const next = transport.fetch(`${machine.origin}/`);
+    await settle();
+    clock.fire(MESH_TICKET_STORE_TIMEOUT_MS);
+    expect((await next).status).toBe(200);
+  });
+
+  it("keeps working when the failure callback itself throws", async () => {
+    let loads = 0;
+    const machine = meshMachine();
+    const network = fakeMeshNetwork(() => ({ kind: "serve", machine }));
+    const clock = manualClock();
+    const memory = memoryTickets();
+    const thrown: Array<unknown> = [];
+    const transport = createMeshClientTransport({
+      webSocket: network.webSocket,
+      crypto: seededRandom().crypto,
+      nowSeconds: clock.nowSeconds,
+      every: clock.every,
+      tickets: {
+        ...memory.store,
+        load: async (fingerprint) => {
+          loads += 1;
+          if (loads === 1) throw new Error("load failed");
+          return memory.store.load(fingerprint);
+        },
+      },
+      onTicketStoreFailure: () => {
+        throw new Error("callback threw");
+      },
+      identities: () => ({
+        identityPublicKey: machine.identity.publicKey,
+        environmentId: machine.environmentId,
+        routes: [ROUTE],
+      }),
+    });
+    // The callback's throw surfaces in its own microtask, as an event listener's does; the test takes it in place of the runner.
+    const runner = process.listeners("uncaughtException");
+    process.removeAllListeners("uncaughtException");
+    process.on("uncaughtException", (error) => thrown.push(error));
+    try {
+      expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+      network.served[0]?.notice("drain");
+      await settle();
+      expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+      expect(loads).toBe(2);
+      await settle();
+      expect(thrown.map(String)).toEqual(["Error: callback threw"]);
+    } finally {
+      process.removeAllListeners("uncaughtException");
+      for (const listener of runner) process.on("uncaughtException", listener);
+    }
+  });
+
   it("reports a store that fails to save and keeps using it", async () => {
     let saves = 0;
     const { machine, network, storeFailures, tickets, transport } = setup({
@@ -1023,6 +1108,140 @@ describe("mesh initiator outcomes", () => {
     });
     expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("unreachable");
     expect(network.sockets).toHaveLength(2);
+  });
+});
+
+describe("mesh aborts", () => {
+  const DARK = "ws://192.0.2.60/c";
+
+  it("rejects a request aborted while its channel opens with the signal's reason, at once", async () => {
+    const { machine, transport } = setup({ routes: [DARK], behaviour: () => ({ kind: "dark" }) });
+    const controller = new AbortController();
+    const outcome = transport.fetch(`${machine.origin}/`, { signal: controller.signal });
+    await settle();
+    controller.abort(new Error("left while opening"));
+    await expect(outcome).rejects.toThrow("left while opening");
+  });
+
+  it("rejects a socket aborted while its channel opens with the signal's reason, at once", async () => {
+    const { machine, transport } = setup({ routes: [DARK], behaviour: () => ({ kind: "dark" }) });
+    const counted = countingSignal();
+    const outcome = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: counted.signal,
+    });
+    await settle();
+    counted.abort();
+    await expect(outcome).rejects.toBe(counted.signal.reason);
+    expect(counted.live()).toBe(0);
+  });
+
+  it("rejects a socket whose signal is already aborted and dials nothing", async () => {
+    const { machine, network, transport } = setup();
+    const counted = countingSignal();
+    counted.abort();
+    await expect(
+      transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+        protocols: [],
+        signal: counted.signal,
+      }),
+    ).rejects.toBe(counted.signal.reason);
+    expect(network.sockets).toHaveLength(0);
+  });
+
+  it("keeps the channel an aborted request was opening for the next request", async () => {
+    const { machine, network, transport } = setup();
+    const controller = new AbortController();
+    const aborted = transport.fetch(`${machine.origin}/`, { signal: controller.signal });
+    controller.abort(new Error("left"));
+    await expect(aborted).rejects.toThrow("left");
+    expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    expect(network.sockets).toHaveLength(1);
+  });
+
+  it("leaves no abort listener on a signal once its request is woken and done", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { machine, network, transport } = setup({
+      answer: async () => {
+        await held;
+        return { status: 200 };
+      },
+    });
+    const busy = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`),
+    );
+    while (network.heard.length < 32) await settle(1);
+    const counted = countingSignal();
+    const queued = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: counted.signal,
+    });
+    await settle();
+    release();
+    await Promise.all(busy);
+    const socket = await queued;
+    expect(counted.live()).toBe(0);
+    await socket.close();
+  });
+
+  it("wakes one queued request per freed slot", async () => {
+    const releases = new Map<string, () => void>();
+    const { machine, network, transport } = setup({
+      answer: ({ head }) =>
+        new Promise((resolve) => releases.set(head.target, () => resolve({ status: 200 }))),
+    });
+    const busy = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`),
+    );
+    while (network.heard.length < 32) await settle(1);
+    const signals = Array.from({ length: 50 }, () => countingSignal());
+    const queued = signals.map((counted, index) =>
+      transport
+        .connectWebSocket(`${machine.origin.replace("http:", "ws:")}/q${index}`, {
+          protocols: [],
+          signal: counted.signal,
+        })
+        .catch(() => undefined),
+    );
+    await settle();
+    const before = signals.map((counted) => counted.counts.added);
+    releases.get("/0")?.();
+    await busy[0];
+    await settle(200);
+    // One woken request takes the slot and starts its handshake; no other waiter queues again.
+    const changed = signals.filter((counted, index) => counted.counts.added !== before[index]);
+    expect(changed).toHaveLength(1);
+    expect(network.heard.filter((exchange) => exchange.head.target.startsWith("/q"))).toHaveLength(
+      1,
+    );
+    transport.close();
+    await Promise.allSettled([...busy, ...queued]);
+  });
+});
+
+describe("mesh socket failures", () => {
+  it("gives a socket whose every stream is refused the transient kind a fetch gets", async () => {
+    const { machine, transport } = setup({ served: { refuseStreams: true } });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("closed");
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: new AbortController().signal,
+    });
+    expect(await failureOf(socket)).toBe("closed");
+  });
+
+  it("gives a socket whose channel closes during the upgrade a transient kind", async () => {
+    const { machine, network, transport } = setup();
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/held`, {
+      protocols: [],
+      signal: new AbortController().signal,
+    });
+    while (network.heard.length < 1) await settle(1);
+    network.served[0]?.channel.close();
+    expect(await failureOf(socket)).toBe("closed");
   });
 });
 
