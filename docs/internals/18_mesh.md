@@ -43,17 +43,15 @@ so a signature for one never verifies as another.
   scope zero for IPv6, and macOS matches the group on a null interface for IPv4). After any leave
   every membership still wanted is rejoined, a join the interface already holds counts as joined,
   and a missing one is retried at the next poll. On Windows the scope is the interface index,
-  because libuv reads a name as scope zero. The Windows CI job (a GitHub-hosted runner, in the
-  `Check` gate) runs the transport, discovery, endpoint and `startupAccess` tests and recorded what
-  Windows reports: only the loopback pseudo-interface has an all-zero hardware address, tunnel
-  adapters such as 6to4, IP-HTTPS and Teredo are absent from `os.networkInterfaces()`, so the
-  no-hardware-address rule filters nothing beyond loopback there, and on each link-local adapter a
-  socket joined `ff02::5433`, set it as the multicast interface, sent to it, heard its own datagram
-  and left it, with the scope spelt as name, index or absent and with the group spelt with an index,
-  while a second leave of the same membership fails with `EADDRNOTAVAIL`. That probe was one socket
-  talking to itself on virtual adapters, so delivery between two hosts, physical adapters, and
-  third-party VPN adapters that carry a hardware address have not been exercised on Windows
-  (Mearman/t3code#63, #92, #93).
+  because libuv reads a name as scope zero. A one-off probe on a GitHub-hosted Windows runner
+  (Mearman/t3code#63 holds the record) showed that only the loopback pseudo-interface reports an
+  all-zero hardware address, that tunnel adapters such as 6to4, IP-HTTPS and Teredo are absent from
+  `os.networkInterfaces()`, so the no-hardware-address rule filters nothing beyond loopback there,
+  and that on each link-local adapter a socket joined `ff02::5433`, sent to it, heard its own
+  datagram and left it, with the scope spelt as name, index or absent, while a second leave of the
+  same membership fails with `EADDRNOTAVAIL`. That was one socket talking to itself on virtual
+  adapters, so delivery between two hosts, physical adapters, and third-party VPN adapters that
+  carry a hardware address have not been exercised on Windows (#92, #93).
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
@@ -110,12 +108,16 @@ so a signature for one never verifies as another.
   `::` only when a real, non-tunnel interface holds a stable unique-local address when it starts,
   and `0.0.0.0` otherwise, because a `::` listener completes TCP handshakes with any routable IPv6
   peer before the gate closes them. On Linux a unique-local address still in duplicate-address
-  detection is given a bounded time to settle first, and the decision and its reason are logged. A
-  unique-local address that arrives after the choice needs a service restart. The connection string
-  and the pairing address come from the bind host: an IPv6 address is named only when the listener
-  is `::`, and it is a stable unique-local address of an eligible interface. The service's local
-  origin stays `http://127.0.0.1`, which a `::` listener also takes; an explicit `::` bind uses
-  `http://[::1]`.
+  detection (not one that failed it, which keeps the tentative flag) is given a bounded time to
+  settle first, and the decision and its reason are logged. A unique-local address that arrives
+  after the choice needs a service restart. The connection string and the pairing address come from
+  the bind host: an IPv6 address is named only when the listener is `::`, and it is a stable
+  unique-local address of an eligible interface. The service's local origin stays
+  `http://127.0.0.1`, which a `::` listener also takes; an explicit `::` bind uses `http://[::1]`.
+  Commands that bind nothing, such as the CLI auth commands, make no listener choice. A link-local
+  address names no network without a zone and a URL cannot carry one, so an explicit bind to one is
+  named without its zone, and a wildcard bind (any spelling of the unspecified address) is never
+  named by a link-local address.
 
 ## Trust
 
