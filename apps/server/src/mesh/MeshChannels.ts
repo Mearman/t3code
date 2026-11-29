@@ -516,13 +516,12 @@ const makeMeshChannels = (options: {
   };
 
   /**
-   * Measures the open channel's route with one ordinary request inside it, costing no handshake and
+   * Checks the open channel's route with one ordinary request inside it, costing no handshake and
    * no slot at the machine. A channel whose route went dark answers nothing, which counts as
-   * failed.
+   * failed; an answer only says the route works, since it is not priced like a handshake.
    */
   const measureOpen = async (machine: Machine, current: NonNullable<Machine["current"]>) => {
     const origin = meshOriginFor(machine.fingerprint);
-    const startedAt = performance.now();
     try {
       const response = await send(
         current.channel,
@@ -533,7 +532,9 @@ const makeMeshChannels = (options: {
         () => {},
       );
       await response.arrayBuffer();
-      machine.router.succeeded(current.key, performance.now() - startedAt, options.nowMillis());
+      // A request's round trip includes the machine answering it, so it is not compared with the
+      // handshakes that price every other route: it only says the route still works.
+      machine.router.alive(current.key, options.nowMillis());
     } catch {
       if (!drained.has(current.channel)) machine.router.failed(current.key, options.nowMillis());
     }
@@ -598,7 +599,10 @@ const makeMeshChannels = (options: {
     }
     refresh(machine);
     const current = machine.current;
-    const free = new Set(current === undefined ? [] : [current.key]);
+    // An open channel's route is checked inside it for free, unless its round trip predates a
+    // network change: then it is measured by a handshake, as every route it is compared with is.
+    const fresh = current !== undefined && !machine.router.isStale(current.key);
+    const free = new Set(fresh ? [current.key] : []);
     const due = machine.router.dueProbes(options.nowMillis(), free);
     const open =
       current !== undefined && free.has(current.key) && due.some((r) => r.key === current.key);
@@ -606,7 +610,7 @@ const makeMeshChannels = (options: {
     // open channel is measured alongside, since that takes no slot.
     const handshakes = (async () => {
       for (const route of due) {
-        if (route.key === current?.key) continue;
+        if (free.has(route.key)) continue;
         const channel = await measure(machine, route, false).catch(() => undefined);
         if (channel === undefined) continue;
         // Only a channel in use is moved; one the machine closed, at its lifetime or idle limit,

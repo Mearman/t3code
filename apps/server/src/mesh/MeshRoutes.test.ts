@@ -258,6 +258,52 @@ it.effect("spends the handshake budget on the other routes, not on the open chan
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("stays on a route whose open channel answers slowly while its handshakes are quick", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const live = yield* tapTo(b.url);
+      const other = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url, other.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // A request inside the open channel now takes far longer than any handshake, as on a busy
+      // machine; both routes cost the same to reach, so nothing should move.
+      live.slowOpen(60);
+      const rounds = 4 * Math.ceil(MESH_ROUTE_SWITCH_DWELL_MS / MESH_ROUTE_PROBE_INTERVAL_MS);
+      for (let round = 0; round < rounds; round++) {
+        yield* nextRound(a);
+        expect(yield* askThrough(a, identity)).toBe(200);
+      }
+      expect(live.connections()).toBe(1);
+      // And it is still the route requests ride.
+      const before = bytesSent(live);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(bytesSent(live)).toBeGreaterThan(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("measures the open channel's route by a handshake after a network change", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const live = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      yield* a.channels.networkChanged;
+      // One handshake re-prices the route; the channel it opened is closed, and requests keep
+      // riding the one already open.
+      expect(live.connections()).toBe(2);
+      const before = bytesSent(live);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(live.connections()).toBe(2);
+      expect(bytesSent(live)).toBeGreaterThan(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("does not count a slow but working open channel down", () =>
   Effect.scoped(
     Effect.gen(function* () {
