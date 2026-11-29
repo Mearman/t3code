@@ -170,9 +170,8 @@ function routeFailure(
 const refusalOf = (error: unknown): unknown =>
   typeof error === "object" && error !== null && "reason" in error ? error.reason : undefined;
 
-/** Rejects with the signal's reason once it aborts, and leaves no listener behind once `work` settles. */
+/** Rejects with the signal's reason once it aborts, and leaves no listener behind once `work` settles. The caller has checked that the signal has not aborted yet. */
 function untilAborted<A>(work: Promise<A>, signal: MeshQueueSignal): Promise<A> {
-  if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<A>((resolve, reject) => {
     const abort = () => {
       signal.removeEventListener("abort", abort);
@@ -501,8 +500,9 @@ export function createMeshClientTransport(
     signal: MeshQueueSignal,
     run: (stream: ByteStream, ended: () => boolean) => Promise<A>,
   ): Promise<A> => {
-    if (signal.aborted) throw signal.reason;
     for (let attempt = 0; ; attempt += 1) {
+      // Before every attempt: an aborted request dials nothing, and a retry follows an await the abort may have come in.
+      if (signal.aborted) throw signal.reason;
       const pooled = channelFor(fingerprint, identity);
       // An abort rejects the request at once; the channel it waited for stays pooled for the next one.
       const channel = await untilAborted(pooled, signal);
