@@ -10,7 +10,7 @@ import {
   meshRecord,
 } from "@t3tools/shared/mesh/channel";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
-import { MESH_KEEPALIVE_PAYLOAD_BYTES } from "@t3tools/shared/mesh/mux";
+import { MESH_KEEPALIVE_PAYLOAD_BYTES, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
 import { describe, expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -135,12 +135,14 @@ describe("the handshake", () => {
     live(
       Effect.gen(function* () {
         const b = yield* machine({
-          limits: { anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1 } },
+          limits: {
+            anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1, admissionBurst: 1 },
+          },
         });
         for (let index = 0; index < 3; index += 1) {
           expect((yield* probe(b, { protocols })).status).toBe(400);
         }
-        // None of them held the one slot.
+        // None of them held the one slot or spent the one admission.
         expect((yield* openWs(b)).channel).toBeDefined();
       }),
     ),
@@ -194,6 +196,12 @@ describe("frames", () => {
     {
       name: "a text message",
       frames: [clientFrame(0x80 | OPCODE.text, Buffer.from("hello"))],
+      code: 1003,
+    },
+    {
+      // Every text message is refused alike, never judged as UTF-8 first.
+      name: "a text message that is not UTF-8",
+      frames: [clientFrame(0x80 | OPCODE.text, Uint8Array.of(0xff, 0xfe))],
       code: 1003,
     },
     {
@@ -374,7 +382,8 @@ describe("message boundaries", () => {
         channel.ping(new Uint8Array(MESH_KEEPALIVE_PAYLOAD_BYTES).fill(9));
         yield* Effect.promise(() => raw.receivedAtLeast(before + 1));
         expect(channel.closed).toBe(false);
-        const body = "x".repeat(MESH_MAX_RECORD_BYTES * 2);
+        // Past the stream window, so records keep arriving after the socket pauses for a whole-record message.
+        const body = "x".repeat(MESH_STREAM_WINDOW_BYTES * 2);
         const answer = yield* requestOver(
           channel,
           `POST /test/echo HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
