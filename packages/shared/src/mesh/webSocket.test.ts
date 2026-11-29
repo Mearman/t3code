@@ -414,7 +414,7 @@ describe("what a server can make the frame reader hold", () => {
     expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(1024 * 1024);
   });
 
-  it("copies a fragmented message's payload under three times, into the message", () => {
+  it("copies a fragmented message's payload in once, plus under once more across its growth", () => {
     const part = new Uint8Array(10_000).fill(5);
     const input = joined(
       serverFrame({ opcode: 2, fin: false, payload: part }),
@@ -429,8 +429,8 @@ describe("what a server can make the frame reader hold", () => {
       const copied =
         set.mock.calls.reduce((total, [source]) => total + lengthOf(source), 0) +
         slice.mock.results.reduce((total, result) => total + lengthOf(result.value), 0);
-      // In once as each piece arrives, and under twice more across the buffer's doublings.
-      expect(copied).toBeLessThan(3 * 3 * part.length);
+      // In once as each piece arrives; the doublings copy what came before, which sums to under the payload; the frame headers add a few bytes each.
+      expect(copied).toBeLessThan(2 * 3 * part.length);
     } finally {
       set.mockRestore();
       slice.mockRestore();
@@ -515,6 +515,7 @@ describe("how much the frame reader holds for a message", () => {
       const reader = createWebSocketFrameReader({ role: "client" });
       const total = 64 * 1024;
       const set = vi.spyOn(Uint8Array.prototype, "set");
+      const slice = vi.spyOn(Uint8Array.prototype, "slice");
       try {
         if (fragmented) {
           reader.push(Uint8Array.of(0x02, 1, 0));
@@ -525,12 +526,15 @@ describe("how much the frame reader holds for a message", () => {
           reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0));
           for (let index = 0; index < total; index += 1) reader.push(Uint8Array.of(index & 0xff));
         }
-        const copied = set.mock.calls.reduce((sum, [source]) => sum + lengthOf(source), 0);
-        // The header bytes go through `set` too, two to ten per frame.
+        const copied =
+          set.mock.calls.reduce((sum, [source]) => sum + lengthOf(source), 0) +
+          slice.mock.results.reduce((sum, result) => sum + lengthOf(result.value), 0);
+        // The header bytes go through `set` too, two to ten per frame; the payload goes in once, and the doublings copy what came before, which sums to under the payload.
         const headers = fragmented ? 2 * total : 10;
-        expect(copied - headers).toBeLessThan(3 * total);
+        expect(copied - headers).toBeLessThan(2 * total);
       } finally {
         set.mockRestore();
+        slice.mockRestore();
       }
     },
   );
