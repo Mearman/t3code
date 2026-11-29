@@ -380,14 +380,6 @@ function openSocket(
       if (reasonBytes.length > WEBSOCKET_MAX_CLOSE_REASON_BYTES) {
         throw invalidInput("A close reason is at most 123 bytes.");
       }
-      if (!closeSent && closed === undefined && failure === undefined) {
-        const sent = sending(() =>
-          frames([{ opcode: "close", payload: closePayload(code, reasonBytes), fin: true }]),
-        );
-        // Set before the write settles, so no message is sent after the close.
-        closeSent = true;
-        await sent;
-      }
       const { signal } = closeOptions;
       let abandon: () => void = () => {};
       const abandoned = new Promise<MeshWebSocketClose>((resolve) => {
@@ -399,15 +391,26 @@ function openSocket(
           );
         };
       });
+      // Listening before the close frame is written, so an abort at any point after the call counts.
       if (signal?.aborted === true) abandon();
       signal?.addEventListener("abort", abandon);
-      const answered = (async () => {
-        while (true) {
-          const event = await next();
-          if (event.type === "close") return event;
-        }
-      })();
       try {
+        if (!closeSent && closed === undefined && failure === undefined) {
+          const sent = sending(() =>
+            frames([{ opcode: "close", payload: closePayload(code, reasonBytes), fin: true }]),
+          );
+          // Set before the write settles, so no message is sent after the close.
+          closeSent = true;
+          // An abort while the frame waits for credit ends the close there.
+          const gaveUp = await Promise.race([sent.then(() => undefined), abandoned]);
+          if (gaveUp !== undefined) return gaveUp;
+        }
+        const answered = (async () => {
+          while (true) {
+            const event = await next();
+            if (event.type === "close") return event;
+          }
+        })();
         return await Promise.race([answered, abandoned]);
       } finally {
         signal?.removeEventListener("abort", abandon);
