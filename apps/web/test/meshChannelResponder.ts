@@ -37,6 +37,8 @@ export interface MeshResponderOptions {
   readonly textFirst?: boolean;
   /** Sends a binary message one byte over one whole record first, which the initiator must refuse. */
   readonly oversizedFirst?: boolean;
+  /** Answers each `http` stream's request, once its head has arrived, with a 200 whose body names the request's target and host, then ends it. */
+  readonly http?: boolean;
 }
 
 /** A frame the tests' page never sends, written by a raw client to check the responder refuses it. */
@@ -201,7 +203,7 @@ function acceptWebSocket(
 }
 
 /**
- * Serves the mesh channel's records inside a standard WebSocket (subprotocol `t3-mesh`) with the shared responder code, and echoes each `http` stream's bytes back reversed, then ends it.
+ * Serves the mesh channel's records inside a standard WebSocket (subprotocol `t3-mesh`) with the shared responder code, and echoes each `http` stream's bytes back reversed, then ends it; with `http`, answers each stream's request instead.
  */
 export async function startMeshResponder(
   options: MeshResponderOptions = {},
@@ -258,12 +260,31 @@ export async function startMeshResponder(
             accept: (streamId, kind) => {
               if (kind !== "http") return undefined;
               const received: Array<Uint8Array> = [];
+              let answered = false;
               return {
                 data: (bytes) => {
                   received.push(bytes);
                   live.consume(streamId, bytes.length);
+                  const head = Buffer.concat(received).toString("latin1");
+                  if (options.http !== true || answered || !head.includes("\r\n\r\n")) return;
+                  answered = true;
+                  const target = /^[A-Z]+ (\S+) HTTP\/1\.1\r\n/u.exec(head)?.[1];
+                  const host = /^host: ([^\r]*)\r$/imu.exec(head)?.[1];
+                  if (target === undefined || host === undefined) {
+                    throw new Error(`Not an HTTP/1.1 request head: ${JSON.stringify(head)}`);
+                  }
+                  const body = Buffer.from(`${target} ${host}`);
+                  live.send(
+                    streamId,
+                    Buffer.concat([
+                      Buffer.from(`HTTP/1.1 200 OK\r\ncontent-length: ${body.length}\r\n\r\n`),
+                      body,
+                    ]),
+                  );
+                  live.end(streamId);
                 },
                 end: () => {
+                  if (options.http === true) return;
                   live.send(streamId, Buffer.concat(received).reverse());
                   live.end(streamId);
                 },

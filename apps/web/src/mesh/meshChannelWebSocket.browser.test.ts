@@ -15,6 +15,10 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { commands } from "vite-plus/test/browser";
+import { routeMeshFetch } from "@t3tools/client-runtime/mesh/origins";
+import { createMeshClientTransport } from "@t3tools/client-runtime/mesh/transport";
+import { meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
+import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 
 import type {
   MeshResponderAddress,
@@ -211,6 +215,61 @@ describe("the mesh channel inside a browser WebSocket", () => {
       expect(await commands.probeMeshResponder(id, probe)).toBe(code);
     } finally {
       await commands.stopMeshResponder(id);
+    }
+  });
+});
+
+describe("the client mesh transport in a browser", () => {
+  // The platform's own WebSocket, Web Crypto's random source and the browser's timers: a request for the mesh origin reaches the pinned machine through a channel and never the platform's fetch.
+  it("carries a fetch for the mesh origin through a channel to the pinned identity", async () => {
+    const address = await commands.startMeshResponder({ http: true });
+    const identityPublicKey = Result.getOrThrow(Base64Url.decode(address.identityKey));
+    const fingerprint = meshIdentityFingerprint(identityPublicKey)
+      .replaceAll("-", "")
+      .toLowerCase();
+    const transport = createMeshClientTransport({
+      webSocket: (url, protocols) => {
+        // The transport offers subprotocols only; a client-options object is a Node constructor's.
+        if (protocols !== undefined && typeof protocols !== "string" && !Array.isArray(protocols)) {
+          throw new TypeError("The browser WebSocket takes subprotocols only.");
+        }
+        return new WebSocket(url, protocols);
+      },
+      crypto: nobleMeshCrypto((length) => crypto.getRandomValues(new Uint8Array(length))),
+      nowSeconds: () => address.nowSeconds,
+      every: (ms, tick) => {
+        const timer = setInterval(tick, ms);
+        return () => clearInterval(timer);
+      },
+      tickets: {
+        load: async () => undefined,
+        save: async () => {},
+        forget: async () => {},
+      },
+      onTicketStoreFailure: (error) => {
+        throw error;
+      },
+      identities: (named) =>
+        named === fingerprint
+          ? {
+              identityPublicKey,
+              environmentId: EnvironmentId.make(address.environmentId),
+              routes: [address.url],
+            }
+          : undefined,
+    });
+    const platform = vi.fn<typeof fetch>(async () => {
+      throw new Error("the platform's fetch saw a mesh origin");
+    });
+    const routed = routeMeshFetch(platform, async () => transport);
+    try {
+      const response = await routed(`${meshOriginFor(fingerprint)}/api/hello?x=1`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(`/api/hello?x=1 ${fingerprint}.t3-mesh.invalid`);
+      expect(platform).not.toHaveBeenCalled();
+    } finally {
+      transport.close();
+      await commands.stopMeshResponder(address.id);
     }
   });
 });
