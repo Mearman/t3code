@@ -20,6 +20,7 @@ import {
 import {
   createMeshClientTransport,
   MESH_CHANNEL_OPEN_TIMEOUT_MS,
+  MESH_SOCKET_CLOSE_TIMEOUT_MS,
   type MeshClientTransportOptions,
 } from "./transport.ts";
 
@@ -456,6 +457,22 @@ describe("mesh sockets", () => {
     const close = await socket.close(1000);
     expect(close.code).toBe(1000);
     expect(network.heard[0]?.head.target).toBe("/ws");
+  });
+
+  it("gives up a close the server never answers at the close bound", async () => {
+    const { machine, clock, transport } = setup();
+    const socket = await transport.connectWebSocket(
+      `${machine.origin.replace("http:", "ws:")}/ws`,
+      {
+        protocols: [],
+        signal: new AbortController().signal,
+      },
+    );
+    await socket.send("mute");
+    const closing = socket.close(1000);
+    await settle();
+    clock.fire(MESH_SOCKET_CLOSE_TIMEOUT_MS);
+    expect(await closing).toMatchObject({ code: 1006, clean: false });
   });
 
   it("bounds messages at one frame part when frame parts are on", async () => {

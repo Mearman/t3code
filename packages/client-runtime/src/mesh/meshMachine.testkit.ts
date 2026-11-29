@@ -217,7 +217,7 @@ async function serveStream(
   await stream.end().catch(() => {});
 }
 
-/** Echoes text and binary messages; a text message `big:<n>` is answered with `n` bytes of text. */
+/** Echoes text and binary messages; a text message `big:<n>` is answered with `n` bytes of text, and `mute` stops the server reading, so it never answers a close. */
 async function echoWebSocket(stream: ByteStream, head: HttpRequestHead, first: Uint8Array) {
   const key = httpHeaderValues(head.headers, "sec-websocket-key")[0] ?? "";
   const offered = httpHeaderValues(head.headers, "sec-websocket-protocol")
@@ -240,6 +240,7 @@ async function echoWebSocket(stream: ByteStream, head: HttpRequestHead, first: U
   let chunk: Uint8Array | undefined = first;
   while (true) {
     for (const event of chunk === undefined ? [] : reader.push(chunk)) {
+      if (event.type === "text" && event.data === "mute") return;
       if (event.type === "text") {
         const big = /^big:(\d+)$/u.exec(event.data);
         const payload =
