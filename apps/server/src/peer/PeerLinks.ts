@@ -261,6 +261,7 @@ const peerOrigin = (url: string) => {
   if (
     parsed.protocol === "http:" &&
     !isLocalLoopbackHost(parsed.hostname) &&
+    // Kept while machines that are never heard cannot link through the channel (issue 89).
     !isTailnetHost(parsed.hostname)
   ) {
     return Effect.fail(
