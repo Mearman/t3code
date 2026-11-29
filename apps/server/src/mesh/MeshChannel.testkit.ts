@@ -336,6 +336,11 @@ export interface Tap {
   /** Replies from the machine are held until `release`, so a request stays in flight. */
   readonly hold: () => void;
   readonly release: () => void;
+  /**
+   * Connections open now carry each chunk `ms` late from here on, and new ones do not: a machine
+   * slow to answer requests on its open channel while a fresh handshake is quick.
+   */
+  readonly slowOpen: (ms: number) => void;
   /** Resolves when the dark tap next swallows bytes the initiator sent. */
   readonly swallowed: () => Promise<void>;
   /** Resolves when a held reply next arrives from the machine. */
@@ -371,10 +376,12 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
           const waiting: Array<() => void> = [];
           const holdWaiting: Array<() => void> = [];
           const closing: Array<() => void> = [];
-          const later = (act: () => void) => {
-            if (options.delayMs === undefined) return act();
+          const slowed: Array<{ delayMs: number }> = [];
+          const later = (lag: { delayMs: number }, act: () => void) => {
+            const delayMs = (options.delayMs ?? 0) + lag.delayMs;
+            if (delayMs === 0) return act();
             // @effect-diagnostics-next-line globalTimers:off - a slower path takes real time.
-            NodeTimers.setTimeout(act, options.delayMs);
+            NodeTimers.setTimeout(act, delayMs);
           };
           const server = NodeNet.createServer((client) => {
             connections += 1;
@@ -387,6 +394,8 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               return;
             }
             if (dark) return client.destroy();
+            const lag = { delayMs: 0 };
+            slowed.push(lag);
             const upstream = NodeNet.connect(Number(target.port), target.hostname);
             for (const socket of [client, upstream]) {
               sockets.add(socket);
@@ -401,12 +410,12 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
             client.on("data", (chunk: Buffer) => {
               if (dark) return void waiting.splice(0).forEach((wake) => wake());
               sent.push(chunk);
-              later(() => upstream.write(chunk));
+              later(lag, () => upstream.write(chunk));
             });
             upstream.on("data", (chunk: Buffer) => {
               if (dark) return;
               received.push(chunk);
-              const deliver = () => later(() => client.write(chunk));
+              const deliver = () => later(lag, () => client.write(chunk));
               if (!holding) return deliver();
               heldReplies.push(deliver);
               for (const wake of holdWaiting.splice(0)) wake();
@@ -437,6 +446,9 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               release: () => {
                 holding = false;
                 for (const deliver of heldReplies.splice(0)) deliver();
+              },
+              slowOpen: (ms) => {
+                for (const lag of slowed) lag.delayMs = ms;
               },
               swallowed: () => new Promise((wake) => waiting.push(wake)),
               held: () => new Promise((wake) => holdWaiting.push(wake)),
