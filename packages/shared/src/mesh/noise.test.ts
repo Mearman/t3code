@@ -12,7 +12,11 @@ import {
   NOISE_MAX_MESSAGE_BYTES,
   NOISE_MAX_PLAINTEXT_BYTES,
 } from "./noise.ts";
-import { createNkInitiatorCore, createNkResponderCore } from "./noiseCore.ts";
+import {
+  createNkInitiatorCore,
+  createNkResponderCore,
+  noiseKeyPairFromPrivateKey,
+} from "./noiseCore.ts";
 
 const hex = (text: string) => Result.getOrThrow(Hex.decode(text));
 
@@ -82,7 +86,7 @@ const VECTORS = [
 function handshake() {
   const responderStatic = generateNoiseKeyPair();
   const initiator = createNkInitiator({ responderStaticPublicKey: responderStatic.publicKey });
-  const responder = createNkResponder({ staticPrivateKey: responderStatic.privateKey });
+  const responder = createNkResponder({ staticKey: responderStatic });
   responder.readFirst(initiator.writeFirst());
   const second = responder.writeSecond();
   const first = initiator.readSecond(second.message);
@@ -94,7 +98,7 @@ function handshakeSides() {
   return {
     responderStatic,
     initiator: createNkInitiator({ responderStaticPublicKey: responderStatic.publicKey }),
-    responder: createNkResponder({ staticPrivateKey: responderStatic.privateKey }),
+    responder: createNkResponder({ staticKey: responderStatic }),
   };
 }
 
@@ -110,7 +114,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
     });
     const responder = createNkResponderCore({
       prologue: hex(vector.prologue),
-      staticPrivateKey: hex(vector.responderStatic),
+      staticKey: noiseKeyPairFromPrivateKey(hex(vector.responderStatic)),
       ephemeralPrivateKey: hex(vector.responderEphemeral),
     });
     const [[payload0, message0], [payload1, message1], ...transportMessages] = vector.messages;
@@ -151,7 +155,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
     const initiator = createNkInitiator({
       responderStaticPublicKey: generateNoiseKeyPair().publicKey,
     });
-    const responder = createNkResponder({ staticPrivateKey: responderStatic.privateKey });
+    const responder = createNkResponder({ staticKey: responderStatic });
     expect(failureOf(() => responder.readFirst(initiator.writeFirst()))).toEqual({
       reason: "decrypt_failed",
       fatal: true,
@@ -165,7 +169,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
       responderStaticPublicKey: responderStatic.publicKey,
       ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
     });
-    const responder = createNkResponder({ staticPrivateKey: responderStatic.privateKey });
+    const responder = createNkResponder({ staticKey: responderStatic });
     expect(reasonOf(() => responder.readFirst(unversioned.writeFirst(new Uint8Array(0))))).toBe(
       "decrypt_failed",
     );
@@ -173,7 +177,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
 
   it("refuses a first message that carries a payload", () => {
     const responderStatic = generateNoiseKeyPair();
-    const responder = createNkResponder({ staticPrivateKey: responderStatic.privateKey });
+    const responder = createNkResponder({ staticKey: responderStatic });
     const withPayload = createNkInitiatorCore({
       prologue: new TextEncoder().encode("t3code-mesh/v1"),
       responderStaticPublicKey: responderStatic.publicKey,
@@ -261,9 +265,13 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
       "a short responder key",
       () => createNkInitiator({ responderStaticPublicKey: new Uint8Array(31) }),
     ],
+    ["a short static private key", () => noiseKeyPairFromPrivateKey(new Uint8Array(31))],
     [
-      "a short static private key",
-      () => createNkResponder({ staticPrivateKey: new Uint8Array(31) }),
+      "a short static public key",
+      () =>
+        createNkResponder({
+          staticKey: { privateKey: new Uint8Array(32).fill(1), publicKey: new Uint8Array(31) },
+        }),
     ],
     [
       "a small-order responder key",

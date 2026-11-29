@@ -84,9 +84,7 @@ function decodeMeshFrame(bytes: Uint8Array): MeshFrame {
     if (body.length !== MESH_KEEPALIVE_PAYLOAD_BYTES) {
       throw malformed("A keepalive carries an 8-byte payload.");
     }
-    return type === "ping"
-      ? { type, streamId: 0, data: body.slice() }
-      : { type, streamId: 0, data: body.slice() };
+    return { type, streamId: 0, data: body.slice() };
   }
   if (streamId === 0) throw malformed("Stream 0 is reserved.");
   switch (type) {

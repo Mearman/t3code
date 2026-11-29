@@ -6,6 +6,7 @@ import { NodeHttpServer } from "@effect/platform-node";
 import {
   acceptMeshInitiator,
   createMeshChannel,
+  MESH_SUPPORTED_FEATURES,
   type MeshChannel,
   meshRecord,
   startMeshInitiator,
@@ -280,12 +281,14 @@ const channelPair = (server: NodeHttp.Server) =>
     });
     if (!started.ok) return yield* Effect.die(started.reason);
     const accepted = acceptMeshInitiator({
-      staticPrivateKey: key.staticPrivateKey,
+      staticKey: key.staticKey,
       first: started.first.slice(2),
+      features: MESH_SUPPORTED_FEATURES,
     });
     let initiator: MeshChannel | undefined;
     const responder: MeshChannel = createMeshChannel({
       transport: accepted.transport,
+      features: accepted.features,
       role: "responder",
       write: (record) => queueMicrotask(() => initiator?.receive(record.slice(2))),
       accept: (streamId) => {
@@ -296,8 +299,10 @@ const channelPair = (server: NodeHttp.Server) =>
       },
       onClose: () => {},
     });
+    const handshake = started.finish(accepted.reply.slice(2));
     initiator = createMeshChannel({
-      transport: started.finish(accepted.reply.slice(2)),
+      transport: handshake.transport,
+      features: handshake.features,
       role: "initiator",
       write: (record) => queueMicrotask(() => responder.receive(record.slice(2))),
       onClose: () => {},

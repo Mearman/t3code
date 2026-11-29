@@ -23,7 +23,17 @@ export interface NoiseKeyPair {
 const invalidInput = (detail: string) => new MeshProtocolError({ reason: "invalid_input", detail });
 
 export function generateNoiseKeyPair(): NoiseKeyPair {
-  return localKeyPair(x25519.utils.randomPrivateKey());
+  return localKeyPair(randomNoisePrivateKey());
+}
+
+/** A fresh X25519 private key, whose public half the handshake derives once, when it needs it. */
+export function randomNoisePrivateKey(): Uint8Array {
+  return x25519.utils.randomPrivateKey();
+}
+
+/** The key pair for a stored X25519 private key, as for driving the core with fixed keys. */
+export function noiseKeyPairFromPrivateKey(privateKey: Uint8Array): NoiseKeyPair {
+  return localKeyPair(privateKey);
 }
 
 function localKeyPair(privateKey: Uint8Array): NoiseKeyPair {
@@ -235,9 +245,12 @@ export function createNkInitiatorCore(
 
 /** The responder half of `createNkInitiatorCore`, with the same contract. */
 export function createNkResponderCore(
-  options: CoreOptions & { readonly staticPrivateKey: Uint8Array },
+  // The pair, not its private half, so a responder derives its static public key once, not per
+  // handshake: the handshake then costs it three X25519 operations.
+  options: CoreOptions & { readonly staticKey: NoiseKeyPair },
 ) {
-  const localStatic = localKeyPair(options.staticPrivateKey);
+  const localStatic = options.staticKey;
+  checkLocalPublicKey(localStatic.publicKey);
   const e = localKeyPair(options.ephemeralPrivateKey);
   const state = new SymmetricState(options.prologue);
   state.mixHash(localStatic.publicKey);

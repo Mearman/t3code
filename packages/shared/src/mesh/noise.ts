@@ -2,8 +2,9 @@ import { MeshProtocolError } from "./errors.ts";
 import {
   createNkInitiatorCore,
   createNkResponderCore,
-  generateNoiseKeyPair,
+  type NoiseKeyPair,
   type NoiseTransport,
+  randomNoisePrivateKey,
 } from "./noiseCore.ts";
 
 export {
@@ -38,7 +39,7 @@ export function createNkInitiator(options: {
   const core = createNkInitiatorCore({
     prologue: MESH_NOISE_PROLOGUE,
     responderStaticPublicKey: options.responderStaticPublicKey,
-    ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+    ephemeralPrivateKey: randomNoisePrivateKey(),
   });
   return { writeFirst: () => core.writeFirst(EMPTY), readSecond: core.readSecond };
 }
@@ -55,11 +56,11 @@ export interface NkResponder {
 }
 
 /** The responder half of `createNkInitiator`, with the same contract for `readFirst`. */
-export function createNkResponder(options: { readonly staticPrivateKey: Uint8Array }): NkResponder {
+export function createNkResponder(options: { readonly staticKey: NoiseKeyPair }): NkResponder {
   const core = createNkResponderCore({
     prologue: MESH_NOISE_PROLOGUE,
-    staticPrivateKey: options.staticPrivateKey,
-    ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+    staticKey: options.staticKey,
+    ephemeralPrivateKey: randomNoisePrivateKey(),
   });
   let rejected = false;
   return {
