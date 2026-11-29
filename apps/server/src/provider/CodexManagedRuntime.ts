@@ -32,6 +32,14 @@ const managedCodexLaunchArgs = (command: string, args: ReadonlyArray<string>) =>
     .map((value) => `-c ${JSON.stringify(value)}`)
     .join(" ");
 
+/** Where the browser returns after a Codex sign-in: the dev URL, else the server's local origin. */
+export const codexDefaultReturnUrl = (config: {
+  readonly devUrl: URL | undefined;
+  readonly host: string | undefined;
+  readonly port: number;
+  readonly privateNetworkOnly?: boolean | undefined;
+}): string => new URL("/welcome", config.devUrl ?? resolveConfiguredLocalOrigin(config)).toString();
+
 export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(function* (options: {
   readonly instanceId: ProviderInstanceId;
   readonly enabled: boolean;
@@ -48,10 +56,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
   const invocation = yield* resolveSelfInvocation();
   const auth = yield* makeCodexChatGptAuth({
     instanceId: options.instanceId,
-    defaultReturnUrl: new URL(
-      "/welcome",
-      config.devUrl ?? resolveConfiguredLocalOrigin(config),
-    ).toString(),
+    defaultReturnUrl: codexDefaultReturnUrl(config),
   });
   const homeLayout = yield* resolveManagedCodexHomeLayout(
     config.stateDir,
