@@ -1312,7 +1312,7 @@ describe("mesh socket failures", () => {
   // A status answer to the upgrade is the server's own word on the request, mapped as the server means it: only a route that cannot serve the socket at all is the machine being incompatible.
   it.each<[string, MeshTransportFailure]>([
     ["/status/401", "credential_refused"],
-    ["/status/403", "credential_refused"],
+    ["/status/403", "incompatible"],
     ["/status/429", "busy"],
     ["/status/503", "busy"],
     ["/status/500", "server_error"],

@@ -714,10 +714,12 @@ function retryAfterSeconds(headers: MeshWebSocketRefusal["headers"]): number | u
   return value !== undefined && /^\d+$/u.test(value) ? Number(value) : undefined;
 }
 
-/** What a status answer to the socket's upgrade says, as the server means it: only a route that cannot serve the socket at all is the machine being incompatible. */
+/**
+ * What a status answer to the socket's upgrade says, as the server means it. The `/ws` route answers 401 for a credential it refuses (`failEnvironmentAuthInvalid`), 426 for an orchestration protocol it does not speak and 500 for its own fault; a server in front of it may answer 429 or 503 when busy. Any other refusal is a route that cannot serve this socket, so the machine is incompatible.
+ */
 function refusalFailure(answer: MeshWebSocketRefusal, detail: string): MeshTransportError {
   const { status } = answer;
-  if (status === 401 || status === 403) return failed("credential_refused", detail);
+  if (status === 401) return failed("credential_refused", detail);
   if (status === 429 || status === 503) {
     const seconds = retryAfterSeconds(answer.headers);
     return new MeshTransportError({

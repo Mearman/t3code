@@ -17,7 +17,7 @@ export const MeshTransportFailure = Schema.Literals([
   "unsupported_socket",
   /** The machine answered with a protocol fault (a responder close code, text or a message over one record, a response that breaks HTTP or WebSocket framing), a reply without a feature list, or a refusal of the socket's route itself (no such route, the wrong protocol version, a bad accept key). */
   "incompatible",
-  /** The machine refused the request's credential (an upgrade answered 401 or 403): the bearer or its DPoP proof is no longer accepted, so it needs a fresh credential. */
+  /** The machine refused the request's credential (an upgrade answered 401): the bearer or its DPoP proof is no longer accepted, so it needs a fresh credential. */
   "credential_refused",
   /** The machine is too busy for the request (an upgrade answered 429 or 503); `retryAfterSeconds` says how long it asked the client to wait, when it said. */
   "busy",
