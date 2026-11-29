@@ -218,7 +218,7 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   channel with an anonymous channel's life; stalling with it holds one slot a credentialed channel
   takes back, at most three times; either way the real machine's next channel starts anonymous.
   Tickets live in memory, so after a restart a linked machine's first channel is anonymous until its
-  first request. Anonymous admissions from one source are also rate limited, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill; clients behind one NAT share that rate.
+  first request. Anonymous admissions from one source are also rate limited, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill; clients behind one NAT share that rate. The table of rated sources forgets the source used least recently when full rather than refuse a newcomer, so a sender with more sources than it holds gets a burst per source, the case [#82](https://github.com/Mearman/t3code/issues/82) records.
 - **Lifetime with drain.** At the anonymous lifetime, a channel that is anonymous or on a ticket
   alone takes no new streams and tells the initiator, which opens a fresh channel for new requests
   and closes the drained one once its last stream ends. A stream opened after the drain began is
