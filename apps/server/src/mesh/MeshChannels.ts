@@ -13,6 +13,7 @@ import {
   createMeshChannel,
   createMeshRecordReader,
   MESH_FEATURE_KEEPALIVE,
+  MESH_MAX_STREAMS,
   type MeshChannel,
   type MeshHandshake,
   startMeshInitiator,
@@ -399,14 +400,14 @@ const makeMeshChannels = (options: {
       });
     };
     const forget = (closed?: MeshChannel) => {
-      if (closed !== undefined) live.delete(closed);
+      if (closed !== undefined) {
+        live.delete(closed);
+        // Waiters see the close and fail, as a request on a closed channel does.
+        wake(closed);
+      }
       uncache();
     };
     const opening = establish(route, key, { onClosed: forget, onDrain: drain });
-    void opening.then(
-      ({ channel }) => drains.set(channel, drain),
-      () => undefined,
-    );
     open.set(key, opening);
     opening.then(
       ({ channel }) => {
@@ -436,23 +437,36 @@ const makeMeshChannels = (options: {
       try {
         return await sendOn(live.channel, outgoing, body);
       } catch (error) {
-        // A stream the responder refused never reached its listener, as when the channel began
-        // draining while it was on the way; it is sent once more, on a fresh channel.
+        // A refused stream never reached a listener: it crossed the drain notice, which this side
+        // read first and which retired the channel, so it goes once more on a fresh one. Any
+        // other reset may follow a request the responder acted on, so it is never sent again.
         if (!isMeshStreamReset(error) || error.code !== "refused") throw error;
-        // A refusal means the channel takes no more streams, even if its notice is still on the way.
-        drains.get(live.channel)?.();
         return sendOn((await connect(fingerprint)).channel, outgoing, body);
       }
     };
 
   // Channels told to drain: each is closed by this side once its last stream ends.
   const draining = new WeakSet<MeshChannel>();
-  // How each open channel is put into draining, by its notice or a refused stream.
-  const drains = new WeakMap<MeshChannel, () => void>();
-  const sendOn = (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) =>
-    send(channel, outgoing, body, () => {
+  // Requests waiting for one of a full channel's streams to end.
+  const waiting = new WeakMap<MeshChannel, Array<() => void>>();
+  const wake = (channel: MeshChannel) => {
+    const waiters = waiting.get(channel) ?? [];
+    waiting.delete(channel);
+    for (const resume of waiters) resume();
+  };
+  const sendOn = async (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) => {
+    // At the cap both sides share, a request waits for a stream to end rather than fail, so this
+    // side never meets the responder's cap and a refusal it gets always means a drain.
+    while (!channel.closed && channel.streams >= MESH_MAX_STREAMS) {
+      await new Promise<void>((resume) => {
+        waiting.set(channel, [...(waiting.get(channel) ?? []), resume]);
+      });
+    }
+    return send(channel, outgoing, body, () => {
+      wake(channel);
       if (draining.has(channel) && channel.streams === 0) channel.close();
     });
+  };
 
   /** The addresses known for the identity of `fingerprint`, heard or remembered. */
   const addressesOf = (fingerprint: string) => resolveRoute(fingerprint)?.urls ?? [];

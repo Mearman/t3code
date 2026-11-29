@@ -2,6 +2,7 @@
 import * as NodeNet from "node:net";
 
 import { NodeHttpServer } from "@effect/platform-node";
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import {
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
@@ -84,6 +85,9 @@ export const meshSettings = Effect.gen(function* () {
 
 /** What a request inside the channel looked like to the server, and an echo of its body. */
 const holdListeners = new Map<string, () => void>();
+const cutCounts = new Map<string, number>();
+/** How many times a `/test/cut?id=<id>` request reached the server. */
+export const cutCount = (id: string) => cutCounts.get(id) ?? 0;
 
 /** Settles once `/test/hold?id=<id>` has arrived at the machine and started its wait. */
 export const holdEntered = (id: string) =>
@@ -125,6 +129,19 @@ const layerProbeRoutes = Layer.mergeAll(
       return HttpServerResponse.text(session._tag === "Some" ? "ok" : "no", {
         status: session._tag === "Some" ? 200 : 401,
       });
+    }),
+  ),
+  // Cuts the connection under the request after it has been read, counting each one by `id`, so a
+  // test can see whether a request whose stream was reset is ever sent again.
+  HttpRouter.add(
+    "GET",
+    "/test/cut",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const id = new URL(request.url, "http://x").searchParams.get("id") ?? "";
+      cutCounts.set(id, (cutCounts.get(id) ?? 0) + 1);
+      NodeHttpServerRequest.toIncomingMessage(request).socket.destroy();
+      return yield* Effect.never;
     }),
   ),
   // Answers after `ms` on the test clock, so a stream stays open across a deadline; `holdEntered`
