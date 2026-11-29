@@ -34,7 +34,7 @@ function inMeshDomain(host: string): boolean {
   return bare === MESH_DOMAIN || bare.endsWith(`.${MESH_DOMAIN}`);
 }
 
-/** The host of an authority as written, in the canonical form: decoded, IDNA dots as full stops, lower case, without userinfo, brackets, port or trailing dots. */
+/** The end of an authority as written, in the canonical form: decoded, IDNA dots as full stops, lower case, without brackets, port or trailing dots. Only its suffix is compared, which userinfo never reaches. */
 function writtenHost(authority: string): string {
   let decoded = authority;
   try {
@@ -44,7 +44,6 @@ function writtenHost(authority: string): string {
   }
   const host = decoded.replace(IDNA_DOTS, ".").toLowerCase();
   return host
-    .slice(host.lastIndexOf("@") + 1)
     .replace(/[[\]]/gu, "")
     .replace(/\.+$/u, "")
     .replace(/:[0-9]*$/u, "");
