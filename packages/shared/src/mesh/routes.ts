@@ -76,11 +76,13 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    * nothing to measure, so they spend no budget; the rest spend the probe budget.
    */
   dueProbes(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
+  /** The routes a request may dial now, in order: down ones only once their wait has passed. */
+  dialPlan(nowMs: number): ReadonlyArray<C>;
   /**
-   * The routes a request may dial now, in order: down ones only once their wait has passed, and
-   * those not in `free` within the dial budget.
+   * A request is about to dial `key`: it spends the dial budget and counts as asking for the
+   * route. False when the budget is spent, and then the request dials nothing more.
    */
-  dialPlan(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
+  dialing(key: string, nowMs: number): boolean;
   /** A measurement over `key` completed after `rttMs`. */
   succeeded(key: string, rttMs: number, nowMs: number): void;
   /**
@@ -226,17 +228,16 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       }
       return picked;
     },
-    dialPlan(nowMs, free = new Set()) {
-      const planned: Array<C> = [];
-      for (const route of order()) {
-        if (isDown(route) && !waited(route, nowMs, MESH_ROUTE_DOWN_REPROBE_MS)) continue;
-        if (!free.has(route.candidate.key)) {
-          if (!dials.take(nowMs)) break;
-          ask(route, nowMs);
-        }
-        planned.push(route.candidate);
-      }
-      return planned;
+    dialPlan(nowMs) {
+      return order()
+        .filter((route) => !isDown(route) || waited(route, nowMs, MESH_ROUTE_DOWN_REPROBE_MS))
+        .map((route) => route.candidate);
+    },
+    dialing(key, nowMs) {
+      const route = routes.get(key);
+      if (route === undefined || !dials.take(nowMs)) return false;
+      ask(route, nowMs);
+      return true;
     },
     succeeded(key, rttMs, nowMs) {
       const route = routes.get(key);

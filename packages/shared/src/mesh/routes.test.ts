@@ -312,6 +312,7 @@ describe("mesh route choice", () => {
     let dialled = 0;
     for (let nowMs = 0; nowMs <= spanMs; nowMs += 100) {
       for (const planned of routes.dialPlan(nowMs)) {
+        if (!routes.dialing(planned.key, nowMs)) break;
         dialled += 1;
         routes.failed(planned.key, nowMs);
       }
@@ -325,11 +326,24 @@ describe("mesh route choice", () => {
     let dark = 0;
     for (let nowMs = 0; nowMs < MESH_ROUTE_DOWN_REPROBE_MS; nowMs += 1_000) {
       for (const planned of single.dialPlan(nowMs)) {
+        if (!single.dialing(planned.key, nowMs)) break;
         dark += 1;
         single.failed(planned.key, nowMs);
       }
     }
     expect(dark).toBe(MESH_ROUTE_DOWN_AFTER_FAILURES);
+  });
+
+  it("charges a request only for the routes it dials, not the ones it plans", () => {
+    const routes = router();
+    routes.update([route("a"), route("b"), route("c")], 0);
+    // A request plans every route, dials the first, and it opens.
+    const plan = routes.dialPlan(0);
+    expect(keys(plan)).toEqual(["a", "b", "c"]);
+    expect(routes.dialing("a", 0)).toBe(true);
+    routes.succeeded("a", 5, 0);
+    // The routes it never dialled are still due to be measured at once.
+    expect(keys(routes.dueProbes(0)).toSorted()).toEqual(["b", "c"]);
   });
 
   it("keeps the working route when more routes are known than it keeps", () => {
