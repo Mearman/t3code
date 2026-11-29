@@ -499,6 +499,54 @@ describe("keepalive", () => {
     expect(link.toResponder.length).toBeLessThanOrEqual(MESH_MAX_REFUSED_STREAMS);
   });
 
+  it("keeps a channel open through exactly as many refusals as the bound allows", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    const quiet = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
+    for (let index = 0; index < MESH_MAX_REFUSED_STREAMS; index += 1) {
+      link.responder.open("relay", new Uint8Array(0), quiet);
+      for (const [record] of link.toInitiator.splice(0)) link.initiator.receive(record);
+    }
+    expect(link.initiator.closed).toBe(false);
+    link.responder.open("relay", new Uint8Array(0), quiet);
+    for (const [record] of link.toInitiator.splice(0)) link.initiator.receive(record);
+    expect(link.initiator.closed).toBe(true);
+  });
+
+  it("refuses every stream opened on a draining channel, without counting them as a flood", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    link.responder.drain();
+    const codes: Array<string> = [];
+    for (let index = 0; index < MESH_MAX_REFUSED_STREAMS * 4; index += 1) {
+      link.initiator.open("http", new Uint8Array(0), {
+        data: () => {},
+        end: () => {},
+        reset: (code) => codes.push(code),
+        credit: () => {},
+      });
+      toResponderNow(link);
+      for (const [record] of link.toInitiator.splice(0)) link.initiator.receive(record);
+    }
+    expect(link.responder.closed).toBe(false);
+    expect(new Set(codes)).toEqual(new Set(["refused"]));
+    expect(codes).toHaveLength(MESH_MAX_REFUSED_STREAMS * 4);
+  });
+
+  it("counts a PONG that echoes an earlier PING as no answer", () => {
+    const link = channelPair(MESH_SUPPORTED_FEATURES);
+    // Encrypted for the initiator's receive direction, as a responder answering late would send it.
+    const stale = encodeMeshFrame({ type: "pong", streamId: 0, data: new Uint8Array(8) });
+    for (
+      let tick = 0;
+      tick < MESH_KEEPALIVE_MAX_MISSES * 4 && link.missed.length === 0;
+      tick += 1
+    ) {
+      link.initiator.keepaliveTick();
+      link.toResponder.splice(0);
+      link.initiator.receive(meshRecord(link.accepted.transport.encrypt(stale)).slice(2));
+    }
+    expect(link.missed).toEqual(["missed"]);
+  });
+
   it("closes an initiator that is sent a PING, as only initiators ping", () => {
     const link = channelPair(MESH_SUPPORTED_FEATURES);
     // Encrypted for the initiator's receive direction, as a responder that pinged would send it.
