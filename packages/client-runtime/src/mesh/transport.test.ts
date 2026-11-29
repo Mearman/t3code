@@ -23,6 +23,7 @@ import {
   MESH_QUEUED_STREAMS_MAX,
   MESH_SOCKET_CLOSE_TIMEOUT_MS,
   type MeshClientTransportOptions,
+  type MeshStoredTicket,
 } from "./transport.ts";
 
 const ROUTE = "ws://192.0.2.10:3773/.well-known/t3/mesh-channel";
@@ -33,7 +34,8 @@ function setup(
     readonly routes?: ReadonlyArray<string>;
     readonly behaviour?: (url: string, machine: MeshMachine) => RouteBehaviour;
     readonly pinnedKey?: Uint8Array;
-    readonly tickets?: Record<string, string>;
+    /** Stored tickets by fingerprint, each bound to `ROUTE` unless given its route. */
+    readonly tickets?: Record<string, string | MeshStoredTicket>;
     readonly randomBytes?: (length: number) => Uint8Array;
     readonly answer?: Parameters<typeof fakeMeshNetwork>[1];
     readonly served?: Parameters<typeof fakeMeshNetwork>[2];
@@ -47,7 +49,14 @@ function setup(
     input.served,
   );
   const clock = manualClock();
-  const tickets = memoryTickets(input.tickets);
+  const tickets = memoryTickets(
+    Object.fromEntries(
+      Object.entries(input.tickets ?? {}).map(([fingerprint, stored]) => [
+        fingerprint,
+        typeof stored === "string" ? { ticket: stored, route: ROUTE } : stored,
+      ]),
+    ),
+  );
   const random = seededRandom();
   const options: MeshClientTransportOptions = {
     webSocket: network.webSocket,
@@ -612,7 +621,7 @@ describe("mesh tickets", () => {
     });
     await transport.fetch(`${machine.origin}/`);
     await settle();
-    expect(tickets.stored.get(machine.fingerprint)).toBe("t-2");
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-2");
   });
 
   it("offers the stored ticket as a subprotocol and forgets it once spent", async () => {
@@ -636,7 +645,7 @@ describe("mesh tickets", () => {
     await transport.fetch(`${machine.origin}/`);
     network.served[0]?.notice("ticket t-2");
     await settle();
-    expect(tickets.stored.get(machine.fingerprint)).toBe("t-2");
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-2");
     expect([...tickets.stored.keys()]).toEqual([machine.fingerprint]);
   });
 
@@ -648,21 +657,62 @@ describe("mesh tickets", () => {
     expect(tickets.stored.size).toBe(0);
   });
 
-  it("offers the same ticket on every route of one opening", async () => {
+  // A ticket rides the outer upgrade before the route's identity is checked, so it goes only to the route whose channel verified the identity and issued it: a hint address that never did gets none.
+  it("offers a ticket only on the route that earned it", async () => {
     const machine = meshMachine();
-    const second = "ws://192.0.2.11/c";
+    const earned = "ws://192.0.2.11/c";
     const { network, transport } = setup({
       machine,
-      routes: [ROUTE, second],
-      tickets: { [machine.fingerprint]: "t-1" },
+      routes: [ROUTE, earned],
+      tickets: { [machine.fingerprint]: { ticket: "t-1", route: earned } },
       behaviour: (url, served) =>
         url === ROUTE ? { kind: "refuse" } : { kind: "serve", machine: served },
     });
     await transport.fetch(`${machine.origin}/`);
-    expect(network.sockets.map((socket) => socket.protocols)).toEqual([
-      ["t3-mesh", "t3-mesh-ticket.t-1"],
-      ["t3-mesh", "t3-mesh-ticket.t-1"],
+    expect(network.sockets.map((socket) => [socket.url, socket.protocols])).toEqual([
+      [ROUTE, ["t3-mesh"]],
+      [earned, ["t3-mesh", "t3-mesh-ticket.t-1"]],
     ]);
+  });
+
+  it("offers no ticket to another machine at a hint address", async () => {
+    const machine = meshMachine();
+    const impostor = meshMachine();
+    const hint = "ws://192.0.2.12/c";
+    const { network, transport } = setup({
+      machine,
+      routes: [hint],
+      tickets: { [machine.fingerprint]: "t-1" },
+      behaviour: () => ({ kind: "serve", machine: impostor }),
+    });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("identity_refused");
+    expect(network.sockets.map((socket) => socket.protocols)).toEqual([["t3-mesh"]]);
+  });
+
+  it("keeps a ticket with the route whose channel verified the identity and issued it", async () => {
+    const machine = meshMachine();
+    const second = "ws://192.0.2.11/c";
+    const { network, tickets, transport } = setup({
+      machine,
+      routes: [ROUTE, second],
+      behaviour: (url, served) =>
+        url === ROUTE ? { kind: "refuse" } : { kind: "serve", machine: served },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-2");
+    await settle();
+    expect(tickets.stored.get(machine.fingerprint)).toEqual({ ticket: "t-2", route: second });
+  });
+
+  it("keeps a stored ticket that this opening did not spend", async () => {
+    const machine = meshMachine();
+    const { tickets, transport } = setup({
+      machine,
+      tickets: { [machine.fingerprint]: { ticket: "t-1", route: "ws://192.0.2.99/c" } },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    await settle();
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-1");
   });
 
   it("never puts a ticket in a failure's detail", async () => {

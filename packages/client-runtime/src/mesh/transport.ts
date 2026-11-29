@@ -44,12 +44,19 @@ export interface MeshPinnedIdentity {
   readonly routes: ReadonlyArray<string>;
 }
 
+/** A resumption ticket and the route whose channel verified the issuing identity and received it. */
+export interface MeshStoredTicket {
+  readonly ticket: string;
+  /** The dialled route URL, as the transport dialled it. */
+  readonly route: string;
+}
+
 /**
- * Where the latest resumption ticket of each pinned identity is kept, keyed by the fingerprint of the identity that issued it, so a ticket is only ever offered back to its issuer and a reload is not an anonymous first contact. A ticket is an admission token, not a credential, but it is never logged. Calls arrive one at a time, in order.
+ * Where the latest resumption ticket of each pinned identity is kept, keyed by the fingerprint of the identity that issued it, so a reload is not an anonymous first contact. A ticket travels in the outer upgrade, before the route's identity can be checked, so the transport offers it only when dialling the route that earned it, never to a hint address that has not verified the identity. A ticket is an admission token, not a credential, but it is never logged. Calls arrive one at a time, in order.
  */
 export interface MeshTicketStore {
-  load(fingerprint: string): Promise<string | undefined>;
-  save(fingerprint: string, ticket: string): Promise<void>;
+  load(fingerprint: string): Promise<MeshStoredTicket | undefined>;
+  save(fingerprint: string, ticket: MeshStoredTicket): Promise<void>;
   forget(fingerprint: string): Promise<void>;
 }
 
@@ -241,7 +248,9 @@ export function createMeshClientTransport(
       onTicket: (issued) => {
         // A ticket that cannot be offered as a subprotocol token is of no use and is not kept.
         if (!TOKEN.test(issued)) return;
-        void ticketCall(() => options.tickets.save(fingerprint, issued)).catch(() => {});
+        void ticketCall(() => options.tickets.save(fingerprint, { ticket: issued, route })).catch(
+          () => {},
+        );
       },
       onMissed: () => {},
       onClose: (channel) => {
@@ -293,10 +302,13 @@ export function createMeshClientTransport(
       if (isMeshTransportError(dialled)) throw dialled;
       routes.push(dialled);
     }
-    const ticket = await ticketCall(() => options.tickets.load(fingerprint));
-    const offered = ticket !== undefined && TOKEN.test(ticket) ? ticket : undefined;
+    const stored = await ticketCall(() => options.tickets.load(fingerprint));
+    const ticket = stored !== undefined && TOKEN.test(stored.ticket) ? stored : undefined;
+    let spent = false;
     const failures: Array<readonly [string, MeshTransportError]> = [];
     for (const route of routes) {
+      const offered = ticket?.route === route ? ticket.ticket : undefined;
+      spent ||= offered !== undefined;
       const outcome = await openOnRoute(route, fingerprint, identity, offered, entry);
       if (!isMeshTransportError(outcome)) {
         if (closed) {
@@ -304,10 +316,10 @@ export function createMeshClientTransport(
           throw failed("closed", "The mesh transport is closed.");
         }
         opened.add(outcome);
-        // The ticket went out with the channel's opening and is spent; one the channel issued since replaces it.
-        if (ticket !== undefined) {
+        // A ticket offered on any route of this opening is spent; one the channel issued since replaces it.
+        if (spent && ticket !== undefined) {
           void ticketCall(async () => {
-            if ((await options.tickets.load(fingerprint)) === ticket) {
+            if ((await options.tickets.load(fingerprint))?.ticket === ticket.ticket) {
               await options.tickets.forget(fingerprint);
             }
           }).catch(() => {});

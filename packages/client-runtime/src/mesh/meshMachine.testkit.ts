@@ -30,7 +30,7 @@ import {
 } from "@t3tools/shared/mesh/webSocket";
 import type * as Socket from "effect/socket/Socket";
 
-import type { MeshTicketStore } from "./transport.ts";
+import type { MeshStoredTicket, MeshTicketStore } from "./transport.ts";
 
 export const NOW = 1_800_000_000;
 const encoder = new TextEncoder();
@@ -422,7 +422,7 @@ export function manualClock() {
 }
 
 /** A ticket store in memory that records every call. */
-export function memoryTickets(initial: Record<string, string> = {}) {
+export function memoryTickets(initial: Record<string, MeshStoredTicket> = {}) {
   const stored = new Map(Object.entries(initial));
   const calls: Array<string> = [];
   const store: MeshTicketStore = {
