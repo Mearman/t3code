@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { isPublicFaviconHost } from "./hostClassification.ts";
+import {
+  isIpv6WildcardHost,
+  isLinkLocalIpv6,
+  isPublicFaviconHost,
+  isWildcardHost,
+} from "./hostClassification.ts";
 
 describe("isPublicFaviconHost", () => {
   it("treats public hosts as public", () => {
@@ -108,5 +113,42 @@ describe("isPublicFaviconHost", () => {
   it("rejects malformed IPv4 text as a public host", () => {
     expect(isPublicFaviconHost("10.0.0.999")).toBe(true);
     expect(isPublicFaviconHost("10.0.0")).toBe(true);
+  });
+});
+
+describe("wildcard hosts", () => {
+  it("recognises the unspecified address in every spelling, and nothing else", () => {
+    for (const host of [
+      "0.0.0.0",
+      "::",
+      "[::]",
+      "::0",
+      "0:0:0:0:0:0:0:0",
+      "[0:0:0:0:0:0:0:0]",
+      "::ffff:0.0.0.0",
+      "::ffff:0:0",
+    ]) {
+      expect(isWildcardHost(host)).toBe(true);
+    }
+    for (const host of [
+      undefined,
+      "",
+      "127.0.0.1",
+      "::1",
+      "fe80::1",
+      "::ffff:127.0.0.1",
+      "devbox",
+    ]) {
+      expect(isWildcardHost(host)).toBe(false);
+    }
+    expect(isIpv6WildcardHost("::0")).toBe(true);
+    expect(isIpv6WildcardHost("0.0.0.0")).toBe(false);
+  });
+
+  it("tells link-local IPv6 from the other kinds, with or without a zone", () => {
+    expect(isLinkLocalIpv6("fe80::1")).toBe(true);
+    expect(isLinkLocalIpv6("febf::1%eth0")).toBe(true);
+    expect(isLinkLocalIpv6("fec0::1")).toBe(false);
+    expect(isLinkLocalIpv6("fd00::1")).toBe(false);
   });
 });
