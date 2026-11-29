@@ -669,6 +669,27 @@ it.live("a channel through a relay keeps alive as a direct one does", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.live("a machine says it relays only while relaying and linking are both on", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine("b", { relayEnabled: true });
+      const client = yield* HttpClient.HttpClient.pipe(Effect.provide(b.context));
+      const says = client.get(`${b.served.url}/.well-known/t3/environment`).pipe(
+        Effect.flatMap((response) => response.json),
+        Effect.map((body) => JSON.stringify(body).includes('"meshRelay":true')),
+        Effect.orDie,
+      );
+      expect(yield* says).toBe(true);
+      yield* b.served.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+      expect(yield* says).toBe(false);
+      yield* b.served.settings.updateSettings({ linkedEnvironmentsEnabled: true });
+      expect(yield* says).toBe(true);
+      yield* b.served.settings.updateSettings({ meshRelayEnabled: false });
+      expect(yield* says).toBe(false);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.live("a relayed channel that stops answering keepalives reports the route through its relay", () =>
   Effect.scoped(
     Effect.gen(function* () {

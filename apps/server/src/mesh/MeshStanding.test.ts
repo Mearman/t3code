@@ -326,6 +326,36 @@ it.live("a hello proves its sender only in the channel it was signed for", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.live("a channel's hello is decided once, whatever else it opens on a control stream", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      let decided = 0;
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        inbound: {
+          hello: () =>
+            Effect.sync(() => {
+              decided += 1;
+              return false;
+            }),
+        },
+      });
+      const a = yield* machine("a");
+      yield* trust(a, b);
+      const channel = yield* Context.get(a.context, MeshChannels.MeshChannelPaths)
+        .channel(b.fingerprint, { relay: false })
+        .pipe(Effect.orDie);
+      const silent = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
+      for (let hello = 0; hello < 3; hello += 1) {
+        channel.end(channel.open("control", new TextEncoder().encode("hello"), silent));
+      }
+      // A request after them on the same channel is answered only once B has read all three.
+      expect(yield* reaches(a, b)).toBe(true);
+      expect(decided).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.live("what a taken hello made of a channel is undone once that channel closes", () =>
   Effect.scoped(
     Effect.gen(function* () {

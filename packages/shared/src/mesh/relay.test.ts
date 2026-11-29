@@ -68,4 +68,15 @@ describe("mesh relay", () => {
     second?.release();
     expect(admissions.acquire("b", "a4")).toBeDefined();
   });
+
+  it("counts a caller's share within the relay that names it, not across relays", () => {
+    const admissions = createMeshRelayAdmissions(
+      { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerCaller: 1 },
+      () => 0,
+    );
+    // Caller names are each relay's own, so two relays naming the same one never collide.
+    expect(admissions.acquire("b", "a1")).toBeDefined();
+    expect(admissions.acquire("d", "a1")).toBeDefined();
+    expect(admissions.acquire("b", "a1")).toBeUndefined();
+  });
 });
