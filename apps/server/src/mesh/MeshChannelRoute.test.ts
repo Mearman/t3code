@@ -1041,3 +1041,62 @@ it.effect("a ticket spent on a finished handshake admits nothing once that chann
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+// A wall clock taken back by an hour (an NTP correction, a resumed machine), as `setTime` to an
+// earlier time does: the test clock's monotonic time does not move back with it.
+const WALL_STEP_BACK = Duration.hours(1);
+const stepWallClockBack = Effect.gen(function* () {
+  const wall = yield* Clock.currentTimeMillis;
+  yield* TestClock.setTime(wall - Duration.toMillis(WALL_STEP_BACK));
+});
+/** A keepalive the responder answers, which is not activity but has the channel check its time. */
+const ping = (raw: Effect.Success<ReturnType<typeof open>>) =>
+  raw.channel?.ping(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1));
+
+it.effect("a wall clock taken back never stretches an anonymous channel's idle limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine();
+      const raw = yield* open(b);
+      if (raw.channel === undefined) return yield* Effect.die("no channel");
+      yield* stepWallClockBack;
+      // The time it was idle passes; the deadline it was given at the start is still behind it.
+      yield* TestClock.adjust(IDLE_BOUND);
+      ping(raw);
+      yield* Effect.promise(() => raw.closed);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a wall clock taken back never stretches an anonymous channel's lifetime", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine({
+        limits: { anonymous: { ...DEFAULTS.anonymous, idleLimit: Duration.days(1) } },
+      });
+      const raw = yield* open(b);
+      if (raw.channel === undefined) return yield* Effect.die("no channel");
+      yield* stepWallClockBack;
+      yield* TestClock.adjust(DEFAULTS.anonymous.lifetime);
+      ping(raw);
+      yield* Effect.promise(() => raw.noticed("drain"));
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a wall clock taken back never stretches a ticket's lifetime", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine({
+        limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
+      });
+      const bearer = yield* linkBearer(b);
+      const headers = yield* earnedTicket(b, bearer);
+      expect((yield* open(b)).channel).toBeDefined();
+      yield* stepWallClockBack;
+      yield* TestClock.adjust(TICKET_LIFETIME_BOUND);
+      // Past its lifetime by the time that has really passed, the ticket admits nothing.
+      expect((yield* open(b, { headers })).status).toContain(" 503 ");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
