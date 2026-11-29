@@ -535,7 +535,13 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   }
   // A page's handshake: refused before it can take a slot, a ticket or a key agreement.
   const origin = request.headers.origin;
-  if (origin !== undefined && !admitsMeshOrigin(origin, yield* state.origins.known)) {
+  const arrival = {
+    host: request.headers.host,
+    forwardedHost: request.headers["x-forwarded-host"],
+    localAddress: connection.localAddress,
+    peerAddress: connection.remoteAddress,
+  };
+  if (origin !== undefined && !admitsMeshOrigin(origin, arrival, yield* state.origins.known)) {
     return HttpServerResponse.text("Forbidden", { status: 403 });
   }
   // A ticket this attempt alone has claimed goes to the authenticated pool, or to the anonymous

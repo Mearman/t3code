@@ -2,11 +2,13 @@
 import * as NodeOS from "node:os";
 
 import { readTailscaleStatus } from "@t3tools/tailscale";
-import { isLocalLoopbackHost, normalizeHostname } from "@t3tools/shared/hostClassification";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { trustedBrowserOrigins } from "../auth/EnvironmentAuth.ts";
@@ -17,35 +19,116 @@ import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 
 /** What a browser's channel handshake may come from. */
 export interface MeshChannelKnownOrigins {
-  /** Host names and addresses this machine knows for itself, normalised; a page on any port of one passes. */
-  readonly hosts: ReadonlySet<string>;
+  /** This machine's own addresses, canonical (`canonicalHost`). */
+  readonly addresses: ReadonlySet<string>;
+  /** Names this machine knows for itself, canonical: its host name, `<first label>.local`, and configured names. */
+  readonly names: ReadonlySet<string>;
   /** Whole origins trusted as they are, as the cookie policy trusts them, and the hosted app's. */
   readonly origins: ReadonlySet<string>;
 }
 
-/**
- * The names this machine's OS gives it: every interface address, its host name and `<host name>.local`. `localhost` and the loopback addresses pass without being listed.
- */
-export const machineHosts = (
-  interfaces: ReturnType<typeof NodeOS.networkInterfaces> = NodeOS.networkInterfaces(),
-  hostname: string = NodeOS.hostname(),
-): ReadonlyArray<string> => {
-  const name = normalizeHostname(hostname);
-  const addresses = Object.values(interfaces).flatMap((entries) =>
-    (entries ?? []).map((entry) => normalizeHostname(entry.address.split("%")[0] ?? entry.address)),
-  );
-  return [...addresses, name, `${name}.local`];
-};
+/** Where a handshake arrived: the host the browser says it dialled and the connection's two ends. */
+export interface MeshHandshakeArrival {
+  readonly host: string | undefined;
+  /** `X-Forwarded-Host`, read only when the peer is a loopback proxy. */
+  readonly forwardedHost: string | undefined;
+  readonly localAddress: string | undefined;
+  readonly peerAddress: string | undefined;
+}
+
+const IPV4_MAPPED = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u;
 
 /**
- * Whether a handshake whose `Origin` header is `origin` may be admitted. It never consults the request's own `Host`, `X-Forwarded-Host` or `Sec-Fetch-Site`: a page on a name its author controls can point that name at this machine (DNS rebinding), and then all three agree with its `Origin`. `null`, the origin of a sandboxed frame or a `file:` page, is never admitted.
+ * A host (a name or an address, no port) in the one form every comparison uses: lower case, punycode, no trailing dot, no IPv6 brackets or zone, IPv6 in its shortest form, an IPv4-mapped address as IPv4. Anything that is not a host, the empty host included, has none.
  */
-export function admitsMeshOrigin(origin: string, known: MeshChannelKnownOrigins): boolean {
+export function canonicalHost(raw: string): string | undefined {
+  const bare = raw
+    .trim()
+    .replace(/^\[(.*)\]$/u, "$1")
+    .replace(/%.*$/u, "")
+    .replace(/\.+$/u, "");
+  if (bare === "") return undefined;
+  const url = URL.parse(`http://${bare.includes(":") ? `[${bare}]` : bare}/`);
+  if (url === null || url.pathname !== "/" || url.port !== "" || url.username !== "") {
+    return undefined;
+  }
+  const host = url.hostname.replace(/^\[(.*)\]$/u, "$1");
+  const mapped = IPV4_MAPPED.exec(host);
+  if (mapped === null) return host === "" ? undefined : host;
+  const high = Number.parseInt(mapped[1] ?? "", 16);
+  const low = Number.parseInt(mapped[2] ?? "", 16);
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff].join(".");
+}
+
+/**
+ * The addresses and names this machine's OS gives it: every interface address, its host name and `<first label of the host name>.local`. Every caller that needs the names a machine knows for itself reads them here.
+ */
+export const machineNames = (
+  interfaces: ReturnType<typeof NodeOS.networkInterfaces> = NodeOS.networkInterfaces(),
+  hostname: string = NodeOS.hostname(),
+): Pick<MeshChannelKnownOrigins, "addresses" | "names"> => {
+  const addresses = Object.values(interfaces).flatMap((entries) =>
+    (entries ?? []).flatMap((entry) => canonicalHost(entry.address) ?? []),
+  );
+  const name = canonicalHost(hostname);
+  const label = name?.split(".")[0];
+  return {
+    addresses: new Set(addresses),
+    names: new Set([...(name === undefined ? [] : [name]), ...(label ? [`${label}.local`] : [])]),
+  };
+};
+
+const portOf = (url: URL) =>
+  url.port !== "" ? url.port : url.protocol === "https:" ? "443" : "80";
+
+/**
+ * Whether a handshake with this `Origin` header, arriving as `arrival` says, is admitted. A trusted origin is admitted as it is. Any other must pass three tests in order: (1) its host is one this machine knows for itself (a loopback host, one of its addresses, or one of its names); (2) its host and port equal, in canonical form, the host the browser dialled (`Host`, or `X-Forwarded-Host` from a loopback proxy); (3) the connection arrived where that host points: an address on that local address, a loopback host from a loopback peer, a name on one of this machine's addresses. `Host` is compared only after (1), which a rebinding page (an attacker's name re-pointed here) fails. `null` and an empty host are refused.
+ */
+export function admitsMeshOrigin(
+  origin: string,
+  arrival: MeshHandshakeArrival,
+  known: MeshChannelKnownOrigins,
+): boolean {
   if (known.origins.has(origin)) return true;
-  const url = URL.parse(origin);
-  if (url === null || (url.protocol !== "http:" && url.protocol !== "https:")) return false;
-  const host = normalizeHostname(url.hostname);
-  return isLocalLoopbackHost(host) || known.hosts.has(host);
+  const page = URL.parse(origin);
+  if (page === null || (page.protocol !== "http:" && page.protocol !== "https:")) return false;
+  if (page.pathname !== "/" || page.username !== "" || page.search !== "") return false;
+  const host = canonicalHost(page.hostname);
+  if (host === undefined) return false;
+  const kind = isLocalLoopbackHost(host)
+    ? "loopback"
+    : known.addresses.has(host)
+      ? "address"
+      : known.names.has(host)
+        ? "name"
+        : undefined;
+  if (kind === undefined) return false;
+  const peer = canonicalHost(arrival.peerAddress ?? "");
+  const fromLoopback = peer !== undefined && isLocalLoopbackHost(peer);
+  const dialled =
+    fromLoopback && arrival.forwardedHost !== undefined
+      ? arrival.forwardedHost.split(",").at(-1)?.trim()
+      : arrival.host;
+  if (dialled === undefined) return false;
+  const dialledUrl = URL.parse(`${page.protocol}//${dialled}/`);
+  if (
+    dialledUrl === null ||
+    dialledUrl.pathname !== "/" ||
+    dialledUrl.username !== "" ||
+    canonicalHost(dialledUrl.hostname) !== host ||
+    portOf(dialledUrl) !== portOf(page)
+  ) {
+    return false;
+  }
+  const local = canonicalHost(arrival.localAddress ?? "");
+  switch (kind) {
+    case "loopback":
+      return fromLoopback;
+    case "address":
+      return local === host;
+    case "name":
+      return local !== undefined && known.addresses.has(local);
+  }
 }
 
 /**
@@ -56,7 +139,7 @@ export const MeshChannelOrigins = Context.Reference<{
 }>("t3/mesh/MeshChannelOrigins", {
   defaultValue: () => ({
     known: Effect.sync(() => ({
-      hosts: new Set(machineHosts()),
+      ...machineNames(),
       origins: new Set<string>(DESKTOP_RENDERER_ORIGINS),
     })),
   }),
@@ -64,6 +147,46 @@ export const MeshChannelOrigins = Context.Reference<{
 
 // Both read state that changes rarely and cost a process or two loopback reads, so a page's handshakes in a burst share one read.
 const CONFIGURED_NAME_TTL = Duration.seconds(30);
+// A read that has not answered by then keeps the last names, so one hung read never stops the next refresh.
+const CONFIGURED_NAME_READ_BOUND = Duration.seconds(10);
+
+/**
+ * The last value `read` gave, refreshed in the background once it is older than the cache's life, so an admission never waits on a read. Until the first read answers it is `initial`.
+ */
+const staleWhileRevalidate = Effect.fn("MeshChannelOrigins.staleWhileRevalidate")(function* <A>(
+  read: Effect.Effect<A>,
+  initial: A,
+) {
+  const scope = yield* Effect.scope;
+  let value = initial;
+  let readAt: number | undefined;
+  let refreshing = false;
+  const refresh = Effect.gen(function* () {
+    refreshing = true;
+    yield* read.pipe(
+      Effect.timeoutOption(CONFIGURED_NAME_READ_BOUND),
+      Effect.flatMap((answer) =>
+        Effect.map(Clock.currentTimeMillis, (now) => {
+          if (Option.isSome(answer)) value = answer.value;
+          readAt = now;
+        }),
+      ),
+      Effect.ensuring(Effect.sync(() => (refreshing = false))),
+      Effect.forkIn(scope),
+    );
+  });
+  yield* refresh;
+  return Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      !refreshing &&
+      (readAt === undefined || now - readAt >= Duration.toMillis(CONFIGURED_NAME_TTL))
+    ) {
+      yield* refresh;
+    }
+    return value;
+  });
+});
 
 /**
  * The server's own: the OS's names, its T3 Connect address and tailnet name, the cookie policy's trusted browser origins, and the hosted app for this build's channel.
@@ -76,23 +199,26 @@ export const layer = Layer.effect(
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const hostedApp = yield* agentApprovalAppUrlConfig;
     const origins = new Set([...trustedBrowserOrigins(config), new URL(hostedApp).origin]);
-    const connectHost = yield* endpoint.inspectConnector.pipe(
-      Effect.map((facts) => facts?.hostname ?? undefined),
-      Effect.cachedWithTTL(CONFIGURED_NAME_TTL),
+    const connectHost = yield* staleWhileRevalidate(
+      endpoint.inspectConnector.pipe(Effect.map((facts) => facts?.hostname ?? undefined)),
+      undefined,
     );
     // A machine without Tailscale has no tailnet name; the read fails and names nothing.
-    const tailnetHost = yield* readTailscaleStatus.pipe(
-      Effect.map((status) => status.magicDnsName ?? undefined),
-      Effect.orElseSucceed(() => undefined),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.cachedWithTTL(CONFIGURED_NAME_TTL),
+    const tailnetHost = yield* staleWhileRevalidate(
+      readTailscaleStatus.pipe(
+        Effect.map((status) => status.magicDnsName ?? undefined),
+        Effect.orElseSucceed(() => undefined),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      ),
+      undefined,
     );
     return {
       known: Effect.gen(function* () {
+        const own = machineNames();
         const configured = [yield* connectHost, yield* tailnetHost].flatMap((host) =>
-          host === undefined ? [] : [normalizeHostname(host)],
+          host === undefined ? [] : (canonicalHost(host) ?? []),
         );
-        return { hosts: new Set([...machineHosts(), ...configured]), origins };
+        return { addresses: own.addresses, names: new Set([...own.names, ...configured]), origins };
       }),
     };
   }),

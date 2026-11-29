@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - A raw initiator speaks to the route over a socket.
 import * as NodeCrypto from "node:crypto";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeTimers from "node:timers";
 
@@ -40,7 +41,9 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
@@ -207,6 +210,16 @@ const layerProbeRoutes = Layer.mergeAll(
   ),
 );
 
+// `NodeHttpServer.layerTest`, listening on every IPv4 address in place of loopback alone.
+const layerTestOnEveryAddress = HttpServer.layerTestClient.pipe(
+  Layer.provide(
+    Layer.fresh(FetchHttpClient.layer).pipe(
+      Layer.provide(Layer.succeed(FetchHttpClient.RequestInit)({ keepalive: false })),
+    ),
+  ),
+  Layer.provideMerge(NodeHttpServer.layer(NodeHttp.createServer, { port: 0, host: "0.0.0.0" })),
+);
+
 /**
  * A machine on its own listener. `proof` signs its identity proofs; `channel` is its channel key, or none for a server without the channel, as an older or upstream one.
  */
@@ -218,10 +231,16 @@ export const serveMachine = <E = never, R = never>(options: {
   readonly limits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>;
   /** What the route admits a page from; by default the OS's names and the desktop renderer. */
   readonly origins?: typeof MeshChannelOrigins.MeshChannelOrigins.Service;
+  /** Listens on every IPv4 address, not only loopback, so a test can arrive on another one. */
+  readonly listenOnEveryAddress?: boolean;
   /** More of its routes, as a machine serving linked threads has. */
   readonly routes?: Layer.Layer<never, E, R>;
 }) =>
-  Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
+  Layer.build(
+    Layer.fresh(
+      options.listenOnEveryAddress === true ? layerTestOnEveryAddress : NodeHttpServer.layerTest,
+    ),
+  ).pipe(
     Effect.flatMap((server) =>
       servePeer(
         options.descriptor,
