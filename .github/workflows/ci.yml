@@ -580,6 +580,72 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # The tests whose behaviour depends on the platform (directory junctions, Windows paths and
+  # spawning, the discovery sockets), run on a real Windows runner. Windows is not a fleet
+  # platform, so this is the one job on a GitHub-hosted runner. The network probe records what
+  # Windows reports and does for the multicast calls the mesh transport makes.
+  windows:
+    permissions:
+      contents: read
+    name: Windows
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_server != 'false' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The workspace has paths past the legacy 260-character limit.
+      - name: Enable long paths
+        shell: pwsh
+        run: git config --system core.longpaths true
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3...
+
+      - name: Probe the network stack
+        run: |
+          powershell -NoProfile -Command "Get-NetAdapter -IncludeHidden | Sort-Object ifIndex | Format-Table -AutoSize Name,InterfaceDescription,ifIndex,Status,MacAddress,Virtual,Hidden | Out-String -Width 250"
+          node .github/scripts/network-probe.cjs
+
+      - name: Test server
+        working-directory: apps/server
+        run: >-
+          vp test run
+          src/directoryLink.test.ts
+          src/claudeSessions
+          src/project/AgentSessionScanner.test.ts
+          src/mesh
+          src/environment/DirectEndpoints.test.ts
+          src/startupAccess.test.ts
+          src/process
+          src/processRunner.test.ts
+          src/os-jank.test.ts
+          src/workspace
+
+      - name: Test shared
+        working-directory: packages/shared
+        run: >-
+          vp test run
+          src/atomicWrite.test.ts
+          src/fileLinks.test.ts
+          src/markdownWindowsPaths.test.ts
+          src/nodeRuntime.test.ts
+          src/path.test.ts
+          src/shell.test.ts
+
   # Split out of Check and Test: both paid ~7-9s to install a Rust toolchain
   # for checks that take under 3s, on the critical path of every PR.
   rust:
