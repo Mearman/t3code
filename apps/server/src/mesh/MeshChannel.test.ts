@@ -33,6 +33,7 @@ import {
   persistentState,
   serveMachine,
   trust,
+  holdEntered,
   rawChannel,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
@@ -399,7 +400,7 @@ it.effect("a Request sent to a mesh origin keeps its method, headers and body", 
       const a = yield* linking;
       const entry = yield* entryFor(box, identity, b.url);
       yield* a.channels.setRoutes(() => [entry]);
-      const meshFetch = yield* FetchHttpClient.Fetch.pipe(Effect.provide(a.context));
+      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
       const response = yield* Effect.promise(() =>
         meshFetch(
           new Request(`${meshOriginFor(entry.fingerprint)}/test/echo`, {
@@ -532,6 +533,180 @@ it.effect("requests through the mesh fetch carry on past an anonymous channel's 
         expect(status).toBe(200);
         yield* TestClock.adjust(step);
       }
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("requests in flight as a channel starts to drain are all answered, then it closes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const identity = generateMeshIdentityKeyPair();
+      const anonymous = MeshChannelLimits.defaultValue().anonymous;
+      const b = yield* serveMachine({
+        descriptor: withIdentity(box, identity),
+        proof: identity,
+        channel: certified(identity, box.environmentId),
+        // Only the lifetime ends this channel: its idle limit is out of the way, and with no
+        // keepalive offered, the test clock's jump replays no PINGs that no PONG could answer.
+        limits: { anonymous: { ...anonymous, idleLimit: Duration.days(1) }, features: 0 },
+      });
+      const tap = yield* tapTo(b.url);
+      const a = yield* linking;
+      const entry = yield* entryFor(box, identity, tap.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+      const get = () =>
+        meshFetch(`${meshOriginFor(entry.fingerprint)}/.well-known/t3/environment`).then(
+          (response) => response.status,
+          () => 0,
+        );
+      expect(yield* Effect.promise(get)).toBe(200);
+      const [first] = tap.sockets;
+      if (first === undefined) return yield* Effect.die("no connection");
+      // Listening from now, so a close during the requests below is not missed.
+      const closing = new Promise<void>((resolve) => first.once("close", () => resolve()));
+      const firstClosed = Effect.promise(() => closing);
+      // Past the lifetime: the responder drains while these are already on their way.
+      yield* TestClock.adjust(anonymous.lifetime);
+      const statuses = yield* Effect.promise(() => Promise.all(Array.from({ length: 5 }, get)));
+      expect(statuses).toEqual([200, 200, 200, 200, 200]);
+      // The drained channel closes once its last stream ends, with no clock passing its grace.
+      yield* firstClosed;
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a linked machine's next channel gets past a full anonymous pool on its ticket", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const identity = generateMeshIdentityKeyPair();
+      const b = yield* serveMachine({
+        descriptor: withIdentity(box, identity),
+        proof: identity,
+        channel: certified(identity, box.environmentId),
+        limits: {
+          anonymous: { ...MeshChannelLimits.defaultValue().anonymous, maxOpen: 1, maxPerSource: 1 },
+        },
+      });
+      const tap = yield* tapTo(b.url);
+      const a = yield* linking;
+      const entry = yield* entryFor(box, identity, tap.url);
+      // A dead address first: the ticket waits for the one that answers.
+      yield* a.channels.setRoutes(() => [{ ...entry, urls: ["http://127.0.0.1:1/", tap.url] }]);
+      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+      const session = yield* b.auth.issueMcpClientSession({
+        label: "T3 Code · Laptop",
+        access: "read-only",
+        peerLink: true,
+        client: { deviceType: "bot" },
+      });
+      const authenticated = () =>
+        meshFetch(`${meshOriginFor(entry.fingerprint)}/test/authenticated`, {
+          headers: { authorization: `Bearer ${session.token}` },
+        }).then(
+          (response) => response.status,
+          () => 0,
+        );
+      expect(yield* Effect.promise(authenticated)).toBe(200);
+      // The ticket notice has crossed once a second request on the channel is answered.
+      expect(yield* Effect.promise(authenticated)).toBe(200);
+      // The channel drops, and something else takes the only anonymous slot.
+      const dropped = [...tap.sockets];
+      for (const socket of dropped) socket.destroy();
+      yield* Effect.promise(() =>
+        Promise.all(
+          dropped.map(
+            (socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())),
+          ),
+        ),
+      );
+      const squatter = yield* rawChannel(b.url, identity, box.environmentId);
+      expect(squatter.channel).toBeDefined();
+      expect(yield* Effect.promise(authenticated)).toBe(200);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "a mesh request on https or a port is refused, never handed to the platform's fetch",
+  () =>
+    Effect.gen(function* () {
+      const identity = generateMeshIdentityKeyPair();
+      const b = yield* serveMachine({
+        descriptor: withIdentity(box, identity),
+        proof: identity,
+        channel: certified(identity, box.environmentId),
+      });
+      const a = yield* linking;
+      const entry = yield* entryFor(box, identity, b.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      const fingerprint = entry.fingerprint;
+      const reached: Array<string> = [];
+      const meshFetch = a.channels.fetchVia((input) => {
+        reached.push(String(input instanceof Request ? input.url : input));
+        return Promise.resolve(new Response("in clear"));
+      });
+      const host = new URL(meshOriginFor(fingerprint)).host;
+      for (const url of [`https://${host}/`, `http://${host}:8080/`]) {
+        const outcome = yield* Effect.promise(() =>
+          meshFetch(url).then(
+            () => "answered",
+            () => "refused",
+          ),
+        );
+        expect(outcome).toBe("refused");
+      }
+      expect(reached).toEqual([]);
+      // The same machine, by its plain mesh origin, answers: the refusals were the guard's.
+      const plain = yield* Effect.promise(() =>
+        meshFetch(`${meshOriginFor(fingerprint)}/.well-known/t3/environment`).then(
+          (response) => response.status,
+        ),
+      );
+      expect(plain).toBe(200);
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a drained channel with a stream still open closes as soon as that stream ends", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const identity = generateMeshIdentityKeyPair();
+      const anonymous = MeshChannelLimits.defaultValue().anonymous;
+      const b = yield* serveMachine({
+        descriptor: withIdentity(box, identity),
+        proof: identity,
+        channel: certified(identity, box.environmentId),
+        limits: { anonymous: { ...anonymous, idleLimit: Duration.days(1) }, features: 0 },
+      });
+      const tap = yield* tapTo(b.url);
+      const a = yield* linking;
+      const entry = yield* entryFor(box, identity, tap.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+      const origin = meshOriginFor(entry.fingerprint);
+      // Held past the lifetime by a second, well inside the drain grace.
+      const holdMs = Duration.toMillis(anonymous.lifetime) + 1_000;
+      const entered = holdEntered("drained-stream");
+      const held = meshFetch(`${origin}/test/hold?ms=${holdMs}&id=drained-stream`).then(
+        (response) => response.status,
+        () => 0,
+      );
+      yield* Effect.promise(() => entered);
+      const [first] = tap.sockets;
+      if (first === undefined) return yield* Effect.die("no connection");
+      const closing = new Promise<void>((resolve) => first.once("close", () => resolve()));
+      yield* TestClock.adjust(anonymous.lifetime);
+      // Answered on a fresh channel, so the first is draining by now, its held stream still open.
+      expect(
+        yield* Effect.promise(() =>
+          meshFetch(`${origin}/.well-known/t3/environment`).then((response) => response.status),
+        ),
+      ).toBe(200);
+      expect(first.destroyed).toBe(false);
+      yield* TestClock.adjust(Duration.seconds(1));
+      expect(yield* Effect.promise(() => held)).toBe(200);
+      // Closed once that stream ended, with no clock passing the grace.
+      yield* Effect.promise(() => closing);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

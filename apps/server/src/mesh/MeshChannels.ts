@@ -36,7 +36,9 @@ import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
-import { MeshStreamSocket } from "./MeshStreamSocket.ts";
+import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
+
+const isMeshStreamReset = Schema.is(MeshStreamReset);
 
 /** Where an identity can be reached: the key pinned for it and the addresses to try. */
 export interface MeshRoute {
@@ -93,7 +95,6 @@ interface LiveChannel {
   readonly channel: MeshChannel;
 }
 
-/** Opens the channel at one address, or fails with why not. Nothing but the handshake is sent. */
 /** What a responder tells the initiator on a control stream, and what the initiator holds for it. */
 interface DialHooks {
   readonly onClosed: (channel: MeshChannel) => void;
@@ -120,6 +121,7 @@ export interface MeshRouteFailure {
 
 const decoder = new TextDecoder();
 
+/** Opens the channel at one address, or fails with why not. Nothing but the handshake is sent. */
 const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHooks) =>
   new Promise<LiveChannel>((resolve, reject) => {
     const target = URL.parse(url);
@@ -268,12 +270,21 @@ const bodyOf = (response: NodeHttp.IncomingMessage) =>
     },
   });
 
-/** One request over a fresh stream of `channel`, answered as `fetch` would. */
-const send = (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) =>
+/**
+ * One request over a fresh stream of `channel`, answered as `fetch` would. `onStreamClosed` runs
+ * once the stream is gone, its whole response read or the request abandoned.
+ */
+const send = (
+  channel: MeshChannel,
+  outgoing: Request,
+  body: Uint8Array | undefined,
+  onStreamClosed: () => void,
+) =>
   new Promise<Response>((resolve, reject) => {
     const url = new URL(outgoing.url);
     const method = outgoing.method;
     const stream = new MeshStreamSocket(channel);
+    stream.once("close", onStreamClosed);
     stream.attach(channel.open("http", EMPTY, stream.handlers));
     const request = NodeHttp.request({
       method,
@@ -346,9 +357,9 @@ const makeMeshChannels = (options: {
     const failures: Array<MeshChannelFailure> = [];
     for (const url of route.urls) {
       try {
+        // Kept until a handshake succeeds with it: a dead address or a refusal spends nothing.
         const ticket = tickets.get(key);
-        tickets.delete(key);
-        return await dial(url, route, options.nowSeconds(), {
+        const live = await dial(url, route, options.nowSeconds(), {
           ...hooks,
           ticket,
           onTicket: (issued) => tickets.set(key, issued),
@@ -359,6 +370,8 @@ const makeMeshChannels = (options: {
               url: failedUrl,
             }),
         });
+        if (ticket !== undefined && tickets.get(key) === ticket) tickets.delete(key);
+        return live;
       } catch (error) {
         failures.push(isMeshChannelError(error) ? error.failure : "unreachable");
       }
@@ -374,15 +387,26 @@ const makeMeshChannels = (options: {
     const route = resolveRoute(key);
     if (route === undefined) return Promise.reject(channelError("no_route"));
     // A closed, failed or draining channel leaves the cache, so the next request opens a fresh one;
-    // a draining one keeps serving the streams already on it until the responder closes it.
+    // a draining one serves the streams already on it, and this side closes it once it is empty.
     const uncache = () => {
       if (open.get(key) === opening) open.delete(key);
+    };
+    const drain = () => {
+      uncache();
+      void opening.then(({ channel }) => {
+        draining.add(channel);
+        if (channel.streams === 0) channel.close();
+      });
     };
     const forget = (closed?: MeshChannel) => {
       if (closed !== undefined) live.delete(closed);
       uncache();
     };
-    const opening = establish(route, key, { onClosed: forget, onDrain: uncache });
+    const opening = establish(route, key, { onClosed: forget, onDrain: drain });
+    void opening.then(
+      ({ channel }) => drains.set(channel, drain),
+      () => undefined,
+    );
     open.set(key, opening);
     opening.then(
       ({ channel }) => {
@@ -409,10 +433,26 @@ const makeMeshChannels = (options: {
       const body =
         outgoing.body === null ? undefined : new Uint8Array(await outgoing.arrayBuffer());
       const live = await connect(fingerprint);
-      return send(live.channel, outgoing, body);
+      try {
+        return await sendOn(live.channel, outgoing, body);
+      } catch (error) {
+        // A stream the responder refused never reached its listener, as when the channel began
+        // draining while it was on the way; it is sent once more, on a fresh channel.
+        if (!isMeshStreamReset(error) || error.code !== "refused") throw error;
+        // A refusal means the channel takes no more streams, even if its notice is still on the way.
+        drains.get(live.channel)?.();
+        return sendOn((await connect(fingerprint)).channel, outgoing, body);
+      }
     };
-  // Anything not on the mesh goes to the platform's fetch.
-  const fetch = fetchVia(globalThis.fetch);
+
+  // Channels told to drain: each is closed by this side once its last stream ends.
+  const draining = new WeakSet<MeshChannel>();
+  // How each open channel is put into draining, by its notice or a refused stream.
+  const drains = new WeakMap<MeshChannel, () => void>();
+  const sendOn = (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) =>
+    send(channel, outgoing, body, () => {
+      if (draining.has(channel) && channel.streams === 0) channel.close();
+    });
 
   /** The addresses known for the identity of `fingerprint`, heard or remembered. */
   const addressesOf = (fingerprint: string) => resolveRoute(fingerprint)?.urls ?? [];
@@ -426,7 +466,6 @@ const makeMeshChannels = (options: {
 
   return {
     connect,
-    fetch,
     fetchVia,
     closeAll,
     addressesOf,
@@ -483,14 +522,13 @@ export class MeshChannels extends Context.Service<
     readonly fetchVia: (base: typeof globalThis.fetch) => typeof globalThis.fetch;
     /**
      * Each route whose channel missed too many keepalives in a row, for whatever chooses routes to
-     * mark failed (nothing on this branch reads it yet). The channel is already closed, so the
-     * next request opens another.
+     * mark failed. The channel is already closed, so the next request opens another.
      */
     readonly routeFailures: Stream.Stream<MeshRouteFailure>;
   }
 >()("t3/mesh/MeshChannels") {}
 
-/** The channels, and the `fetch` that sends mesh origins through them. */
+/** The channels; `layerHttpClient` is the client that sends mesh origins through them. */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const clock = yield* Clock.Clock;
@@ -543,7 +581,6 @@ export const layer = Layer.unwrap(
           }),
         }),
       ),
-      Layer.succeed(FetchHttpClient.Fetch, channels.fetch),
     );
   }),
 );
