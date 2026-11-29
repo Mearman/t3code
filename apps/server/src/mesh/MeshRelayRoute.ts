@@ -164,6 +164,16 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
   // its owner's choice.
   const privateOnly = deps.config.privateNetworkOnly === true && current.meshRelayEnabled !== true;
   if (isTarget && privateOnly) return refuse("private_network_only");
+  // What lets this machine take the request no longer holding ends what it took.
+  const revoked = deps.settings.streamChanges.pipe(
+    Stream.filter(
+      (changed) =>
+        !changed.linkedEnvironmentsEnabled ||
+        (!changed.meshRelayEnabled && (!isTarget || deps.config.privateNetworkOnly === true)),
+    ),
+    Stream.take(1),
+    Stream.runDrain,
+  );
   const sessionId = session.value.sessionId;
   // A relay asking onward names its caller, so the callers behind it share its session's slots
   // and none takes them all. A session naming callers of its own gets no more than its share.
@@ -174,17 +184,8 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
   // The session that asked going away ends what it holds, as relay or as target.
   const unlinked = deps.sessions.awaitInvalidation(sessionId).pipe(Effect.ignore);
   return yield* Effect.gen(function* () {
+    const ended = Effect.raceFirst(unlinked, revoked);
     if (!isTarget) {
-      const ended = Effect.raceFirst(
-        unlinked,
-        deps.settings.streamChanges.pipe(
-          Stream.filter(
-            (changed) => !changed.linkedEnvironmentsEnabled || !changed.meshRelayEnabled,
-          ),
-          Stream.take(1),
-          Stream.runDrain,
-        ),
-      );
       return yield* relayOnward(
         deps.relay,
         request,
@@ -210,7 +211,7 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
       release: () => {},
       authenticated: true,
       ticket: undefined,
-    }).pipe(Effect.scoped, Effect.raceFirst(unlinked), Effect.ignoreCause);
+    }).pipe(Effect.scoped, Effect.raceFirst(ended), Effect.ignoreCause);
     return HttpServerResponse.empty();
   }).pipe(Effect.ensuring(Effect.sync(() => lease.release())));
 });

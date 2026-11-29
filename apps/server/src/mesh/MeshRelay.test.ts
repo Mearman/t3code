@@ -451,6 +451,22 @@ it.live("a relayed channel ends when relaying is turned off or the caller is unl
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.live("a private-network target ends the relayed channels it holds when relaying is turned off", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", { privateNetworkOnly: true, relayEnabled: true });
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      // B goes on relaying, so only C ending the channel closes it, as it closes what C keeps.
+      const closed = Deferred.await(yield* liveChannelThrough(a, b, c));
+      yield* c.served.settings.updateSettings({ meshRelayEnabled: false });
+      yield* closed;
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.live("a relay releases a caller's slot when its relayed channel ends", () =>
   Effect.scoped(
     Effect.gen(function* () {
