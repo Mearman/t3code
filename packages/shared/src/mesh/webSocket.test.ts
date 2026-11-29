@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import type { HttpResponseHead } from "./http1.ts";
 import {
@@ -204,6 +205,7 @@ describe("reading WebSocket frames from a server", () => {
     ],
     ["a fragmented ping", serverFrame({ opcode: 9, fin: false })],
     ["a fragmented close", serverFrame({ opcode: 8, fin: false })],
+    ["a fragmented pong", serverFrame({ opcode: 10, fin: false })],
     ["a ping over 125 bytes", serverFrame({ opcode: 9, payload: new Uint8Array(126) })],
     [
       "a 16-bit length under 126",
@@ -336,6 +338,21 @@ describe("the opening handshake", () => {
     ["a protocol when none was offered", head([...good, ["sec-websocket-protocol", "a"]]), []],
     ["two protocols", head([...good, ["sec-websocket-protocol", "a, b"]]), ["a", "b"]],
     ["a status other than 101", { ...head(good), status: 200 }, []],
+    ["any extension at all", head([...good, ["sec-websocket-extensions", "x-other"]]), []],
+    [
+      "the accept value in another case",
+      head([
+        good[0],
+        good[1],
+        ["sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".toLowerCase()],
+      ]),
+      [],
+    ],
+    [
+      "an upgrade token with a no-break space",
+      head([["upgrade", "websocket\u00a0"], good[1], good[2]]),
+      [],
+    ],
   ] as const)("refuses %s", (_name, answer, offered) => {
     expect(failureOf(() => checkWebSocketHandshake(answer, KEY, offered))).toEqual({
       reason: "handshake_failed",
@@ -361,5 +378,63 @@ describe("opcodes", () => {
             0) & 0x0f,
       ),
     ).toEqual([0, 1, 2, 8, 9, 10]);
+  });
+});
+
+const lengthOf = (value: unknown) =>
+  value instanceof Uint8Array || Array.isArray(value) ? value.length : 0;
+
+describe("what the inspection found in the frame reader", () => {
+  it("holds no more than the bytes that have arrived, whatever length a header declares", () => {
+    const reader = createWebSocketFrameReader({ role: "client" });
+    const before = process.memoryUsage().arrayBuffers;
+    // A 60 MiB binary frame's header, with no payload behind it.
+    reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0x03, 0xc0, 0, 0));
+    expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(1024 * 1024);
+  });
+
+  it("copies a fragmented message's payload once, into the message", () => {
+    const part = new Uint8Array(10_000).fill(5);
+    const input = joined(
+      serverFrame({ opcode: 2, fin: false, payload: part }),
+      serverFrame({ opcode: 0, fin: false, payload: part }),
+      serverFrame({ opcode: 0, payload: part }),
+    );
+    const set = vi.spyOn(Uint8Array.prototype, "set");
+    const slice = vi.spyOn(Uint8Array.prototype, "slice");
+    try {
+      const events = createWebSocketFrameReader({ role: "client" }).push(input);
+      expect(events).toMatchObject([{ type: "binary" }]);
+      const copied =
+        set.mock.calls.reduce((total, [source]) => total + lengthOf(source), 0) +
+        slice.mock.results.reduce((total, result) => total + lengthOf(result.value), 0);
+      expect(copied).toBeLessThanOrEqual(3 * part.length + 64);
+    } finally {
+      set.mockRestore();
+      slice.mockRestore();
+    }
+  });
+
+  it("counts no control frame against the message bound", () => {
+    const events = createWebSocketFrameReader({ role: "client", maxMessageBytes: 10 }).push(
+      joined(
+        serverFrame({ opcode: 2, fin: false, payload: new Uint8Array(8) }),
+        serverFrame({ opcode: 9, payload: new Uint8Array(5) }),
+        serverFrame({ opcode: 0, payload: new Uint8Array(2) }),
+      ),
+    );
+    expect(events.map((event) => event.type)).toEqual(["ping", "binary"]);
+  });
+
+  it.each([
+    ["maxFrameBytes", 1.5],
+    ["maxFrameBytes", Number.NaN],
+    ["maxMessageBytes", -1],
+    ["maxMessageBytes", Number.POSITIVE_INFINITY],
+  ])("refuses %s of %d", (name, value) => {
+    expect(failureOf(() => createWebSocketFrameReader({ role: "client", [name]: value }))).toEqual({
+      reason: "invalid_input",
+      closeCode: undefined,
+    });
   });
 });
