@@ -25,7 +25,8 @@ const unframe = (framed: Uint8Array) => {
  */
 export function meshChannelPair(
   options: {
-    readonly accept?: (streamId: number) => MeshChannelStreamHandlers;
+    /** Decides each stream the initiator opens; `undefined` refuses it, as a draining responder does. */
+    readonly accept?: (streamId: number) => MeshChannelStreamHandlers | undefined;
   } = {},
 ) {
   // Every feature both ends support, as two current peers agree; nothing calls `keepaliveTick`, so no keepalive is ever sent.
