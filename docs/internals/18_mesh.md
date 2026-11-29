@@ -368,14 +368,24 @@ one link or all of them, and is safe to run again.
 - **Same credentials.** A link session's token is not bound to the origin it was issued at, so
   the link keeps its token, access and dates and only its addresses change. No pairing code is
   needed, and none is sent.
-- **Which identity.** The link's stored key, or else the key its machine proves over the tunnel
-  now. The tunnel is this machine's trusted route to it, so that proof binds the key to the linked
-  machine. The machine must be heard with that key; heard with another, nothing is sent.
-- **Verified first.** With the tunnel link untouched, the channel opens to that identity, the
-  machine answers and proves it inside the channel, and a thread read with the link's own token
-  succeeds there. Only then does one transaction replace the loopback addresses with the mesh
-  origin and store the key and the heard addresses. Any failure, or a link changed meanwhile,
-  leaves the link as it was. A dry run stops before the channel.
+- **Which identity.** The link's stored key, or else the key whatever answers at the tunnel's
+  loopback port proves now. That is pinning on first use: it binds the key to whoever holds that
+  port at the time, not to the machine the link was made with. A local process holding the port
+  while the tunnel is down, announcing the link's environment id, would be pinned, and re-linking
+  the real machine then needs an unlink first. That process can already take the link's token in
+  clear today, since a tunnel link is plain http checked only by environment id, so pinning makes
+  the same exposure lasting rather than new. The machine must be heard with that key; heard with
+  another, nothing is sent.
+- **Verified first.** With the tunnel link untouched, the channel opens to that identity (it ends
+  only at that key), the machine answers as itself there, and a thread read with the link's own
+  token succeeds within a bound, tried once more if its channel ended under it. Only then does one
+  transaction replace the loopback addresses with the mesh origin and store the key and the heard
+  addresses, refused if the link changed, was linked again or keeps another key. Any failure
+  leaves the link as it was and is that machine's outcome; `--all` carries on. A dry run stops
+  before the channel.
+- **Going back.** There is no reverse command: unlink, then link again over the tunnel with a new
+  pairing code. Linking at the old loopback address while the mesh link stands is refused as
+  already linked at another address.
 - **Outside T3.** The ssh tunnel itself is left running for whatever started it to stop.
 - **Known limit.** Migration and trust need the machine to be heard, and discovery does not cross
   routed networks, so machines that share only a tailnet keep their links, and `peerOrigin` keeps
