@@ -30,7 +30,7 @@ import {
   serveMachine,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
-import { machineHosts } from "./MeshChannelOrigins.ts";
+import { machineNames } from "./MeshChannelOrigins.ts";
 import { MeshChannelLimits } from "./MeshChannelRoute.ts";
 import {
   clientFrame,
@@ -416,15 +416,28 @@ describe("message boundaries", () => {
 });
 
 describe("origins", () => {
-  const ownNames = () => [
-    "localhost",
-    "127.0.0.1",
-    "127.1.2.3",
-    "[::1]",
-    NodeOS.hostname(),
-    `${NodeOS.hostname()}.local`,
-    ...machineHosts().map((host) => (host.includes(":") ? `[${host}]` : host)),
-  ];
+  /** This machine's first non-loopback IPv4 address; the tests that need one fail where none exists. */
+  const lanAddress = () => {
+    const address = Object.values(NodeOS.networkInterfaces())
+      .flatMap((entries) => entries ?? [])
+      .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+    if (address === undefined) throw new Error("This machine has no non-loopback IPv4 address.");
+    return address;
+  };
+
+  /**
+   * A page at `origin` whose browser dialled `via` on the machine's port, sending `host` as its `Host` (by default the address it dialled), so `via` is the connection's local address and, for a LAN address, its peer too.
+   */
+  const pageAt = (
+    b: Machine,
+    origin: string,
+    options: { readonly via: string; readonly host?: string; readonly headers?: string },
+  ) =>
+    rawChannel(`http://${options.via}:${b.port}`, b.identity, box.environmentId, {
+      transport: "websocket",
+      host: options.host ?? `${options.via}:${b.port}`,
+      headers: `Origin: ${origin}\r\n${options.headers ?? ""}`,
+    });
 
   it.effect.each(MESH_TRANSPORTS)(
     "refuses a rebinding page before admission, whatever its Host says (%s)",
@@ -456,33 +469,108 @@ describe("origins", () => {
   );
 
   it.effect.each([
-    ["null", "null"],
-    ["a file page", "file://"],
-    ["another site", "https://example.com"],
-    ["a look-alike of a known name", `http://${NodeOS.hostname()}.attacker.example`],
-    ["another hosted app", "https://evil.t3.codes"],
-  ] as const)("refuses %s as the Origin", ([, origin]) =>
+    { name: "null", origin: () => "null" },
+    { name: "an empty host", origin: () => "http://" },
+    { name: "a file page", origin: () => "file://" },
+    { name: "another site", origin: () => "https://example.com" },
+    {
+      name: "a look-alike of a known name",
+      origin: () => `http://${NodeOS.hostname()}.attacker.example`,
+    },
+    { name: "another hosted app", origin: () => "https://evil.t3.codes" },
+  ])("refuses $name as the Origin", ({ origin }) =>
     live(
       Effect.gen(function* () {
         const b = yield* machine();
-        expect(statusOf(yield* openWs(b, { headers: `Origin: ${origin}\r\n` }))).toBe(403);
+        expect(statusOf(yield* pageAt(b, origin(), { via: "127.0.0.1" }))).toBe(403);
       }),
     ),
   );
 
-  it.effect("admits every name this machine knows for itself, on any port", () =>
+  it.effect("refuses a page from another port on this machine", () =>
     live(
       Effect.gen(function* () {
-        const b = yield* machine({ limits: ROOMY });
-        for (const name of ownNames()) {
-          for (const port of [b.port, 9]) {
-            const raw = yield* openWs(b, { headers: `Origin: http://${name}:${port}\r\n` });
-            expect(raw.channel, `${name}:${port}`).toBeDefined();
-            raw.socket.destroy();
-          }
+        const b = yield* machine();
+        const other = b.port === 5173 ? 5174 : 5173;
+        expect(statusOf(yield* pageAt(b, `http://127.0.0.1:${other}`, { via: "127.0.0.1" }))).toBe(
+          403,
+        );
+        expect(
+          statusOf(
+            yield* pageAt(b, `http://localhost:${other}`, {
+              via: "127.0.0.1",
+              host: `localhost:${b.port}`,
+            }),
+          ),
+        ).toBe(403);
+      }),
+    ),
+  );
+
+  it.effect("refuses a loopback Origin from a peer that is not on loopback", () =>
+    live(
+      Effect.gen(function* () {
+        const b = yield* machine({ listenOnEveryAddress: true });
+        // A page at localhost on another machine, whose browser reached this one by its address.
+        for (const origin of [`http://localhost:${b.port}`, `http://127.0.0.1:${b.port}`]) {
+          const page = yield* pageAt(b, origin, {
+            via: lanAddress(),
+            host: new URL(origin).host,
+          });
+          expect(statusOf(page), origin).toBe(403);
         }
       }),
     ),
+  );
+
+  it.effect("refuses an address Origin that arrived on another local address", () =>
+    live(
+      Effect.gen(function* () {
+        const b = yield* machine({ listenOnEveryAddress: true });
+        const lan = `${lanAddress()}:${b.port}`;
+        // Origin and Host both name the LAN address, but the connection arrived on loopback.
+        expect(statusOf(yield* pageAt(b, `http://${lan}`, { via: "127.0.0.1", host: lan }))).toBe(
+          403,
+        );
+      }),
+    ),
+  );
+
+  it.effect("refuses a name Origin for a host the browser did not dial", () =>
+    live(
+      Effect.gen(function* () {
+        const b = yield* machine({ listenOnEveryAddress: true });
+        const name = NodeOS.hostname().toLowerCase();
+        for (const origin of [`http://${name.split(".")[0]}.local:5173`, `http://${name}`]) {
+          expect(statusOf(yield* pageAt(b, origin, { via: lanAddress() })), origin).toBe(403);
+        }
+      }),
+    ),
+  );
+
+  it.effect(
+    "admits a page whose Origin is the host it dialled and where it arrived, for each kind of name",
+    () =>
+      live(
+        Effect.gen(function* () {
+          const b = yield* machine({ limits: ROOMY, listenOnEveryAddress: true });
+          const name = NodeOS.hostname().toLowerCase();
+          const local = `${name.split(".")[0]}.local`;
+          for (const [via, hostName] of [
+            ["127.0.0.1", "localhost"],
+            ["127.0.0.1", "127.0.0.1"],
+            [lanAddress(), lanAddress()],
+            [lanAddress(), name],
+            [lanAddress(), local],
+            ["127.0.0.1", name],
+          ] as const) {
+            const origin = `http://${hostName}:${b.port}`;
+            const page = yield* pageAt(b, origin, { via, host: `${hostName}:${b.port}` });
+            expect(page.channel, `${origin} via ${via}`).toBeDefined();
+            page.socket.destroy();
+          }
+        }),
+      ),
   );
 
   it.effect(
@@ -490,73 +578,70 @@ describe("origins", () => {
     () =>
       live(
         Effect.gen(function* () {
-          const b = yield* machine({ limits: ROOMY });
-          // `ws://host:port` becomes `http://host:port`; Android keeps a default port the Host drops.
-          const dialled = new URL(b.url);
-          const derived = [
-            `http://${dialled.host}`,
-            ...machineHosts()
-              .filter((host) => !host.includes(":"))
-              .map((host) => `http://${host}:80`),
-          ];
-          for (const origin of derived) {
-            const raw = yield* openWs(b, { headers: `Origin: ${origin}\r\n` });
-            expect(raw.channel, origin).toBeDefined();
-            raw.socket.destroy();
-          }
+          const b = yield* machine({ listenOnEveryAddress: true });
+          // `ws://<address>:<port>` from the pairing link becomes `Origin: http://<address>:<port>`.
+          const page = yield* pageAt(b, `http://${lanAddress()}:${b.port}`, { via: lanAddress() });
+          expect(page.channel).toBeDefined();
         }),
       ),
   );
 
-  it.effect(
-    "admits the desktop renderer, and configured names and origins the server provides",
-    () =>
-      live(
-        Effect.gen(function* () {
-          const b = yield* machine({
-            limits: ROOMY,
-            origins: {
-              known: Effect.succeed({
-                hosts: new Set([
-                  ...machineHosts(),
-                  "box.example-tailnet.ts.net",
-                  "box.t3-connect.example",
-                ]),
-                origins: new Set([...DESKTOP_RENDERER_ORIGINS, "https://app.t3.codes"]),
-              }),
-            },
-          });
-          for (const origin of [
-            ...DESKTOP_RENDERER_ORIGINS,
-            "https://app.t3.codes",
-            "http://box.example-tailnet.ts.net:3773",
-            "https://box.t3-connect.example",
-          ]) {
-            const raw = yield* openWs(b, { headers: `Origin: ${origin}\r\n` });
-            expect(raw.channel, origin).toBeDefined();
-            raw.socket.destroy();
-          }
-          // A hosted app on another build channel is not this server's.
-          expect(
-            statusOf(yield* openWs(b, { headers: "Origin: https://nightly.app.t3.codes\r\n" })),
-          ).toBe(403);
-        }),
-      ),
+  it.effect("admits trusted origins anywhere, and configured names only where they arrive", () =>
+    live(
+      Effect.gen(function* () {
+        const b = yield* machine({
+          limits: ROOMY,
+          origins: {
+            known: Effect.succeed({
+              ...machineNames(),
+              names: new Set([...machineNames().names, "box.example-tailnet.ts.net"]),
+              origins: new Set([...DESKTOP_RENDERER_ORIGINS, "https://app.t3.codes"]),
+            }),
+          },
+        });
+        for (const origin of [...DESKTOP_RENDERER_ORIGINS, "https://app.t3.codes"]) {
+          const raw = yield* pageAt(b, origin, { via: "127.0.0.1", host: "anything.example" });
+          expect(raw.channel, origin).toBeDefined();
+          raw.socket.destroy();
+        }
+        // Tailscale Serve: a loopback proxy that names the page's host in X-Forwarded-Host.
+        const served = yield* pageAt(b, "https://box.example-tailnet.ts.net", {
+          via: "127.0.0.1",
+          headers: "X-Forwarded-Host: box.example-tailnet.ts.net\r\n",
+        });
+        expect(served.channel).toBeDefined();
+        // A page behind that proxy at another machine's localhost names neither the proxy nor its own host.
+        const proxiedLocalhost = yield* pageAt(b, "http://localhost:5173", {
+          via: "127.0.0.1",
+          headers: "X-Forwarded-Host: box.example-tailnet.ts.net\r\n",
+        });
+        expect(statusOf(proxiedLocalhost)).toBe(403);
+        // A hosted app on another build channel is not this server's.
+        expect(
+          statusOf(yield* pageAt(b, "https://nightly.app.t3.codes", { via: "127.0.0.1" })),
+        ).toBe(403);
+      }),
+    ),
   );
 
   it.effect("cannot let a page's channels starve a ticketless client from the same address", () =>
     live(
       Effect.gen(function* () {
-        const b = yield* machine();
+        const b = yield* machine({ listenOnEveryAddress: true });
         // A page the user visits shares the user's own source address.
         for (let index = 0; index < 4 * BURST_BOUND; index += 1) {
-          const page = yield* openWs(b, { headers: "Origin: https://attacker.example\r\n" });
+          const page = yield* pageAt(b, "https://attacker.example", { via: lanAddress() });
           expect(statusOf(page)).toBe(403);
         }
         // The user's own client, with no ticket, still has its whole share.
         const held = [];
         for (let index = 0; index < PER_SOURCE_BOUND; index += 1) {
-          const own = yield* openWs(b);
+          const own = yield* rawChannel(
+            `http://${lanAddress()}:${b.port}`,
+            b.identity,
+            box.environmentId,
+            { transport: "websocket" },
+          );
           expect(own.channel).toBeDefined();
           held.push(own);
         }
