@@ -66,6 +66,11 @@ describe("discovery source filter", () => {
  */
 const realSockets = () => {
   const receivers = new Map<NodeDgram.SocketType, NodeDgram.Socket>();
+  const receiverOf = (type: NodeDgram.SocketType) => {
+    const receiver = receivers.get(type);
+    if (receiver === undefined) throw new Error(`The transport opened no ${type} receiver.`);
+    return receiver;
+  };
   return {
     options: {
       port: 0,
@@ -77,13 +82,47 @@ const realSockets = () => {
         return socket;
       },
     },
-    port: (type: NodeDgram.SocketType) => {
-      const receiver = receivers.get(type);
-      if (receiver === undefined) throw new Error(`The transport opened no ${type} receiver.`);
-      return receiver.address().port;
-    },
+    port: (type: NodeDgram.SocketType) => receiverOf(type).address().port,
+    /** Waits until the `type` receiver has read everything sent to it before this call. */
+    caughtUp: (type: NodeDgram.SocketType) =>
+      Effect.suspend(() => {
+        const receiver = receiverOf(type);
+        // No test lists loopback, so the transport drops this one.
+        const loopback = type === "udp6" ? "::1" : "127.0.0.1";
+        const arrived = Deferred.makeUnsafe<void>();
+        receiver.on("message", (message) => {
+          if (message.toString() === "caught up") Deferred.doneUnsafe(arrived, Effect.void);
+        });
+        return sendFrom(loopback, loopback, receiver.address().port, "caught up").pipe(
+          Effect.andThen(Deferred.await(arrived)),
+        );
+      }),
   };
 };
+
+/**
+ * Has the transport read `interfaces` often, and says when it has since run a whole sync. By then it
+ * has also handed on whatever its sockets had read, so a test asserts on that instead of waiting for
+ * a datagram that may never come.
+ */
+const polledInterfaces = (interfaces: () => Interfaces) =>
+  Effect.gen(function* () {
+    const reads = yield* Queue.unbounded<void>();
+    return {
+      options: {
+        pollInterval: "10 millis",
+        networkInterfaces: () => {
+          Queue.offerUnsafe(reads, undefined);
+          return interfaces();
+        },
+      } as const,
+      // The second read starts only once the sync that made the first has ended.
+      synced: Queue.clear(reads).pipe(
+        Effect.andThen(Queue.take(reads)),
+        Effect.andThen(Queue.take(reads)),
+      ),
+    };
+  });
 
 const sendFrom = (address: string, to: string, port: number, text: string) =>
   Effect.callback<void, Error>((resume) => {
@@ -134,15 +173,16 @@ describe("UDP discovery transport", () => {
         const host = hostInterface();
         const sockets = realSockets();
         // Only the real interface is listed, so loopback is not one of this machine's networks.
-        const only: Interfaces = { [host.name]: [host.entry] };
-        const { received } = yield* openWith({ ...sockets.options, networkInterfaces: () => only });
+        const polls = yield* polledInterfaces(() => ({ [host.name]: [host.entry] }));
+        const { received } = yield* openWith({ ...sockets.options, ...polls.options });
         const port = sockets.port("udp4");
         yield* sendFrom("127.0.0.1", "127.0.0.1", port, "from loopback");
         yield* sendFrom(host.entry.address, host.entry.address, port, "from the network");
-        expect(yield* Queue.take(received)).toEqual({
-          text: "from the network",
-          source: host.entry.address,
-        });
+        yield* sockets.caughtUp("udp4");
+        yield* polls.synced;
+        expect(yield* Queue.clear(received)).toEqual([
+          { text: "from the network", source: host.entry.address },
+        ]);
       }),
     ),
   );
@@ -232,17 +272,16 @@ describe("UDP discovery transport", () => {
       Effect.gen(function* () {
         const host = hostInterface();
         const sockets = realSockets();
-        const holding = yield* Deferred.make<void>();
         const gate = yield* Deferred.make<void>();
-        const done = yield* Deferred.make<void>();
+        const polls = yield* polledInterfaces(() => ({ [host.name]: [host.entry] }));
         const received: Array<string> = [];
         const receiveBuffer = 4;
         const transport = yield* MeshDiscoveryTransport.pipe(
           Effect.provide(
             udpLayer({
               ...sockets.options,
+              ...polls.options,
               receiveBuffer,
-              networkInterfaces: () => ({ [host.name]: [host.entry] }),
             }),
           ),
         );
@@ -251,26 +290,25 @@ describe("UDP discovery transport", () => {
             Effect.gen(function* () {
               const text = new TextDecoder().decode(bytes);
               received.push(text);
-              if (text === "hold") {
-                yield* Deferred.succeed(holding, undefined);
-                yield* Deferred.await(gate);
-              }
-              if (text === "last") yield* Deferred.succeed(done, undefined);
+              if (text === "hold") yield* Deferred.await(gate);
             }),
           onNetworkChange: Effect.void,
         });
         const port = sockets.port("udp4");
         yield* sendFrom(host.entry.address, host.entry.address, port, "hold");
+        yield* sockets.caughtUp("udp4");
+        yield* polls.synced;
         // The handler is busy now, so what follows waits in the inbox of four.
-        yield* Deferred.await(holding);
+        expect(received).toEqual(["hold"]);
         yield* sendFrom(host.entry.address, host.entry.address, port, "genuine");
         // More than the inbox holds, from a source on no listed network.
         for (let index = 0; index < receiveBuffer * 10; index++) {
           yield* sendFrom("127.0.0.1", "127.0.0.1", port, "flood");
         }
         yield* sendFrom(host.entry.address, host.entry.address, port, "last");
+        yield* sockets.caughtUp("udp4");
         yield* Deferred.succeed(gate, undefined);
-        yield* Deferred.await(done);
+        yield* polls.synced;
         expect(received).toEqual(["hold", "genuine", "last"]);
       }),
     ),
@@ -284,11 +322,8 @@ describe("UDP discovery transport", () => {
         const calls: Array<string> = [];
         let present = true;
         let netmask = host.entry.netmask;
-        const reads = yield* Queue.unbounded<void>();
-        // The read after the next one starts only when the next one's whole sync has ended.
-        const synced = Queue.clear(reads).pipe(
-          Effect.andThen(Queue.take(reads)),
-          Effect.andThen(Queue.take(reads)),
+        const polls = yield* polledInterfaces(() =>
+          present ? { [host.name]: [{ ...host.entry, netmask }] } : {},
         );
         const changes = yield* Ref.make(0);
         const vias: Array<string> = [];
@@ -296,11 +331,7 @@ describe("UDP discovery transport", () => {
           Effect.provide(
             udpLayer({
               ...options,
-              pollInterval: "10 millis",
-              networkInterfaces: () => {
-                Queue.offerUnsafe(reads, undefined);
-                return present ? { [host.name]: [{ ...host.entry, netmask }] } : {};
-              },
+              ...polls.options,
               createSocket: (socketOptions) => {
                 const socket = options.createSocket(socketOptions);
                 const role = socketOptions.reuseAddr === true ? "receiver" : "sender";
@@ -337,7 +368,7 @@ describe("UDP discovery transport", () => {
         expect(yield* Ref.get(changes)).toBe(1);
 
         present = false;
-        yield* synced;
+        yield* polls.synced;
         expect(calls).toEqual([
           `join ${host.entry.address}`,
           `leave ${host.entry.address}`,
@@ -348,14 +379,14 @@ describe("UDP discovery transport", () => {
         // Back with another netmask: announcements follow the new subnet.
         netmask = "255.255.255.255";
         present = true;
-        yield* synced;
+        yield* polls.synced;
         expect(yield* Ref.get(changes)).toBe(3);
         yield* via;
         expect(vias).toEqual(["255.255.255.255"]);
 
         // The same address with a new netmask, never absent: the sender is replaced.
         netmask = "255.255.0.0";
-        yield* synced;
+        yield* polls.synced;
         expect(yield* Ref.get(changes)).toBe(4);
         yield* via;
         expect(vias).toEqual(["255.255.255.255", "255.255.0.0"]);
@@ -775,9 +806,7 @@ describe("IPv6 discovery transport", () => {
   it.effect("drops IPv6 datagrams from elsewhere before a flood can take an inbox slot", () =>
     Effect.gen(function* () {
       const host = new FakeHost("linux");
-      const holding = yield* Deferred.make<void>();
       const gate = yield* Deferred.make<void>();
-      const done = yield* Deferred.make<void>();
       const received: Array<string> = [];
       yield* withSession(
         fakeNetwork(host, () => EN0_ENTRIES, { receiveBuffer: 4 }),
@@ -786,11 +815,7 @@ describe("IPv6 discovery transport", () => {
             Effect.gen(function* () {
               const text = new TextDecoder().decode(bytes);
               received.push(text);
-              if (text === "hold") {
-                yield* Deferred.succeed(holding, undefined);
-                yield* Deferred.await(gate);
-              }
-              if (text === "last") yield* Deferred.succeed(done, undefined);
+              if (text === "hold") yield* Deferred.await(gate);
             }),
           onNetworkChange: Effect.void,
         },
@@ -801,7 +826,9 @@ describe("IPv6 discovery transport", () => {
             );
             expect(receiver).toBeDefined();
             receiver?.hear("hold", "fe80::77%en0");
-            yield* Deferred.await(holding);
+            yield* TestClock.adjust("10 seconds");
+            // The handler is busy now, so what follows waits in the inbox of four.
+            expect(received).toEqual(["hold"]);
             receiver?.hear("genuine", "fd00:1::77");
             // Global, off-prefix unique-local, wrong-zone and zoneless sources, past the inbox.
             for (let index = 0; index < 10; index++) {
@@ -811,7 +838,7 @@ describe("IPv6 discovery transport", () => {
             }
             receiver?.hear("last", "fe80::78%en0");
             yield* Deferred.succeed(gate, undefined);
-            yield* Deferred.await(done);
+            yield* TestClock.adjust("10 seconds");
           }),
       );
       expect(received).toEqual(["hold", "genuine", "last"]);
@@ -1465,23 +1492,18 @@ describe("UDP discovery transport over IPv6", () => {
           if (host === undefined) return yield* Effect.die("unreachable: skipped without a host");
           const platform = yield* HostProcess.Platform;
           const scope = scopedAddress(host, platform);
-          const marker = hostInterface();
-          const listed: Interfaces = Object.fromEntries(
-            Object.entries(NodeOS.networkInterfaces()).filter(
-              ([name]) => name === host.name || name === marker.name,
+          const polls = yield* polledInterfaces(() =>
+            Object.fromEntries(
+              Object.entries(NodeOS.networkInterfaces()).filter(([name]) => name === host.name),
             ),
           );
           const sockets = realSockets();
           const joins: Array<string> = [];
-          const loopbackRead = yield* Deferred.make<void>();
           const { received } = yield* openWith({
             ...sockets.options,
-            networkInterfaces: () => listed,
+            ...polls.options,
             createSocket: (socketOptions) => {
               const socket = sockets.options.createSocket(socketOptions);
-              socket.on("message", (_message, remote) => {
-                if (remote.address === "::1") Deferred.doneUnsafe(loopbackRead, Effect.void);
-              });
               const add = socket.addMembership.bind(socket);
               socket.addMembership = (group, address) => {
                 add(group, address);
@@ -1493,17 +1515,9 @@ describe("UDP discovery transport over IPv6", () => {
           expect(joins).toContain(`${GROUP6} ${scope}`);
           // To the interface's own address, not the group: delivery of a group datagram is the host's policy, which macOS local network privacy and a firewall that denies inbound both refuse.
           yield* sendFrom(scope, scope, sockets.port("udp6"), "over v6");
-          // One socket reads in order, so once this loopback datagram is read the one above has been too, or was never delivered. The transport drops it for its source.
-          yield* sendFrom("::1", "::1", sockets.port("udp6"), "after it");
-          yield* Deferred.await(loopbackRead);
-          // Queued behind the datagram under test, so it comes out first only if that one was dropped.
-          yield* sendFrom(
-            marker.entry.address,
-            marker.entry.address,
-            sockets.port("udp4"),
-            "marker",
-          );
-          expect(yield* Queue.take(received)).toEqual({ text: "over v6", source: scope });
+          yield* sockets.caughtUp("udp6");
+          yield* polls.synced;
+          expect(yield* Queue.clear(received)).toEqual([{ text: "over v6", source: scope }]);
         }),
       ),
   );
