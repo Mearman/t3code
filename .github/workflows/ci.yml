@@ -581,20 +581,53 @@ jobs:
           retention-days: 30
 
   # The tests whose behaviour depends on the platform (directory junctions, Windows paths and
-  # spawning, the discovery sockets), run on a real Windows runner. Windows is not a fleet
-  # platform, so this is the one job on a GitHub-hosted runner. The network probe records what
-  # Windows reports and does for the multicast calls the mesh transport makes.
+  # spawning, the discovery sockets), run on a real Windows runner. The fleet does not serve
+  # Windows, so this job runs on a GitHub-hosted runner, as the repository's Windows support
+  # requires.
+  #
+  # The selection is a hybrid. Listed directories run whole, so a new test there runs and fails
+  # loudly. Server files outside the listed paths, and the other packages, never run on Windows
+  # until issues 92 and 93 close.
   windows:
     permissions:
       contents: read
     name: Windows
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_server != 'false' }}
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
+    env:
+      # Vitest reads each positional argument as a substring filter, and one that matches nothing
+      # is no error while others match, so "Check the selection" fails on any stale path.
+      WINDOWS_SHARED_TESTS: >-
+        src/fileLinks.test.ts
+        src/markdownWindowsPaths.test.ts
+        src/nodeRuntime.test.ts
+        src/path.test.ts
+        src/shell.test.ts
+      WINDOWS_SERVER_TESTS: >-
+        src/directoryLink.test.ts
+        src/claudeSessions
+        src/project/AgentSessionScanner.test.ts
+        src/mesh
+        src/environment/DirectEndpoints.test.ts
+        src/startupAccess.test.ts
+        src/process
+        src/os-jank.test.ts
+        src/workspace
+      # Left out, not skipped inside the file: each fails on Windows today and issue 92 tracks it.
+      WINDOWS_SERVER_EXCLUDES: >-
+        src/process/externalLauncher.test.ts
+        src/workspace/TaskFolders.test.ts
+        src/workspace/WorkspaceFileSystem.test.ts
+        src/claudeSessions/ClaudeAccounts.test.ts
+        src/claudeSessions/ClaudeBridge.test.ts
+        src/claudeSessions/ClaudeLiveSessions.test.ts
+        src/claudeSessions/ClaudeSessionFiles.test.ts
+        src/claudeSessions/ClaudeSessionProjects.test.ts
     steps:
       # The workspace has paths past the legacy 260-character limit.
       - name: Enable long paths
@@ -610,55 +643,39 @@ jobs:
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
+      - name: Check the selection
+        run: |
+          missing=0
+          for path in $WINDOWS_SERVER_TESTS $WINDOWS_SERVER_EXCLUDES; do
+            test -e "apps/server/$path" || { echo "::error::apps/server/$path does not exist"; missing=1; }
+          done
+          for path in $WINDOWS_SHARED_TESTS; do
+            test -e "packages/shared/$path" || { echo "::error::packages/shared/$path does not exist"; missing=1; }
+          done
+          exit "$missing"
+
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/scripts...
 
-      - name: Probe the network stack
-        run: |
-          powershell -NoProfile -Command "Get-NetAdapter -IncludeHidden | Sort-Object ifIndex | Format-Table -AutoSize Name,InterfaceDescription,ifIndex,Status,MacAddress,Virtual,Hidden | Out-String -Width 250"
-          node .github/scripts/network-probe.cjs
-
       # atomicWrite.test.ts is left out: it expects a link target with forward slashes, which
-      # Windows reads back with backslashes (issue 63).
+      # Windows reads back with backslashes (issue 92).
       - name: Test shared
         working-directory: packages/shared
-        run: >-
-          vp test run
-          src/fileLinks.test.ts
-          src/markdownWindowsPaths.test.ts
-          src/nodeRuntime.test.ts
-          src/path.test.ts
-          src/shell.test.ts
+        run: |
+          read -ra files <<< "$WINDOWS_SHARED_TESTS"
+          vp test run --config ../../vite.config.ts --dir . "${files[@]}"
 
-      # These files fail on Windows today, each for a recorded reason (issue 63): Linux-only by
-      # design (agentScope drives systemd), or a Windows defect not yet fixed. They are left out
-      # of the selection, not skipped inside it, so every file that runs here must pass.
       - name: Test server
         if: ${{ !cancelled() }}
         working-directory: apps/server
-        run: >-
-          vp test run
-          src/directoryLink.test.ts
-          src/claudeSessions
-          src/project/AgentSessionScanner.test.ts
-          src/mesh
-          src/environment/DirectEndpoints.test.ts
-          src/startupAccess.test.ts
-          src/process
-          src/processRunner.test.ts
-          src/os-jank.test.ts
-          src/workspace
-          --exclude src/process/agentScope.test.ts
-          --exclude src/process/externalLauncher.test.ts
-          --exclude src/workspace/TaskFolders.test.ts
-          --exclude src/workspace/WorkspaceFileSystem.test.ts
-          --exclude src/claudeSessions/ClaudeAccounts.test.ts
-          --exclude src/claudeSessions/ClaudeBridge.test.ts
-          --exclude src/claudeSessions/ClaudeLiveSessions.test.ts
-          --exclude src/claudeSessions/ClaudeSessionFiles.test.ts
-          --exclude src/claudeSessions/ClaudeSessionProjects.test.ts
+        run: |
+          read -ra files <<< "$WINDOWS_SERVER_TESTS"
+          read -ra left_out <<< "$WINDOWS_SERVER_EXCLUDES"
+          excludes=()
+          for path in "${left_out[@]}"; do excludes+=(--exclude "$path"); done
+          vp test run "${files[@]}" "${excludes[@]}"
 
   # Split out of Check and Test: both paid ~7-9s to install a Rust toolchain
   # for checks that take under 3s, on the critical path of every PR.
