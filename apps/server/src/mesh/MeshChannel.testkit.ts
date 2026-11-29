@@ -343,6 +343,10 @@ export interface Tap {
    * slow to answer requests on its open channel while a fresh handshake is quick.
    */
   readonly slowOpen: (ms: number) => void;
+  /** Connections made from now on carry each chunk `ms` late, as a path that got slower does. */
+  readonly slowNew: (ms: number) => void;
+  /** Runs `react` as each new connection through the tap is made, before any of its bytes. */
+  readonly onConnection: (react: () => void) => void;
   /** Resolves when the dark tap next swallows bytes the initiator sent. */
   readonly swallowed: () => Promise<void>;
   /** Resolves when a held reply next arrives from the machine. */
@@ -380,6 +384,8 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
           const closing: Array<() => void> = [];
           const slowed: Array<{ delayMs: number }> = [];
           const perConnection: Array<number> = [];
+          let newLagMs = 0;
+          const connectionHooks: Array<() => void> = [];
           const later = (lag: { delayMs: number }, act: () => void) => {
             const delayMs = (options.delayMs ?? 0) + lag.delayMs;
             if (delayMs === 0) return act();
@@ -388,6 +394,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
           };
           const server = NodeNet.createServer((client) => {
             connections += 1;
+            for (const react of connectionHooks) react();
             if (busy > 0) {
               busy -= 1;
               busyAnswers += 1;
@@ -397,7 +404,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               return;
             }
             if (dark) return client.destroy();
-            const lag = { delayMs: 0 };
+            const lag = { delayMs: newLagMs };
             slowed.push(lag);
             const index = perConnection.push(0) - 1;
             const upstream = NodeNet.connect(Number(target.port), target.hostname);
@@ -452,6 +459,12 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               release: () => {
                 holding = false;
                 for (const deliver of heldReplies.splice(0)) deliver();
+              },
+              onConnection: (react) => {
+                connectionHooks.push(react);
+              },
+              slowNew: (ms) => {
+                newLagMs = ms;
               },
               slowOpen: (ms) => {
                 for (const lag of slowed) lag.delayMs = ms;
