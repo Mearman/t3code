@@ -1,5 +1,4 @@
-import { chacha20poly1305 } from "@noble/ciphers/chacha";
-
+import { type MeshPrimitives, nobleMeshPrimitives } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
 
 // Noise reserves 2^64 - 1, so a cipher state's last usable nonce is 2^64 - 2.
@@ -9,10 +8,16 @@ export const NOISE_MAX_NONCE = 2n ** 64n - 1n;
 export class CipherState {
   #key: Uint8Array | undefined;
   #nonce: bigint;
+  readonly #aead: Pick<MeshPrimitives, "chachaSeal" | "chachaOpen">;
 
-  constructor(key: Uint8Array | undefined, nonce = 0n) {
+  constructor(
+    key: Uint8Array | undefined,
+    nonce = 0n,
+    aead: Pick<MeshPrimitives, "chachaSeal" | "chachaOpen"> = nobleMeshPrimitives,
+  ) {
     this.#key = key;
     this.#nonce = nonce;
+    this.#aead = aead;
   }
 
   initializeKey(key: Uint8Array) {
@@ -22,7 +27,7 @@ export class CipherState {
 
   encryptWithAd(ad: Uint8Array, plaintext: Uint8Array): Uint8Array {
     if (this.#key === undefined) return plaintext;
-    const ciphertext = chacha20poly1305(this.#key, this.#nonceBytes(), ad).encrypt(plaintext);
+    const ciphertext = this.#aead.chachaSeal(this.#key, this.#nonceBytes(), ad, plaintext);
     this.#nonce += 1n;
     return ciphertext;
   }
@@ -33,7 +38,7 @@ export class CipherState {
     const nonce = this.#nonceBytes();
     let plaintext: Uint8Array;
     try {
-      plaintext = chacha20poly1305(this.#key, nonce, ad).decrypt(ciphertext);
+      plaintext = this.#aead.chachaOpen(this.#key, nonce, ad, ciphertext);
     } catch {
       throw new MeshProtocolError({
         reason: "decrypt_failed",
