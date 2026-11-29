@@ -100,9 +100,12 @@ function latin1Text(bytes: Uint8Array): string {
 
 function checkFields(headers: HttpHeaders): Array<string> {
   return headers.map(([name, value]) => {
-    if (!TOKEN.test(name)) throw invalidInput(`The field name ${JSON.stringify(name)} is not a token.`);
+    if (!TOKEN.test(name))
+      throw invalidInput(`The field name ${JSON.stringify(name)} is not a token.`);
     if (FRAMING_FIELDS.has(name.toLowerCase())) {
-      throw invalidInput(`The ${name.toLowerCase()} field is set from the request, not by the caller.`);
+      throw invalidInput(
+        `The ${name.toLowerCase()} field is set from the request, not by the caller.`,
+      );
     }
     if (!FIELD_VALUE.test(value) || /^[\t ]|[\t ]$/u.test(value)) {
       throw invalidInput(`The value of ${name} has a character a field cannot carry.`);
@@ -249,7 +252,8 @@ function parseField(line: string): readonly [string, string] {
   if (line.startsWith(" ") || line.startsWith("\t")) throw malformed("A field line is folded.");
   const colon = line.indexOf(":");
   const name = colon === -1 ? "" : line.slice(0, colon);
-  if (!TOKEN.test(name)) throw malformed("A field name is empty, has whitespace or is not a token.");
+  if (!TOKEN.test(name))
+    throw malformed("A field name is empty, has whitespace or is not a token.");
   const value = line.slice(colon + 1).replace(/^[\t ]+|[\t ]+$/gu, "");
   if (!FIELD_VALUE.test(value)) throw malformed(`The ${name} field has a control character.`);
   return [name.toLowerCase(), value];
@@ -276,7 +280,10 @@ function declaredFraming(
   }
   if (codings.length > 0) {
     if (version === "1.0") throw malformed("An HTTP/1.0 message has transfer-encoding.");
-    const list = codings.join(",").split(",").map((coding) => coding.trim().toLowerCase());
+    const list = codings
+      .join(",")
+      .split(",")
+      .map((coding) => coding.trim().toLowerCase());
     if (list.length !== 1 || list[0] !== "chunked") {
       throw malformed("The only transfer coding read is a lone chunked.");
     }
@@ -353,11 +360,13 @@ function createParser<Head>(
 
   const chunkSize = (line: Array<number>): number => {
     const text = latin1Text(Uint8Array.from(line));
-    const match = /^([0-9A-Fa-f]+)((?:[\t ]*;[\t ]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+(?:[\t ]*=[\t ]*(?:[!#$%&'*+\-.^_`|~0-9A-Za-z]+|"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"))?)*)[\t ]*$/u.exec(
-      text,
-    );
+    const match =
+      /^([0-9A-Fa-f]+)((?:[\t ]*;[\t ]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+(?:[\t ]*=[\t ]*(?:[!#$%&'*+\-.^_`|~0-9A-Za-z]+|"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"))?)*)[\t ]*$/u.exec(
+        text,
+      );
     const digits = match?.[1];
-    if (digits === undefined) throw malformed("A chunk-size line is not a hex size and extensions.");
+    if (digits === undefined)
+      throw malformed("A chunk-size line is not a hex size and extensions.");
     if (digits.replace(/^0+/u, "").length > MAX_CHUNK_SIZE_DIGITS) {
       throw tooLarge("A chunk size exceeds the body bound.");
     }
@@ -415,7 +424,8 @@ function createParser<Head>(
           if (previous === CR && byte !== LF) throw malformed("A CR is not followed by LF.");
           if (byte === LF && previous !== CR) throw malformed("A chunk-size line ends in bare LF.");
           line.push(byte);
-          if (line.length > HTTP_MAX_CHUNK_LINE_BYTES) throw tooLarge("A chunk-size line is too long.");
+          if (line.length > HTTP_MAX_CHUNK_LINE_BYTES)
+            throw tooLarge("A chunk-size line is too long.");
           if (byte !== LF) continue;
           const size = chunkSize(line.slice(0, -2));
           if (size === 0) {
@@ -444,7 +454,8 @@ function createParser<Head>(
         case "chunk-end": {
           const byte = chunk[offset] ?? 0;
           offset += 1;
-          if (byte !== (phase.seen === 0 ? CR : LF)) throw malformed("A chunk's data is not followed by CRLF.");
+          if (byte !== (phase.seen === 0 ? CR : LF))
+            throw malformed("A chunk's data is not followed by CRLF.");
           phase.seen += 1;
           if (phase.seen === 2) phase = { type: "chunk-size", line: [] };
           continue;

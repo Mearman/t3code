@@ -82,7 +82,12 @@ describe("a mesh stream as a byte stream", () => {
   it("resets the stream with cancel and fails what is pending here", async () => {
     const resets: Array<string> = [];
     const link = meshChannelPair({
-      accept: () => ({ data: () => {}, end: () => {}, reset: (code) => resets.push(code), credit: () => {} }),
+      accept: () => ({
+        data: () => {},
+        end: () => {},
+        reset: (code) => resets.push(code),
+        credit: () => {},
+      }),
     });
     const { stream } = link.open();
     await stream.write(bytes(1));

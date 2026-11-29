@@ -200,7 +200,12 @@ describe("a WebSocket client over a byte stream", () => {
       opcode: "close",
       payload: Uint8Array.of(0x03, 0xe9, ...encoder.encode("away")),
     });
-    expect(await socket.receive()).toEqual({ type: "close", code: 1001, reason: "away", clean: true });
+    expect(await socket.receive()).toEqual({
+      type: "close",
+      code: 1001,
+      reason: "away",
+      clean: true,
+    });
     expect(await far.next()).toEqual({ type: "close", code: 1001, reason: "" });
     expect(await far.outcome()).toBe("ended");
   });
@@ -208,40 +213,70 @@ describe("a WebSocket client over a byte stream", () => {
   it("reports a close with no status as 1005, and a stream that ends without one as 1006", async () => {
     const first = await connected();
     await first.far.send({ fin: true, opcode: "close", payload: new Uint8Array(0) });
-    expect(await first.socket.receive()).toEqual({ type: "close", code: 1005, reason: "", clean: true });
+    expect(await first.socket.receive()).toEqual({
+      type: "close",
+      code: 1005,
+      reason: "",
+      clean: true,
+    });
     expect(await first.far.next()).toEqual({ type: "close", code: undefined, reason: "" });
 
     const link = meshChannelPair();
     const { stream } = link.open();
     const far = link.accepted();
-    void far.then((end) => server(end).handshake().then(() => end.end()));
-    const socket = await connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random });
+    void far.then((end) =>
+      server(end)
+        .handshake()
+        .then(() => end.end()),
+    );
+    const socket = await connectMeshWebSocket(stream, {
+      url: URL_,
+      random: countingRandom().random,
+    });
     expect(await socket.receive()).toEqual({ type: "close", code: 1006, reason: "", clean: false });
   });
 
   it.each([
-    ["a masked frame", { fin: true, opcode: "text", payload: encoder.encode("x"), mask: Uint8Array.of(1, 2, 3, 4) }, 1002, "protocol_error"],
-    ["invalid UTF-8", { fin: true, opcode: "text", payload: Uint8Array.of(0xff) }, 1007, "invalid_payload"],
-    ["a message over the bound", { fin: true, opcode: "binary", payload: new Uint8Array(65) }, 1009, "message_too_big"],
-  ] as const)("fails on %s: sends close with its code, then resets", async (_name, frame, code, reason) => {
-    const link = meshChannelPair();
-    const { stream } = link.open();
-    const far = link.accepted().then(server);
-    void far.then((end) => end.handshake());
-    const socket = await connectMeshWebSocket(stream, {
-      url: URL_,
-      random: countingRandom().random,
-      maxMessageBytes: 64,
-    });
-    const end = await far;
-    // Reading already, as a server is: bytes a reset overtakes unread are gone.
-    const closeFrame = end.next();
-    await end.send(frame);
-    expect(await failureOf(socket.receive())).toEqual({ reason, closeCode: code });
-    expect(await closeFrame).toEqual({ type: "close", code, reason: "" });
-    expect(await end.outcome()).toBe("reset_by_peer");
-    expect(await failureOf(socket.receive())).toEqual({ reason, closeCode: code });
-  });
+    [
+      "a masked frame",
+      { fin: true, opcode: "text", payload: encoder.encode("x"), mask: Uint8Array.of(1, 2, 3, 4) },
+      1002,
+      "protocol_error",
+    ],
+    [
+      "invalid UTF-8",
+      { fin: true, opcode: "text", payload: Uint8Array.of(0xff) },
+      1007,
+      "invalid_payload",
+    ],
+    [
+      "a message over the bound",
+      { fin: true, opcode: "binary", payload: new Uint8Array(65) },
+      1009,
+      "message_too_big",
+    ],
+  ] as const)(
+    "fails on %s: sends close with its code, then resets",
+    async (_name, frame, code, reason) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      const far = link.accepted().then(server);
+      void far.then((end) => end.handshake());
+      const socket = await connectMeshWebSocket(stream, {
+        url: URL_,
+        random: countingRandom().random,
+        maxMessageBytes: 64,
+      });
+      const end = await far;
+      // Reading already, as a server is: bytes a reset overtakes unread are gone.
+      const closeFrame = end.next();
+      await end.send(frame);
+      expect(await failureOf(socket.receive())).toEqual({ reason, closeCode: code });
+      expect(await closeFrame).toEqual({ type: "close", code, reason: "" });
+      expect(await end.outcome()).toBe("reset_by_peer");
+      expect(await failureOf(socket.receive())).toEqual({ reason, closeCode: code });
+    },
+  );
 
   it.each([
     ["a reserved code", 1005, ""],
@@ -266,7 +301,11 @@ describe("a WebSocket client over a byte stream", () => {
 
   it.each([
     // A whole refusal ends its stream as any whole response does.
-    ["a status other than 101", () => encoder.encode("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"), "ended"],
+    [
+      "a status other than 101",
+      () => encoder.encode("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"),
+      "ended",
+    ],
     [
       "a wrong accept value",
       () =>
@@ -283,7 +322,9 @@ describe("a WebSocket client over a byte stream", () => {
       await end.handshake(answer);
       return end.outcome();
     });
-    expect(await failureOf(connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }))).toEqual({
+    expect(
+      await failureOf(connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random })),
+    ).toEqual({
       reason: "handshake_failed",
       closeCode: undefined,
     });
@@ -298,7 +339,9 @@ describe("a WebSocket client over a byte stream", () => {
     const link = meshChannelPair();
     const { stream } = link.open();
     expect(
-      await failureOf(connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random, headers })),
+      await failureOf(
+        connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random, headers }),
+      ),
     ).toEqual({ reason: "invalid_input", closeCode: undefined });
   });
 

@@ -119,9 +119,7 @@ export function meshByteStream(port: MeshStreamPort): {
       try {
         port.send(streamId, write.data.subarray(write.offset, write.offset + take));
       } catch (error) {
-        return fail(
-          new MeshByteStreamError({ reason: "reset_by_peer", detail: describe(error) }),
-        );
+        return fail(new MeshByteStreamError({ reason: "reset_by_peer", detail: describe(error) }));
       }
       write.offset += take;
       if (write.offset < write.data.length) return;

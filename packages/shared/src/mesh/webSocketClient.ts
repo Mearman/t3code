@@ -71,7 +71,8 @@ const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const EMPTY = new Uint8Array(0);
 const encoder = new TextEncoder();
 
-const invalidInput = (detail: string) => new MeshWebSocketError({ reason: "invalid_input", detail });
+const invalidInput = (detail: string) =>
+  new MeshWebSocketError({ reason: "invalid_input", detail });
 
 function closePayload(code: number, reason: Uint8Array = EMPTY): Uint8Array {
   const out = new Uint8Array(2 + reason.length);
@@ -92,7 +93,10 @@ export async function connectMeshWebSocket(
       throw invalidInput(`The ${name.toLowerCase()} field is the client's to set.`);
     }
   }
-  if (protocols.some((protocol) => !TOKEN.test(protocol)) || new Set(protocols).size !== protocols.length) {
+  if (
+    protocols.some((protocol) => !TOKEN.test(protocol)) ||
+    new Set(protocols).size !== protocols.length
+  ) {
     throw invalidInput("Subprotocols are distinct tokens.");
   }
   const fragmentBytes = options.fragmentBytes;
@@ -107,7 +111,9 @@ export async function connectMeshWebSocket(
       ...headers,
       ["sec-websocket-key", key],
       ["sec-websocket-version", "13"],
-      ...(protocols.length === 0 ? [] : [["sec-websocket-protocol", protocols.join(", ")] as const]),
+      ...(protocols.length === 0
+        ? []
+        : [["sec-websocket-protocol", protocols.join(", ")] as const]),
     ],
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   }).catch((error: unknown) => {
@@ -156,7 +162,8 @@ function openSocket(
 
   const frame = (opcode: WebSocketOpcode, payload: Uint8Array, fin = true) => {
     const mask = options.random(WEBSOCKET_MASK_BYTES);
-    if (mask.length !== WEBSOCKET_MASK_BYTES) throw invalidInput("The random source gave the wrong length.");
+    if (mask.length !== WEBSOCKET_MASK_BYTES)
+      throw invalidInput("The random source gave the wrong length.");
     const bytes = encodeWebSocketFrame({ fin, opcode, payload, mask });
     const written = writes.then(() => stream.write(bytes));
     writes = written.catch(() => {});
@@ -191,10 +198,20 @@ function openSocket(
         try {
           chunk = await stream.read();
         } catch {
-          return finish({ type: "close", code: WebSocketCloseCode.abnormal, reason: "", clean: false });
+          return finish({
+            type: "close",
+            code: WebSocketCloseCode.abnormal,
+            reason: "",
+            clean: false,
+          });
         }
         if (chunk === undefined) {
-          return finish({ type: "close", code: WebSocketCloseCode.abnormal, reason: "", clean: false });
+          return finish({
+            type: "close",
+            code: WebSocketCloseCode.abnormal,
+            reason: "",
+            clean: false,
+          });
         }
         try {
           queue.push(...reader.push(chunk));
@@ -216,7 +233,9 @@ function openSocket(
         case "close":
           if (!closeSent) {
             closeSent = true;
-            await frame("close", event.code === undefined ? EMPTY : closePayload(event.code)).catch(() => {});
+            await frame("close", event.code === undefined ? EMPTY : closePayload(event.code)).catch(
+              () => {},
+            );
           }
           return finish({
             type: "close",

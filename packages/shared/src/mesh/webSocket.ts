@@ -80,7 +80,8 @@ const tooBig = (detail: string) =>
     detail,
     closeCode: WebSocketCloseCode.messageTooBig,
   });
-const invalidInput = (detail: string) => new MeshWebSocketError({ reason: "invalid_input", detail });
+const invalidInput = (detail: string) =>
+  new MeshWebSocketError({ reason: "invalid_input", detail });
 const handshakeFailed = (detail: string) =>
   new MeshWebSocketError({ reason: "handshake_failed", detail });
 
@@ -186,7 +187,9 @@ export function createWebSocketFrameReader(options: {
         filled: number;
       }
     | undefined;
-  let message: { readonly opcode: number; readonly parts: Array<Uint8Array>; bytes: number } | undefined;
+  let message:
+    | { readonly opcode: number; readonly parts: Array<Uint8Array>; bytes: number }
+    | undefined;
   let over = false;
 
   /** The header's length once `headerFilled` bytes say enough to know it, else undefined. */
@@ -203,12 +206,16 @@ export function createWebSocketFrameReader(options: {
     const second = header[1] ?? 0;
     const view = new DataView(header.buffer);
     const fin = (first & 0x80) !== 0;
-    if ((first & 0x70) !== 0) throw protocolError("A reserved bit is set, and no extension was agreed.");
+    if ((first & 0x70) !== 0)
+      throw protocolError("A reserved bit is set, and no extension was agreed.");
     const opcode = first & 0x0f;
-    if (!Object.values(OPCODES).includes(opcode)) throw protocolError(`Opcode ${opcode} is reserved.`);
+    if (!Object.values(OPCODES).includes(opcode))
+      throw protocolError(`Opcode ${opcode} is reserved.`);
     const masked = (second & 0x80) !== 0;
     if (masked !== expectMasked) {
-      throw protocolError(expectMasked ? "A client frame is unmasked." : "A server frame is masked.");
+      throw protocolError(
+        expectMasked ? "A client frame is unmasked." : "A server frame is masked.",
+      );
     }
     const lengthCode = second & 0x7f;
     let length = lengthCode;
@@ -263,12 +270,18 @@ export function createWebSocketFrameReader(options: {
       case OPCODES.pong:
         return events.push({ type: "pong", data: payload });
       case OPCODES.close: {
-        if (payload.length === 1) throw protocolError("A close payload of one byte has half a code.");
+        if (payload.length === 1)
+          throw protocolError("A close payload of one byte has half a code.");
         over = true;
-        if (payload.length === 0) return events.push({ type: "close", code: undefined, reason: "" });
+        if (payload.length === 0)
+          return events.push({ type: "close", code: undefined, reason: "" });
         const code = new DataView(payload.buffer).getUint16(0);
         if (!isWebSocketCloseCode(code)) throw protocolError(`Close code ${code} may not be sent.`);
-        return events.push({ type: "close", code, reason: decodeUtf8(payload.subarray(2), "close reason") });
+        return events.push({
+          type: "close",
+          code,
+          reason: decodeUtf8(payload.subarray(2), "close reason"),
+        });
       }
     }
     const whole = message ?? { opcode: current.opcode, parts: [], bytes: 0 };
@@ -335,7 +348,8 @@ export function webSocketAccept(key: string): string {
 /** A fresh `Sec-WebSocket-Key` from `random`, which must be a secure source. */
 export function createWebSocketKey(random: (length: number) => Uint8Array): string {
   const nonce = random(WEBSOCKET_KEY_BYTES);
-  if (nonce.length !== WEBSOCKET_KEY_BYTES) throw invalidInput("The random source gave the wrong length.");
+  if (nonce.length !== WEBSOCKET_KEY_BYTES)
+    throw invalidInput("The random source gave the wrong length.");
   return Base64.encode(nonce);
 }
 
