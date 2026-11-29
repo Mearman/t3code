@@ -23,6 +23,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import {
+  ANSWER_WITHIN_MS,
   certified,
   closesWithin,
   holdEntered,
@@ -32,6 +33,7 @@ import {
   type RawChannel,
   requestOver,
   serveMachine,
+  settlesWithin,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
@@ -463,9 +465,9 @@ both("an authenticated channel still closes when idle", (open) =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/** The ticket a credentialed request on `raw` earns, once the responder has sent it. */
+/** The ticket a credentialed request on `raw` earns once the responder has sent it, or "" if none comes within a bound of real time. */
 const ticketOf = (raw: RawChannel) =>
-  Effect.promise(() => raw.noticed("ticket ")).pipe(
+  Effect.promise(() => settlesWithin(raw.noticed("ticket "), ANSWER_WITHIN_MS, undefined)).pipe(
     Effect.map(() => raw.notices.find((notice) => notice.startsWith("ticket "))?.slice(7) ?? ""),
   );
 
@@ -572,7 +574,11 @@ both("channels holding a pool slot on a ticket alone never keep a credentialed o
         200,
       );
       expect((yield* ticketOf(linked)).length).toBeGreaterThan(0);
-      yield* Effect.promise(() => Promise.race(holders.map((raw) => raw.closed)));
+      // Evicted for the linked channel: a slot that cannot be taken leaves every holder open.
+      const evicted = Promise.race(holders.map((raw) => raw.closed)).then(() => true);
+      expect(yield* Effect.promise(() => settlesWithin(evicted, ANSWER_WITHIN_MS, false))).toBe(
+        true,
+      );
       // Past the anonymous lifetime and grace it stays, so it was promoted.
       const steps = Math.ceil(Duration.toMillis(LIFETIME_BOUND) / Duration.toMillis(BUSY_STEP));
       for (let index = 0; index < steps; index += 1) {
