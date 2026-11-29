@@ -131,10 +131,12 @@ const recordsFrom = (reader: Socket.Reader) => {
 };
 
 /**
- * Single-use tickets the responder hands an authenticated channel, so the initiator's next channel
- * skips the anonymous pool. In memory only: a restart makes the next channel anonymous again.
+ * Single-use tickets the responder hands a channel once a credential has shown on it, so the
+ * initiator's next channel skips a full anonymous pool. A ticket is spent only when it has bought
+ * a slot and a finished handshake, so a refused or failed attempt keeps it. In memory only: a
+ * restart makes the next channel anonymous again.
  */
-const makeTickets = (lifetime: Duration.Duration, now: () => number) => {
+export const makeTickets = (lifetime: Duration.Duration, now: () => number) => {
   const issued = new Map<string, number>();
   return {
     issue() {
@@ -144,16 +146,31 @@ const makeTickets = (lifetime: Duration.Duration, now: () => number) => {
       issued.set(ticket, expiresAt);
       return ticket;
     },
-    redeem(ticket: string | undefined) {
+    /** Whether `ticket` is one this machine issued that has neither expired nor been spent. */
+    valid(ticket: string | undefined): ticket is string {
       if (ticket === undefined) return false;
       const expiry = issued.get(ticket);
-      issued.delete(ticket);
       return expiry !== undefined && expiry > now();
+    },
+    /** Spends `ticket`: it admits no further channel. */
+    spend(ticket: string) {
+      issued.delete(ticket);
     },
   };
 };
 
+/**
+ * A channel holding an authenticated slot on a ticket alone, before any credential shows on it.
+ * A credentialed channel that finds the pool full takes such a slot: `evict` frees it at once and
+ * closes that channel, so tickets with nothing behind them never keep a linked machine out.
+ */
+interface Provisional {
+  readonly source: string;
+  readonly evict: () => void;
+}
+
 interface RouteState {
+  readonly provisional: Set<Provisional>;
   readonly anonymous: ReturnType<typeof makeChannelAdmissions>;
   readonly authenticated: ReturnType<typeof makeChannelAdmissions>;
   readonly tickets: ReturnType<typeof makeTickets>;
@@ -177,6 +194,8 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     /** The admitted pool slot; promotion swaps it for an authenticated one. */
     release: () => void;
     authenticated: boolean;
+    /** The ticket that admitted it, spent once its handshake finishes. */
+    readonly ticket: string | undefined;
   },
 ) {
   const { key, limits } = state;
@@ -238,15 +257,55 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   // A ticket admits a channel to the authenticated pool, but it stays only once a credential shows:
   // a ticket read off the wire buys an on-path observer no more than an anonymous channel's life.
   let credentialSeen = false;
-  /** A credential seen inside: move to the authenticated pool when it has room. */
+  // On a ticket alone, this channel's slot is one a credentialed channel may take.
+  const provisional: Provisional | undefined = input.authenticated
+    ? {
+        source: input.clientAddress,
+        evict: () => {
+          input.release();
+          input.release = () => {};
+          closeNow();
+        },
+      }
+    : undefined;
+  if (provisional !== undefined) state.provisional.add(provisional);
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      if (provisional !== undefined) state.provisional.delete(provisional);
+    }),
+  );
+  /** An authenticated slot, taking one held on a ticket alone if the pool is full. */
+  const acquireAuthenticated = () => {
+    const acquired = state.authenticated.acquire(input.clientAddress);
+    if (acquired !== undefined) return acquired;
+    for (const other of state.provisional) {
+      if (other === provisional) continue;
+      state.provisional.delete(other);
+      other.evict();
+      const freed = state.authenticated.acquire(input.clientAddress);
+      if (freed !== undefined) return freed;
+    }
+    return undefined;
+  };
+  /**
+   * A credential seen inside: the channel is a trusted machine's. It moves to the authenticated
+   * pool when it has room, and only now is handed a ticket for its next channel.
+   */
+  let ticketIssued = false;
   const promote = () => {
+    if (channel.closed) return;
     credentialSeen = true;
-    if (input.authenticated || channel.closed) return;
-    const release = state.authenticated.acquire(input.clientAddress);
-    if (release === undefined) return;
-    input.release();
-    input.release = release;
-    input.authenticated = true;
+    if (provisional !== undefined) state.provisional.delete(provisional);
+    if (!input.authenticated) {
+      // A full pool leaves it anonymous for now; a later credentialed request tries again.
+      const release = acquireAuthenticated();
+      if (release === undefined) return;
+      input.release();
+      input.release = release;
+      input.authenticated = true;
+    }
+    if (ticketIssued) return;
+    ticketIssued = true;
     sendTicket();
   };
   const channel: MeshChannel = createMeshChannel({
@@ -273,8 +332,8 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     onClose: closeNow,
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => channel.close()));
-  // A channel that came in on a ticket gets the next one at once.
-  if (input.authenticated) sendTicket();
+  // The handshake bought what the ticket was for, so it is spent; it never earns the next one.
+  if (input.ticket !== undefined) state.tickets.spend(input.ticket);
   const anonymous = limits.anonymous;
   const drainAt = openedAt + Duration.toMillis(anonymous.lifetime);
   const hardAt = drainAt + Duration.toMillis(anonymous.drainGrace);
@@ -292,7 +351,8 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
           draining = true;
           channel.open("control", encoder.encode("drain"), silent);
         }
-        if (draining && channel.streams === 0) return;
+        // An empty drained channel stays until its initiator closes it or the grace ends, so a
+        // stream opened before the notice arrived is refused, never cut by the channel closing.
       }
       const next = Math.min(
         idleAt,
@@ -328,18 +388,28 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   if (!(server instanceof NodeHttp.Server) || clientAddress === undefined) {
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
-  // A ticket from an earlier authenticated channel goes straight to the authenticated pool.
-  const ticketed = state.tickets.redeem(request.headers[TICKET_HEADER]);
-  const release = ticketed
-    ? state.authenticated.acquire(clientAddress)
-    : state.anonymous.acquire(clientAddress);
+  // A ticket from an earlier credentialed channel goes to the authenticated pool, or to the
+  // anonymous one if that is full, and is spent only once the handshake finishes.
+  const offered = request.headers[TICKET_HEADER];
+  const ticket = state.tickets.valid(offered) ? offered : undefined;
+  const ticketSlot = ticket === undefined ? undefined : state.authenticated.acquire(clientAddress);
+  const ticketed = ticketSlot !== undefined;
+  const release = ticketSlot ?? state.anonymous.acquire(clientAddress);
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,
       headers: { "retry-after": "30" },
     });
   }
-  const admitted = { request, connection, clientAddress, server, release, authenticated: ticketed };
+  const admitted = {
+    request,
+    connection,
+    clientAddress,
+    server,
+    release,
+    authenticated: ticketed,
+    ticket: ticketed ? ticket : undefined,
+  };
   yield* serveChannel(state, admitted).pipe(
     Effect.scoped,
     Effect.ignoreCause,
@@ -367,6 +437,7 @@ export const layer = Layer.unwrap(
       Effect.forkScoped,
     );
     const state: RouteState = {
+      provisional: new Set(),
       anonymous: makeChannelAdmissions(limits.anonymous),
       authenticated: makeChannelAdmissions(limits.authenticated),
       tickets: makeTickets(limits.ticketLifetime, () => clock.currentTimeMillisUnsafe()),

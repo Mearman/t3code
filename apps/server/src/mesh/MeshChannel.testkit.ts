@@ -115,6 +115,19 @@ const layerProbeRoutes = Layer.mergeAll(
       });
     }),
   ),
+  // Answers 200 to a request presenting a client session, as the app's own requests do.
+  HttpRouter.add(
+    "GET",
+    "/test/session",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const session = yield* auth.authenticateHttpRequest(request).pipe(Effect.option);
+      return HttpServerResponse.text(session._tag === "Some" ? "ok" : "no", {
+        status: session._tag === "Some" ? 200 : 401,
+      });
+    }),
+  ),
   // Answers after `ms` on the test clock, so a stream stays open across a deadline; `holdEntered`
   // says when it began waiting, so a test moves the clock only once the wait is on it.
   HttpRouter.add(
