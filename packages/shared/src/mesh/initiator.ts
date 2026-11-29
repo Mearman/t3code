@@ -21,6 +21,8 @@ const MeshInitiatorFailure = Schema.Literals([
   "identity_refused",
   /** The pinned identity signed the certificate, and its `notAfter` has passed by this side's clock. */
   "certificate_expired",
+  /** The reply authenticated as the certified key's, but its feature list is malformed. */
+  "malformed_reply",
   /** The transport ended or failed before the handshake finished. */
   "closed",
   /** The random-bytes function threw, or gave other than the bytes asked for. */
@@ -207,16 +209,27 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
 
     const readReply = (nk: NkInitiator, record: Uint8Array) => {
       let established: ReturnType<NkInitiator["readSecond"]>;
-      let features: number;
       try {
         established = nk.readSecond(record);
-        features = decodeMeshFeatures(established.payload);
       } catch {
         // Only the holder of the certified static key can answer the first message.
         return refuse(
           new MeshInitiatorError({
             failure: "identity_refused",
             detail: "The responder's reply did not authenticate.",
+          }),
+          "violation",
+        );
+      }
+      let features: number;
+      try {
+        features = decodeMeshFeatures(established.payload);
+      } catch {
+        // The reply authenticated, so this is the certified key's holder sending a bad feature list.
+        return refuse(
+          new MeshInitiatorError({
+            failure: "malformed_reply",
+            detail: "The responder's reply carries no valid feature list.",
           }),
           "violation",
         );
