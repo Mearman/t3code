@@ -78,6 +78,8 @@ export const machine = (
     readonly environmentId?: EnvironmentId;
     /** How long it waits for a relay to answer before trying the next. */
     readonly relayDeadline?: Duration.Duration;
+    /** Bounds the inner handshake of channels it dials through a relay. */
+    readonly handshakeDeadline?: Duration.Duration;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -92,6 +94,10 @@ export const machine = (
       options.relayDeadline === undefined
         ? Layer.empty
         : Layer.succeed(MeshRelay.MeshRelayDeadline, options.relayDeadline);
+    const handshakeDeadline =
+      options.handshakeDeadline === undefined
+        ? Layer.empty
+        : Layer.succeed(MeshRelay.MeshRelayHandshakeDeadline, options.handshakeDeadline);
     // The keepalive clocks of the channels it dials through relays: each tick, run by the test.
     const relayedTicks: Array<() => void> = [];
     const relayedClock = Layer.effect(
@@ -118,6 +124,7 @@ export const machine = (
       Layer.fresh(
         MeshRelay.layer.pipe(
           Layer.provide(deadline),
+          Layer.provide(handshakeDeadline),
           Layer.provide(relayedClock),
           Layer.provideMerge(layerLinkingEnvironment(descriptor)),
         ),

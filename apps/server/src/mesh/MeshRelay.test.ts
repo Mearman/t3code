@@ -4,6 +4,7 @@ import * as NodeStream from "node:stream";
 import { NodeHttpServer } from "@effect/platform-node";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { openMeshInitiator } from "@t3tools/shared/mesh/initiator";
+import { MESH_KEEPALIVE_MAX_MISSES } from "@t3tools/shared/mesh/keepalive";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import {
   MESH_RELAY_CALLER_HEADER,
@@ -13,19 +14,23 @@ import {
 import { MESH_RELAY_DEFAULT_LIMITS } from "@t3tools/shared/mesh/relay";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
+import * as MeshChannels from "./MeshChannels.ts";
 import * as MeshRelay from "./MeshRelay.ts";
 import {
   ask,
@@ -153,6 +158,28 @@ it.live("a relay that answers as the target itself cannot pass for it", () =>
       expect(refused.message).toContain("did not prove the identity you approved");
       expect(received).toEqual([]);
       expect(yield* linkedLabels(c)).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay that hands over a stream and then carries nothing is given up on in time", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c");
+      // B answers with a stream that never carries a byte either way.
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        relayClient: (real) => ({
+          ...real,
+          openStream: () =>
+            Effect.sync(() => ({ socket: NodeStream.duplexPair()[0], head: new Uint8Array(0) })),
+        }),
+      });
+      const a = yield* machine("a", { handshakeDeadline: Duration.millis(300) });
+      yield* trust(b, c);
+      yield* trust(a, b);
+      const failed = yield* trust(a, c, NO_ROUTE).pipe(Effect.flip);
+      expect(failed.message).toContain("did not answer");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -638,6 +665,40 @@ it.live("a channel through a relay keeps alive as a direct one does", () =>
       const quiet = watched.nextWithin(2_000);
       for (const tick of a.relayedTicks) tick();
       expect(yield* quiet).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relayed channel that stops answering keepalives reports the route through its relay", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      let silent = false;
+      const c = yield* machine("c");
+      // Once silenced, B carries nothing either way, as a relay gone dark does.
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        relayClient: relayingThrough([], () => (chunk) => (silent ? new Uint8Array(0) : chunk)),
+      });
+      const a = yield* machine("a");
+      // Read from before anything is linked, so the report cannot come before the reader.
+      const failure = yield* Context.get(a.context, MeshChannels.MeshChannels).routeFailures.pipe(
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* trust(b, c);
+      yield* trust(a, b);
+      yield* trust(a, c, NO_ROUTE);
+      silent = true;
+      for (let tick = 0; tick <= MESH_KEEPALIVE_MAX_MISSES + 1; tick += 1) {
+        for (const each of a.relayedTicks) each();
+      }
+      const [reported] = yield* Fiber.join(failure);
+      // The route that failed is the relay's, not the target's addresses, which never answered.
+      expect(reported).toEqual({
+        fingerprint: c.fingerprint,
+        url: `relay:${b.fingerprint.replaceAll("-", "").toUpperCase()}`,
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

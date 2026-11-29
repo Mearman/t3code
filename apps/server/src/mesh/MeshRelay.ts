@@ -31,8 +31,13 @@ import * as MeshChannels from "./MeshChannels.ts";
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import { meshChannelFull, meshStreamFreed, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
-/** Bounds the inner handshake to the target, once the relay has handed over its stream. */
-const MESH_RELAY_HANDSHAKE_TIMEOUT = Duration.seconds(15);
+/**
+ * Bounds the inner handshake to the target once the relay has handed over its stream, so a relay
+ * that hands one over and then carries nothing is given up on like one that never answered.
+ */
+export const MeshRelayHandshakeDeadline = Context.Reference("t3/mesh/MeshRelay/HandshakeDeadline", {
+  defaultValue: () => Duration.seconds(15),
+});
 
 /**
  * How long a relay has to hand over its stream: its own channel onward and the target's answer.
@@ -245,6 +250,7 @@ const registerDialer = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const channels = yield* MeshChannels.MeshChannelPaths;
   const effectClock = yield* Clock.Clock;
+  const handshakeDeadline = Duration.toMillis(yield* MeshRelayHandshakeDeadline);
   const context = yield* Effect.context<never>();
   const run = Effect.runPromiseWith(context);
   const viasOpening = new Set<string>();
@@ -273,7 +279,7 @@ const registerDialer = Effect.gen(function* () {
         socket.on("error", () => {});
         // The inner handshake, bounded on the channels' clock: a relay that hands over a stream
         // and then carries nothing is given up on like one that never answered.
-        const cancelDeadline = clock.after(Duration.toMillis(MESH_RELAY_HANDSHAKE_TIMEOUT), () =>
+        const cancelDeadline = clock.after(handshakeDeadline, () =>
           socket.destroy(),
         );
         try {
