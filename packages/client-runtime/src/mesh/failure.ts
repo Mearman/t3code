@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-const MeshTransportFailure = Schema.Literals([
+export const MeshTransportFailure = Schema.Literals([
   /** The URL or request can never go through a channel: not a mesh origin, a port, credentials, a cookie session. Nothing was sent. */
   "invalid_request",
   /** No identity is pinned for the mesh origin. Nothing was sent. */
