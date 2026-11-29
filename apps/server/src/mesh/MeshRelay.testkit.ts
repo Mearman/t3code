@@ -463,13 +463,6 @@ export const cuttableTo = (url: string) =>
     (cuttable) => Effect.sync(() => cuttable.cut()),
   );
 
-/** Resolves once `socket` has closed. */
-export const closedOf = (socket: NodeStream.Duplex) =>
-  new Promise<void>((resolve) => {
-    if (socket.destroyed) return resolve();
-    socket.once("close", () => resolve());
-  });
-
 /**
  * `from` asks `via` for a stream to `target` inside its own channel to `via`, as the dialer does,
  * but presenting `authorization` of its choosing; resolves to the refusal, or "taken".
