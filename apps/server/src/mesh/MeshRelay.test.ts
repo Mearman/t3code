@@ -5,6 +5,7 @@ import { NodeHttpServer } from "@effect/platform-node";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { openMeshInitiator } from "@t3tools/shared/mesh/initiator";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
+import { MESH_RELAY_CALLER_HEADER, MESH_RELAY_HOPS_HEADER } from "@t3tools/contracts";
 import { MESH_RELAY_DEFAULT_LIMITS } from "@t3tools/shared/mesh/relay";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
@@ -19,6 +20,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
+import * as MeshChannelRoute from "./MeshChannelRoute.ts";
 import {
   ask,
   countingTo,
@@ -354,8 +356,9 @@ it.live("a relay that never answers gives way to the next one within the deadlin
 it.live("one caller at its share of a target does not keep another caller out", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      // B's share at C is two channels, and one caller behind B may hold only one of them.
       const c = yield* machine("c", {
-        limits: { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 1 },
+        limits: { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 2, maxChannelsPerCaller: 1 },
       });
       const b = yield* machine("b", { relayEnabled: true });
       const a1 = yield* machine("a1");
@@ -393,7 +396,12 @@ it.live("a relay goes onward only over a channel of its own, never through anoth
 );
 
 /** Opens a channel from `from` to `target` through `via`; `closed` completes when it closes. */
-const liveChannelThrough = (from: Machine, via: Machine, target: Machine) =>
+const liveChannelThrough = (
+  from: Machine,
+  via: Machine,
+  target: Machine,
+  notices: Array<string> = [],
+) =>
   Effect.gen(function* () {
     const stream = yield* ask(from, via, target);
     const nowSeconds = Math.floor((yield* Clock.currentTimeMillis) / 1000);
@@ -406,13 +414,13 @@ const liveChannelThrough = (from: Machine, via: Machine, target: Machine) =>
         nowSeconds,
         crypto: nodeMeshCrypto,
         every: () => () => {},
-        onDrain: () => {},
-        onTicket: (ticket) => {},
+        onDrain: () => notices.push("drain"),
+        onTicket: (ticket) => notices.push(`ticket ${ticket}`),
         onMissed: () => {},
         onClose: () => Deferred.doneUnsafe(closed, Effect.void),
       }),
     );
-    return Deferred.await(closed);
+    return closed;
   });
 
 it.live("a relayed channel ends when relaying is turned off or the caller is unlinked", () =>
@@ -424,14 +432,163 @@ it.live("a relayed channel ends when relaying is turned off or the caller is unl
       yield* trust(b, c);
       yield* trust(a, b);
       // Each is a live channel to C through B, so only B ending the carry closes it in time.
-      const firstClosed = yield* liveChannelThrough(a, b, c);
+      const firstClosed = Deferred.await(yield* liveChannelThrough(a, b, c));
       yield* b.served.settings.updateSettings({ meshRelayEnabled: false });
       yield* firstClosed;
       yield* b.served.settings.updateSettings({ meshRelayEnabled: true });
-      const secondClosed = yield* liveChannelThrough(a, b, c);
+      const secondClosed = Deferred.await(yield* liveChannelThrough(a, b, c));
       // A unlinks B, which ends A's link session there.
       yield* a.links.unlink(b.descriptor.environmentId).pipe(Effect.provide(a.context));
       yield* secondClosed;
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay releases a caller's slot when its relayed channel ends", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c");
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        limits: { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 1 },
+      });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      const first = yield* ask(a, b, c);
+      first.socket.destroy();
+      // The whole link through B needs the slot the first channel held.
+      yield* trust(a, c, NO_ROUTE);
+      expect(yield* linkedLabels(c)).toBe(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live(
+  "a relay stream handed over after the caller gave up is closed, not left holding a slot",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const gate = yield* Deferred.make<void>();
+        const c = yield* machine("c");
+        // B hands its stream over only once the test lets it, long after A's deadline.
+        const b = yield* machine("b", {
+          relayEnabled: true,
+          limits: { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 1 },
+          relayClient: (real) => ({
+            ...real,
+            openStream: (input) =>
+              real.openStream(input).pipe(Effect.tap(() => Deferred.await(gate))),
+          }),
+        });
+        const a = yield* machine("a", { relayDeadline: Duration.millis(500) });
+        yield* trust(b, c);
+        yield* trust(a, b);
+        expect(yield* refusal(a, b, c)).toBe("unreachable");
+        yield* Deferred.succeed(gate, undefined);
+        // With the late stream closed, B's one slot for A is free again.
+        const again = yield* ask(a, b, c);
+        again.socket.destroy();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relayed channel at its target is a trusted one: no drain, no ticket", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // C's anonymous lifetime is cut once the links are made, so an anonymous channel drains
+      // at once; a trusted one never does, and a relayed one is not given a ticket either.
+      const defaults = MeshChannelRoute.MeshChannelLimits.defaultValue();
+      const anonymous: Mutable<typeof defaults.anonymous> = { ...defaults.anonymous };
+      const c = yield* machine("c", { channelLimits: { anonymous } });
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      anonymous.lifetime = Duration.millis(1);
+      anonymous.drainGrace = Duration.zero;
+      const notices: Array<string> = [];
+      const firstClosed = yield* liveChannelThrough(a, b, c, notices);
+      // A second channel through the same hops takes several round trips: long past the lifetime,
+      // by which an anonymous first would have drained and closed.
+      const second: Array<string> = [];
+      yield* Effect.asVoid(liveChannelThrough(a, b, c, second));
+      expect([...notices, ...second]).toEqual([]);
+      expect(yield* Deferred.isDone(firstClosed)).toBe(false);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+it.live("a relayed channel ends when its target ends the relay's link session", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c");
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      const closed = yield* liveChannelThrough(a, b, c);
+      for (const session of yield* c.served.linkedSessions) {
+        yield* c.served.auth.revokeSession(session.sessionId);
+      }
+      yield* Deferred.await(closed);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a caller naming callers behind it gets no more than its own share at a target", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", {
+        limits: { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 2, maxChannelsPerCaller: 1 },
+      });
+      const a = yield* machine("a");
+      yield* trust(a, c);
+      const atC = yield* a.links
+        .resolve(c.descriptor.environmentId)
+        .pipe(Effect.provide(a.context));
+      const bearer = `Bearer ${atC.token}`;
+      const asks = (extra: Record<string, string>) =>
+        askInChannel(a, c, c, bearer, false, extra, true);
+      // Asking directly, a caller name means nothing: both of its two slots are its own.
+      expect(yield* asks({ [MESH_RELAY_CALLER_HEADER]: "x1" })).toBe("taken");
+      expect(yield* asks({ [MESH_RELAY_CALLER_HEADER]: "x1" })).toBe("taken");
+      expect(yield* asks({})).toBe("limit");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("callers named behind a relay share its slots, and none holds more than its own", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", {
+        limits: { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 2, maxChannelsPerCaller: 1 },
+      });
+      const a = yield* machine("a");
+      yield* trust(a, c);
+      const atC = yield* a.links
+        .resolve(c.descriptor.environmentId)
+        .pipe(Effect.provide(a.context));
+      const asks = (caller: string) =>
+        askInChannel(
+          a,
+          c,
+          c,
+          `Bearer ${atC.token}`,
+          false,
+          {
+            [MESH_RELAY_HOPS_HEADER]: "1",
+            [MESH_RELAY_CALLER_HEADER]: caller,
+          },
+          true,
+        );
+      expect(yield* asks("x1")).toBe("taken");
+      expect(yield* asks("x1")).toBe("limit");
+      expect(yield* asks("x2")).toBe("taken");
+      // However many callers it names, the session holds no more than its share.
+      expect(yield* asks("x3")).toBe("limit");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -30,12 +30,12 @@ export function meshRelayRouteCandidate(via: string): MeshRelayRouteCandidate | 
 
 export interface MeshRelayLimits {
   /**
-   * Relayed channels open at once: from every source together, from one source, and from all the
-   * sources one relay speaks for (a target counts each caller behind a relay as its own source).
+   * Relayed channels open at once: from every source together, from one source, and from one
+   * caller a source names behind it (a relay's callers share its source's slots).
    */
   readonly maxChannels: number;
   readonly maxChannelsPerSource: number;
-  readonly maxChannelsPerRelay: number;
+  readonly maxChannelsPerCaller: number;
   /** Bytes one source may send in a burst, both ways together, and how fast that refills. */
   readonly burstBytesPerSource: number;
   readonly bytesPerSecondPerSource: number;
@@ -44,7 +44,7 @@ export interface MeshRelayLimits {
 export const MESH_RELAY_DEFAULT_LIMITS: MeshRelayLimits = {
   maxChannels: 16,
   maxChannelsPerSource: 4,
-  maxChannelsPerRelay: 8,
+  maxChannelsPerCaller: 2,
   burstBytesPerSource: 64 * 1024 * 1024,
   bytesPerSecondPerSource: 1024 * 1024,
 };
@@ -69,7 +69,7 @@ interface SourceState {
  */
 export function createMeshRelayAdmissions(limits: MeshRelayLimits, nowMillis: () => number) {
   const sources = new Map<string, SourceState>();
-  const groups = new Map<string, number>();
+  const callers = new Map<string, number>();
   let total = 0;
   const refill = (state: SourceState) => {
     const now = nowMillis();
@@ -81,8 +81,8 @@ export function createMeshRelayAdmissions(limits: MeshRelayLimits, nowMillis: ()
     get open() {
       return total;
     },
-    /** A lease for `source`, counted too against `group` (the relay it came through), if any. */
-    acquire(source: string, group?: string): MeshRelayLease | undefined {
+    /** A lease for `source`, counted too against the `caller` it names behind it, if any. */
+    acquire(source: string, caller?: string): MeshRelayLease | undefined {
       const state = sources.get(source) ?? {
         channels: 0,
         tokens: limits.burstBytesPerSource,
@@ -92,13 +92,14 @@ export function createMeshRelayAdmissions(limits: MeshRelayLimits, nowMillis: ()
       if (total >= limits.maxChannels || state.channels >= limits.maxChannelsPerSource) {
         return undefined;
       }
-      const inGroup = group === undefined ? 0 : (groups.get(group) ?? 0);
-      if (inGroup >= limits.maxChannelsPerRelay) return undefined;
+      const callerKey = caller === undefined ? undefined : `${source}/${caller}`;
+      const ofCaller = callerKey === undefined ? 0 : (callers.get(callerKey) ?? 0);
+      if (ofCaller >= limits.maxChannelsPerCaller) return undefined;
       if (state.tokens <= 0) return undefined;
       sources.set(source, state);
       state.channels += 1;
       total += 1;
-      if (group !== undefined) groups.set(group, inGroup + 1);
+      if (callerKey !== undefined) callers.set(callerKey, ofCaller + 1);
       let released = false;
       return {
         spend(bytes) {
@@ -111,10 +112,10 @@ export function createMeshRelayAdmissions(limits: MeshRelayLimits, nowMillis: ()
           released = true;
           state.channels -= 1;
           total -= 1;
-          if (group !== undefined) {
-            const left = (groups.get(group) ?? 1) - 1;
-            if (left === 0) groups.delete(group);
-            else groups.set(group, left);
+          if (callerKey !== undefined) {
+            const left = (callers.get(callerKey) ?? 1) - 1;
+            if (left === 0) callers.delete(callerKey);
+            else callers.set(callerKey, left);
           }
           refill(state);
           // A source with nothing open and a full allowance is the same as one never seen.

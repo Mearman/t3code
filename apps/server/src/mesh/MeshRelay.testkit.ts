@@ -178,6 +178,7 @@ export const machine = (
       MeshChannelRoute.layer.pipe(Layer.provide(channelLimits)),
       MeshRelayRoute.layerWith(options.limits ?? MESH_RELAY_DEFAULT_LIMITS).pipe(
         Layer.provide(config),
+        Layer.provide(channelLimits),
       ),
       keeper,
     ).pipe(
@@ -474,6 +475,10 @@ export const askInChannel = (
   authorization: string | undefined,
   /** Whether the channel to `via` may itself be relayed, as one reached through another. */
   relay = false,
+  /** More headers, as a relay asking onward would send. */
+  extra: Record<string, string> = {},
+  /** Keeps the stream open, so it goes on holding its slot. */
+  hold = false,
 ) =>
   Effect.gen(function* () {
     const paths = Context.get(from.context, MeshChannels.MeshChannelPaths);
@@ -483,11 +488,15 @@ export const askInChannel = (
         MeshRelay.upgradeInside(channel, meshOriginHost(via.fingerprint), {
           ...(authorization === undefined ? {} : { authorization }),
           [MESH_RELAY_TARGET_HEADER]: target.fingerprint.replaceAll("-", "").toLowerCase(),
+          ...extra,
         }),
       catch: (cause) => (isRelayError(cause) ? cause.refusal : "unreachable"),
     }).pipe(Effect.result);
     if (Result.isFailure(opened)) return opened.failure;
-    opened.success.socket.destroy();
+    if (hold) {
+      const { socket } = opened.success;
+      yield* Effect.addFinalizer(() => Effect.sync(() => socket.destroy()));
+    } else opened.success.socket.destroy();
     return "taken";
   });
 

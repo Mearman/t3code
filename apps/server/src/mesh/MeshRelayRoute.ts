@@ -165,19 +165,18 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
   const privateOnly = deps.config.privateNetworkOnly === true && current.meshRelayEnabled !== true;
   if (isTarget && privateOnly) return refuse("private_network_only");
   const sessionId = session.value.sessionId;
-  // A relay asking onward names its caller, so each caller behind it is counted apart, all of
-  // them together within the relay's own share.
+  // A relay asking onward names its caller, so the callers behind it share its session's slots
+  // and none takes them all. A session naming callers of its own gets no more than its share.
   const named = request.headers[MESH_RELAY_CALLER_HEADER];
   const caller = hops > 0 && named !== undefined && CALLER.test(named) ? named : undefined;
-  const lease = deps.admissions.acquire(
-    caller === undefined ? sessionId : `${sessionId}/${caller}`,
-    sessionId,
-  );
+  const lease = deps.admissions.acquire(sessionId, caller);
   if (lease === undefined) return refuse("limit");
+  // The session that asked going away ends what it holds, as relay or as target.
+  const unlinked = deps.sessions.awaitInvalidation(sessionId).pipe(Effect.ignore);
   return yield* Effect.gen(function* () {
     if (!isTarget) {
       const ended = Effect.raceFirst(
-        deps.sessions.awaitInvalidation(sessionId).pipe(Effect.ignore),
+        unlinked,
         deps.settings.streamChanges.pipe(
           Stream.filter(
             (changed) => !changed.linkedEnvironmentsEnabled || !changed.meshRelayEnabled,
@@ -202,7 +201,7 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
       localAddress: connection.localAddress,
       localPort: connection.localPort,
     };
-    // Admitted by the relay's own limits, so it takes no slot in the channel route's pools.
+    // Admitted by the relay's own limits: no pool slot and no resumption ticket.
     yield* serveChannel(deps.channels, {
       request,
       clientAddress: "relayed",
@@ -211,7 +210,7 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
       release: () => {},
       authenticated: true,
       ticket: undefined,
-    }).pipe(Effect.scoped, Effect.ignoreCause);
+    }).pipe(Effect.scoped, Effect.raceFirst(unlinked), Effect.ignoreCause);
     return HttpServerResponse.empty();
   }).pipe(Effect.ensuring(Effect.sync(() => lease.release())));
 });
@@ -235,6 +234,7 @@ export const layerWith = (limits: MeshRelayLimits) =>
           yield* MeshChannelKey.MeshChannelKey,
           settings,
           yield* MeshChannelLimits,
+          false,
         ),
         ownFingerprint: (yield* MeshIdentity.MeshIdentity).fingerprint.replaceAll("-", ""),
         relay: yield* MeshRelay.MeshRelay,

@@ -53,17 +53,19 @@ describe("mesh relay", () => {
     expect(admissions.acquire("c")).toBeDefined();
   });
 
-  it("holds the callers behind one relay to that relay's share, each to its own", () => {
+  it("shares a source's slots among the callers it names, none taking more than its own", () => {
     const admissions = createMeshRelayAdmissions(
-      { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 1, maxChannelsPerRelay: 2 },
+      { ...MESH_RELAY_DEFAULT_LIMITS, maxChannelsPerSource: 3, maxChannelsPerCaller: 1 },
       () => 0,
     );
-    expect(admissions.acquire("b/a1", "b")).toBeDefined();
-    expect(admissions.acquire("b/a1", "b")).toBeUndefined();
-    const second = admissions.acquire("b/a2", "b");
+    expect(admissions.acquire("b", "a1")).toBeDefined();
+    expect(admissions.acquire("b", "a1")).toBeUndefined();
+    const second = admissions.acquire("b", "a2");
     expect(second).toBeDefined();
-    expect(admissions.acquire("b/a3", "b")).toBeUndefined();
+    expect(admissions.acquire("b", "a3")).toBeDefined();
+    // However many callers it names, a source holds no more than its own share.
+    expect(admissions.acquire("b", "a4")).toBeUndefined();
     second?.release();
-    expect(admissions.acquire("b/a3", "b")).toBeDefined();
+    expect(admissions.acquire("b", "a4")).toBeDefined();
   });
 });
