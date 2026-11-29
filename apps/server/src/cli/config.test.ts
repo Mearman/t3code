@@ -5,11 +5,12 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { assert, expect, it } from "@effect/vitest";
+import { assert, expect, it, afterEach } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
@@ -36,7 +37,20 @@ import { deriveServerPaths } from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
 import { Ipv6FlagsPath } from "../startupAccess.ts";
-import { resolveServerConfig } from "./config.ts";
+import { resolveCliAuthConfig, resolveServerConfig } from "./config.ts";
+
+const createdDirectories: Array<string> = [];
+/** A fresh temporary directory, removed after the test that made it. */
+const tempDir = (prefix: string) => {
+  const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), prefix));
+  createdDirectories.push(directory);
+  return directory;
+};
+afterEach(() => {
+  for (const directory of createdDirectories.splice(0)) {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
   deriveServerPaths(baseDir, devUrl, { baseDirIsExplicit: true });
@@ -1044,10 +1058,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         cidr: "fd00:1::10/64",
         scopeid: 0,
       };
-      const flagsFile = NodePath.join(
-        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-flags-")),
-        "if_inet6",
-      );
+      const flagsFile = NodePath.join(tempDir("t3-flags-"), "if_inet6");
       const hostWithFlags = (flags: string) =>
         Effect.sync(() =>
           NodeFS.writeFileSync(flagsFile, `fd000001000000000000000000000010 02 40 00 ${flags} en0`),
@@ -1071,6 +1082,47 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       // Temporary and deprecated addresses are not stable.
       expect(yield* hostWithFlags("01")).toBe("0.0.0.0");
       expect(yield* hostWithFlags("20")).toBe("0.0.0.0");
+    }),
+  );
+
+  it.effect("chooses no listener, waits and logs nothing for a command that binds nothing", () =>
+    Effect.gen(function* () {
+      const messages: Array<string> = [];
+      const logger = Logger.make<unknown, void>(({ message }) => {
+        messages.push(JSON.stringify(message));
+      });
+      const flagsFile = NodePath.join(tempDir("t3-cli-auth-flags-"), "if_inet6");
+      // A unique-local address that never settles: serving would wait the full timeout.
+      NodeFS.writeFileSync(flagsFile, "fd000001000000000000000000000010 02 40 00 40 en0");
+      const config = yield* resolveCliAuthConfig(
+        { baseDir: Option.some(tempDir("t3-cli-auth-")) },
+        Option.none(),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_LAN: "true" } })),
+            NetService.layer,
+            Logger.layer([logger]),
+          ),
+        ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.NetworkInterfaces, () => ({
+          en0: [
+            {
+              address: "fd00:1::10",
+              netmask: "ffff:ffff:ffff:ffff::",
+              family: "IPv6" as const,
+              mac: "aa:bb:cc:dd:ee:ff",
+              internal: false,
+              cidr: "fd00:1::10/64",
+              scopeid: 0,
+            },
+          ],
+        })),
+        Effect.provideService(Ipv6FlagsPath, flagsFile),
+      );
+      expect(config.privateNetworkOnly).toBe(true);
+      expect(messages.join()).not.toContain("Listening on every");
     }),
   );
 

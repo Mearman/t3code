@@ -862,6 +862,10 @@ describe("IPv6 discovery transport", () => {
               expect(host.log.filter((line) => line.startsWith("v6 sender via"))).toEqual([
                 "v6 sender via fe80::1%en0",
               ]);
+              // The retry joined again, so the membership is held now, not skipped as already held.
+              expect([...host.joined].filter((key) => key.startsWith("udp6"))).toEqual([
+                `udp6 ${GROUP6} fe80::1%en0`,
+              ]);
               // The address settled: that is a change, announced once.
               expect(changes).toBe(2);
               yield* TestClock.adjust("10 seconds");

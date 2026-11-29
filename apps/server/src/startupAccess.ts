@@ -9,6 +9,8 @@ import {
   isSharedAddressSpaceHost,
   canonicalIpv6,
   isUniqueLocalIpv6,
+  isIpv6WildcardHost,
+  isLinkLocalIpv6,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -221,6 +223,7 @@ export const readLinuxBridges = Effect.fn("startupAccess.readLinuxBridges")(func
 // daily, linger for days after rotating, or cannot yet be used.
 const UNSTABLE_IPV6_FLAGS = 0x01 | 0x08 | 0x20 | 0x40;
 const TENTATIVE_IPV6_FLAG = 0x40;
+const DAD_FAILED_IPV6_FLAG = 0x08;
 
 /**
  * The canonical IPv6 addresses whose kernel flags include any of `mask`, from
@@ -231,6 +234,7 @@ const TENTATIVE_IPV6_FLAG = 0x40;
 const readFlaggedIpv6 = Effect.fn("startupAccess.readFlaggedIpv6")(function* (
   mask: number,
   path: string | undefined,
+  excluding = 0,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const text = yield* fs
@@ -240,7 +244,8 @@ const readFlaggedIpv6 = Effect.fn("startupAccess.readFlaggedIpv6")(function* (
   for (const line of text.split("\n")) {
     const [hex, , , , flags] = line.trim().split(/\s+/u);
     if (hex === undefined || hex.length !== 32 || flags === undefined) continue;
-    if ((Number.parseInt(flags, 16) & mask) === 0) continue;
+    const bits = Number.parseInt(flags, 16);
+    if ((bits & mask) === 0 || (bits & excluding) !== 0) continue;
     const groups = hex.match(/.{4}/gu);
     const canonical = groups === null ? null : canonicalIpv6(groups.join(":"));
     if (canonical !== null) flagged.add(canonical);
@@ -256,8 +261,12 @@ export const Ipv6FlagsPath = Context.Reference<string>("t3/startupAccess/Ipv6Fla
 /** Addresses the kernel flags as temporary, deprecated, tentative or failed duplicate detection. */
 export const readUnstableIpv6 = (path?: string) => readFlaggedIpv6(UNSTABLE_IPV6_FLAGS, path);
 
-/** Addresses still in duplicate-address detection, which settle or fail within seconds. */
-const readTentativeIpv6 = (path?: string) => readFlaggedIpv6(TENTATIVE_IPV6_FLAG, path);
+/**
+ * Addresses still in duplicate-address detection, which settle or fail within seconds. Linux keeps
+ * the tentative flag on an address that failed, so a failed one is not waiting.
+ */
+const readTentativeIpv6 = (path?: string) =>
+  readFlaggedIpv6(TENTATIVE_IPV6_FLAG, path, DAD_FAILED_IPV6_FLAG);
 
 const isStableUnique = (address: string, unstable: ReadonlySet<string>): boolean => {
   const canonical = canonicalIpv6(address);
@@ -402,7 +411,7 @@ const isIpv6Family = (family: string | number): boolean => family === "IPv6" || 
 // A startup URL names the address the server bound; `localhost` can resolve to the other
 // address family, where this server is not listening.
 const loopbackAddressFor = (host: string | undefined): string =>
-  host !== undefined && normalizeHost(host) === "::" ? "::1" : "127.0.0.1";
+  isIpv6WildcardHost(host) ? "::1" : "127.0.0.1";
 
 /** The origin a browser on this machine uses to reach a server bound to `host`. */
 export const resolveLocalOrigin = (
@@ -459,25 +468,28 @@ const resolveHeadlessConnectionHost = (
   if (privateNetworkOnly) {
     // Only a `::` listener takes IPv6 peers, so only then is an IPv6-only network's unique-local
     // address a name the listener answers. The address is of a real, non-tunnel interface.
-    const privateIpv6 =
-      host === "::" || host === "[::]"
-        ? realInterfaceGroups(interfaces, platform, bridges)
-            .filter(({ tunnel }) => !tunnel)
-            .flatMap(({ entries }) => entries)
-            .find(
-              (entry) =>
-                isIpv6Family(entry.family) &&
-                !entry.internal &&
-                isUniqueLocalIpv6(entry.address) &&
-                isStableUnique(entry.address, unstable),
-            )
-        : undefined;
+    const privateIpv6 = isIpv6WildcardHost(host)
+      ? realInterfaceGroups(interfaces, platform, bridges)
+          .filter(({ tunnel }) => !tunnel)
+          .flatMap(({ entries }) => entries)
+          .find(
+            (entry) =>
+              isIpv6Family(entry.family) &&
+              !entry.internal &&
+              isUniqueLocalIpv6(entry.address) &&
+              isStableUnique(entry.address, unstable),
+          )
+      : undefined;
     return privateIpv6 ? normalizeHost(privateIpv6.address) : loopbackAddressFor(host);
   }
 
-  const externalIpv6 = interfaceEntries.find(
-    (entry) => !entry.internal && isIpv6Family(entry.family),
-  );
+  // An IPv4 listener takes no IPv6 peer, and a link-local address names no network without a
+  // zone, so only a `::` listener is named by one of the host's other IPv6 addresses.
+  const externalIpv6 = isIpv6WildcardHost(host)
+    ? interfaceEntries.find(
+        (entry) => !entry.internal && isIpv6Family(entry.family) && !isLinkLocalIpv6(entry.address),
+      )
+    : undefined;
   return externalIpv6 ? normalizeHost(externalIpv6.address) : loopbackAddressFor(host);
 };
 

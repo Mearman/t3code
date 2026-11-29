@@ -270,6 +270,8 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly startupPresentation?: ServerConfig.StartupPresentation;
     readonly forceAutoBootstrapProjectFromCwd?: boolean;
     readonly rejectRunningServer?: boolean;
+    /** False for a command that binds nothing: it then skips the listener choice and its wait. */
+    readonly bindsListener?: boolean;
     readonly selectAutomaticPort?: (
       preferred: number,
       host: string | undefined,
@@ -438,7 +440,9 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const host = Option.isSome(explicitHost)
     ? explicitHost.value
     : privateNetworkOnly
-      ? yield* resolveDefaultPrivateNetworkHost()
+      ? options?.bindsListener === false
+        ? "0.0.0.0"
+        : yield* resolveDefaultPrivateNetworkHost()
       : mode === "desktop"
         ? "127.0.0.1"
         : undefined;
@@ -570,6 +574,7 @@ export const resolveCliAuthConfig = (
       lan: Option.none(),
     },
     cliLogLevel,
+    { bindsListener: false },
   );
   // Logs go to stdout, where --json and --token-only print, and resolving can
   // log, for example when it sweeps abandoned attachment uploads.

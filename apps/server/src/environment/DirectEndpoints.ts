@@ -20,6 +20,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   canonicalIpv6,
   formatHostForUrl,
+  isIpv6WildcardHost,
   isTailnetHost,
   isUniqueLocalIpv6,
   isWildcardHost,
@@ -111,7 +112,7 @@ export function resolveBoundEndpoints(input: {
             !isUnstable(entry.address),
         ),
   );
-  const listensOnIpv6 = input.host === "::" || input.host === "[::]";
+  const listensOnIpv6 = isIpv6WildcardHost(input.host);
   const explicit = input.host === undefined ? null : canonicalIpv6(input.host);
   const addresses = isWildcardHost(input.host)
     ? [
