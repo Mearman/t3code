@@ -400,6 +400,9 @@ it.live("a relay that refuses gives its place to the next one that relays", () =
       yield* c.runCheck;
       expect(toA0.connections()).toBe(asked);
       expect(yield* reaches(b, c)).toBe(true);
+      // A refused channel was never kept, so its close is no kept channel closing: B's channel
+      // is the one kept, and nothing closed.
+      expect(yield* Queue.takeAll(c.keeperEvents)).toEqual(["kept"]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
