@@ -61,8 +61,10 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
    or error messages. A token sent to an address that has not answered as the
    expected environment, or a token paired over HTTPS sent over plain HTTP.
    Moving a tunnel link onto the mesh sends its token only inside the channel
-   to the identity the link stored or its machine proved over the tunnel, and
-   no pairing code at all; anything else is this finding.
+   to the identity the link stored or whatever answers at its loopback port
+   proved, and no pairing code at all; anything else is this finding. That
+   proof pins on first use: a local process holding the port while the tunnel
+   is down could be pinned, as it could already take the token in clear.
 7. **Impersonation and egress.** Another process or the relay impersonating an
    environment; endpoint discovery, previews, or webhooks used to reach
    arbitrary hosts (SSRF).
