@@ -41,6 +41,16 @@ async function readRequest(stream: ByteStream) {
   }
 }
 
+/** The request head alone, for a request whose body may never finish. */
+async function readHead(stream: ByteStream) {
+  const parser = createHttpRequestParser({});
+  while (true) {
+    const chunk = await stream.read();
+    if (chunk === undefined) throw new Error("no request head");
+    for (const event of parser.push(chunk)) if (event.type === "head") return event.head;
+  }
+}
+
 /** Writes `text` to `stream` one byte per write, so the client sees every split. */
 async function writeBytewise(stream: ByteStream, text: string) {
   for (const byte of encoder.encode(text)) await stream.write(Uint8Array.of(byte));
@@ -446,7 +456,7 @@ function countingSignal() {
   };
 }
 
-describe("what the inspection found in the client", () => {
+describe("the client on failure and early-answer paths", () => {
   it("fails a request whose body source throws, and resets its stream", async () => {
     const link = meshChannelPair();
     const { stream } = link.open();
@@ -581,4 +591,82 @@ describe("what the inspection found in the client", () => {
     await sendMeshHttpRequest(stream, { method: "PUT", url: ORIGIN, body });
     expect(written[1]).toBe(body);
   });
+});
+
+describe("upgrades and uploads, at their edges", () => {
+  const answer101 = (upgrade: string) =>
+    encoder.encode(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: ${upgrade}\r\nConnection: Upgrade\r\n\r\n`,
+    );
+
+  it("hands over a 101 whose Upgrade names the protocol in another case, and lets go of the signal", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void (async () => {
+      const far = await link.accepted();
+      await readRequest(far);
+      await far.write(answer101("ECHO"));
+    })();
+    const { listeners, signal } = countingSignal();
+    const upgraded = await upgradeMeshHttp(stream, { url: ORIGIN, protocol: "echo", signal });
+    expect(upgraded.upgraded).toBe(true);
+    expect(listeners.size).toBe(0);
+  });
+
+  it.each(["echo, other", "other, echo"])(
+    "refuses a 101 whose Upgrade is %s, more than the one asked for",
+    async (upgrade) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      const outcome = (async () => {
+        const far = await link.accepted();
+        await readRequest(far);
+        await far.write(answer101(upgrade));
+        return farOutcome(far);
+      })();
+      expect(await reasonOf(upgradeMeshHttp(stream, { url: ORIGIN, protocol: "echo" }))).toBe(
+        "malformed",
+      );
+      expect(await outcome).toBe("reset_by_peer");
+    },
+  );
+
+  it.each(["a whole response", "an abort"] as const)(
+    "finalises the caller's body source when %s arrives while it is still producing",
+    async (how) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      let finalise: () => void = () => {};
+      const finalised = new Promise<void>((resolve) => (finalise = resolve));
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const controller = new AbortController();
+      const result = (async () => {
+        const response = await sendMeshHttpRequest(stream, {
+          method: "POST",
+          url: ORIGIN,
+          signal: controller.signal,
+          body: (async function* () {
+            try {
+              yield encoder.encode("a");
+              await held;
+              yield encoder.encode("b");
+              yield encoder.encode("c");
+            } finally {
+              finalise();
+            }
+          })(),
+        });
+        await bodyText(response);
+      })().catch(() => {});
+      const far = await link.accepted();
+      await readHead(far);
+      if (how === "an abort") controller.abort();
+      else await far.write(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+      await result;
+      // The source yields again only after the exchange is over; the client must then end it.
+      release();
+      await finalised;
+    },
+  );
 });
