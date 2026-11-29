@@ -29,6 +29,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -351,6 +352,7 @@ it.effect(
         forget: () => Effect.void,
         addressesOf: () => Effect.succeed([]),
         fetchVia: (base: typeof globalThis.fetch) => base,
+        routeFailures: Stream.empty,
         open: (opened: string) => record(`open ${opened}`),
       };
       const links = yield* PeerLinks.PeerLinks.pipe(

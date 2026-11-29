@@ -245,8 +245,9 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     transport,
     role: "responder",
     maxStreams: MESH_CHANNEL_MAX_STREAMS,
-    write: (record) => {
-      lastActivity = now();
+    write: (record, kind) => {
+      // A pong is a keepalive's answer, never activity: keepalives alone let an idle channel close.
+      if (kind === "traffic") lastActivity = now();
       queuedBytes += record.length;
       // An initiator that stops reading cannot make this machine hold its replies.
       if (queuedBytes > limits.maxQueuedBytes) return channel.close();
@@ -291,8 +292,7 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
       );
       const record = yield* nextRecord.pipe(Effect.timeoutOption(Duration.millis(next - t)));
       if (Option.isNone(record)) continue;
-      lastActivity = now();
-      channel.receive(record.value);
+      if (channel.receive(record.value) === "traffic") lastActivity = now();
     }
   }).pipe(Effect.raceFirst(Queue.take(closing)));
 });
