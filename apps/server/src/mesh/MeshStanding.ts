@@ -164,20 +164,23 @@ const keepChannels = Effect.gen(function* () {
       .pipe(Effect.option);
     if (Option.isNone(opened)) {
       state.retryAtMillis = now() + backoff(state.failures);
-      return;
+      return false;
     }
     state.channel = opened.value;
     state.keptAtMillis = now();
     const taken = yield* Deferred.await(answer).pipe(Effect.timeoutOption(limits.answerDeadline));
     if (Option.isSome(taken) && taken.value) {
       schedule.changed("kept");
-      return;
+      return true;
     }
     // Refused or unanswered: taken for a machine that does not relay, so it is neither asked
-    // again nor given a place until that answer is stale.
+    // again nor given a place until that answer is stale. Its close is reported later, so the
+    // place is freed here, at once.
     state.relays = false;
     state.relaysKnownUntilMillis = now() + Duration.toMillis(limits.refusedWait);
+    state.channel = undefined;
     opened.value.close();
+    return false;
   });
 
   const check = Effect.gen(function* () {
@@ -221,8 +224,7 @@ const keepChannels = Effect.gen(function* () {
       if (wanted.has(fingerprint) || now() < state.retryAtMillis) continue;
       // Counted before it opens: a channel that closes at once backs off like one that failed.
       state.failures += 1;
-      yield* keep(fingerprint, state);
-      if (state.channel !== undefined) wanted.add(fingerprint);
+      if (yield* keep(fingerprint, state)) wanted.add(fingerprint);
     }
     // What a link answered is kept while it is pinned, so a refusal is remembered.
     const stillPinned = new Set(pinned.map((link) => link.fingerprint));
