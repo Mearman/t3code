@@ -16,7 +16,7 @@ import { encodeMeshFrame, type MeshFrame } from "./mux.ts";
 import { generateNoiseKeyPair, type NoiseKeyPair, type NoiseTransport } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
-const environmentId = EnvironmentId.make("environment-box");
+export const environmentId = EnvironmentId.make("environment-box");
 export const NOW = 1_800_000_000;
 
 /** A seeded, deterministic random-bytes function, and every draw it gave. */
