@@ -25,8 +25,10 @@ import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import {
   certified,
   holdEntered,
+  MESH_TRANSPORTS,
   meshSettings,
   rawChannel,
+  type RawChannel,
   requestOver,
   serveMachine,
   withIdentity,
@@ -82,12 +84,21 @@ const machine = (
     return { ...served, identity };
   });
 
-const open = (
+type Open = (
   b: Effect.Success<ReturnType<typeof machine>>,
   options?: Parameters<typeof rawChannel>[3],
-) => rawChannel(b.url, b.identity, box.environmentId, options);
+) => ReturnType<typeof rawChannel>;
 
-it.effect("with linking off the route answers as if it did not exist", () =>
+/** Registers `body` once per transport, each run opening its channels with that transport. */
+const both = <E>(name: string, body: (open: Open) => Effect.Effect<void, E, never>) => {
+  it.effect.each(MESH_TRANSPORTS)(`${name} (%s)`, (transport) =>
+    body((b, options) =>
+      rawChannel(b.url, b.identity, box.environmentId, { transport, ...options }),
+    ),
+  );
+};
+
+both("with linking off the route answers as if it did not exist", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const settings = yield* meshSettings;
@@ -102,7 +113,7 @@ it.effect("with linking off the route answers as if it did not exist", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("turning linking off closes the channels already open", () =>
+both("turning linking off closes the channels already open", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const settings = yield* meshSettings;
@@ -115,7 +126,7 @@ it.effect("turning linking off closes the channels already open", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("one source holds at most its share of channels", () =>
+both("one source holds at most its share of channels", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -146,7 +157,7 @@ it("admits channels within the total and per-source caps, counting an IPv6 /64 a
   expect(v6.acquire("2001:db8:1:3::1")).toBeDefined();
 });
 
-it.effect("an initiator that never sends its handshake message is dropped at the deadline", () =>
+both("an initiator that never sends its handshake message is dropped at the deadline", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -157,7 +168,7 @@ it.effect("an initiator that never sends its handshake message is dropped at the
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("an idle channel closes even with a stream open, and its slot is free again", () =>
+both("an idle channel closes even with a stream open, and its slot is free again", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -181,7 +192,7 @@ it.effect("an idle channel closes even with a stream open, and its slot is free 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a busy channel still closes at the end of its lifetime", () =>
+both("a busy channel still closes at the end of its lifetime", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -212,7 +223,7 @@ it.effect("a busy channel still closes at the end of its lifetime", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("an initiator that stops reading cannot make the machine queue its replies", () =>
+both("an initiator that stops reading cannot make the machine queue its replies", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({ limits: { maxQueuedBytes: 64 * 1024 } });
@@ -225,7 +236,7 @@ it.effect("an initiator that stops reading cannot make the machine queue its rep
       for (let counter = 1; counter < 200_000; counter += 1) {
         const data = new Uint8Array(8);
         new DataView(data.buffer).setUint32(4, counter);
-        raw.socket.write(
+        raw.send(
           meshRecord(transport.encrypt(encodeMeshFrame({ type: "ping", streamId: 0, data }))),
         );
       }
@@ -234,9 +245,9 @@ it.effect("an initiator that stops reading cannot make the machine queue its rep
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
+both(
   "a request inside the channel is seen from the outer connection's client, whatever it says",
-  () =>
+  (open) =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* machine();
@@ -354,9 +365,9 @@ const linkBearer = (b: Effect.Success<ReturnType<typeof machine>>) =>
     })
     .pipe(Effect.map((session) => `Authorization: Bearer ${session.token}\r\n`));
 
-it.effect(
+both(
   "a stream open when an anonymous channel reaches its lifetime finishes within the grace",
-  () =>
+  (open) =>
     Effect.scoped(
       Effect.gen(function* () {
         // A long idle limit, so only the lifetime and its drain are under test.
@@ -389,9 +400,9 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
+both(
   "a channel that shows a credential leaves the anonymous pool and outlives its lifetime",
-  () =>
+  (open) =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* machine({
@@ -433,7 +444,7 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("an authenticated channel still closes when idle", () =>
+both("an authenticated channel still closes when idle", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -449,12 +460,12 @@ it.effect("an authenticated channel still closes when idle", () =>
 );
 
 /** The ticket a credentialed request on `raw` earns, once the responder has sent it. */
-const ticketOf = (raw: Effect.Success<ReturnType<typeof open>>) =>
+const ticketOf = (raw: RawChannel) =>
   Effect.promise(() => raw.noticed("ticket ")).pipe(
     Effect.map(() => raw.notices.find((notice) => notice.startsWith("ticket "))?.slice(7) ?? ""),
   );
 
-it.effect("a ticket admits the next channel past a full anonymous pool, once", () =>
+both("a ticket admits the next channel past a full anonymous pool, once", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -477,7 +488,7 @@ it.effect("a ticket admits the next channel past a full anonymous pool, once", (
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a channel admitted on a ticket earns no ticket until a credential shows on it", () =>
+both("a channel admitted on a ticket earns no ticket until a credential shows on it", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -502,7 +513,7 @@ it.effect("a channel admitted on a ticket earns no ticket until a credential sho
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("one ticket, tried again and again, admits at most one channel", () =>
+both("one ticket, tried again and again, admits at most one channel", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -524,7 +535,7 @@ it.effect("one ticket, tried again and again, admits at most one channel", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("channels holding a pool slot on a ticket alone never keep a credentialed one out", () =>
+both("channels holding a pool slot on a ticket alone never keep a credentialed one out", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const cap = 2;
@@ -568,7 +579,7 @@ it.effect("channels holding a pool slot on a ticket alone never keep a credentia
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a client session credential promotes a channel, as a link's does", () =>
+both("a client session credential promotes a channel, as a link's does", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -589,7 +600,7 @@ it.effect("a client session credential promotes a channel, as a link's does", ()
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("the authenticated pool keeps its own per-source and total caps", () =>
+both("the authenticated pool keeps its own per-source and total caps", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -628,7 +639,7 @@ it("admits authenticated channels within their own total cap", () => {
   expect(admissions.acquire("192.168.2.200")).toBeUndefined();
 });
 
-it.effect("a ticket without a credential buys no more than an anonymous channel's life", () =>
+both("a ticket without a credential buys no more than an anonymous channel's life", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -654,7 +665,7 @@ it.effect("a ticket without a credential buys no more than an anonymous channel'
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("turning linking off during a handshake closes the channel once it finishes", () =>
+both("turning linking off during a handshake closes the channel once it finishes", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const settings = yield* meshSettings;
@@ -680,7 +691,7 @@ it("a ticket stands for its lifetime and no longer, and a spent one admits nothi
   expect(tickets.valid("not issued")).toBe(false);
 });
 
-it.effect("a ticket offered while the authenticated pool is full is not spent", () =>
+both("a ticket offered while the authenticated pool is full is not spent", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -722,7 +733,7 @@ it("claims a ticket for one attempt at a time, and a failed attempt gives it bac
   expect(tickets.claim(undefined)).toBe(false);
 });
 
-it.effect("one ticket offered by several channels at once admits only one of them", () =>
+both("one ticket offered by several channels at once admits only one of them", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -774,7 +785,7 @@ it("a credentialed channel refused by the total cap may free any source's ticket
 });
 
 /** A ticket from a credentialed channel that is then dropped, so its slot is free again. */
-const earnedTicket = (b: Effect.Success<ReturnType<typeof machine>>, bearer: string) =>
+const earnedTicket = (open: Open, b: Effect.Success<ReturnType<typeof machine>>, bearer: string) =>
   Effect.gen(function* () {
     const earner = yield* open(b);
     if (earner.channel === undefined) return yield* Effect.die("no channel");
@@ -785,7 +796,7 @@ const earnedTicket = (b: Effect.Success<ReturnType<typeof machine>>, bearer: str
     return `t3-mesh-ticket: ${ticket}\r\n`;
   });
 
-it.effect("an upgrade on a ticket that stalls its handshake never keeps a linked machine out", () =>
+both("an upgrade on a ticket that stalls its handshake never keeps a linked machine out", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -795,7 +806,7 @@ it.effect("an upgrade on a ticket that stalls its handshake never keeps a linked
         },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       // Its slot is the authenticated pool's only one, and it never sends its handshake.
       const held = yield* open(b, { headers, handshake: false });
       expect(held.status).toBeUndefined();
@@ -810,7 +821,7 @@ it.effect("an upgrade on a ticket that stalls its handshake never keeps a linked
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a ticket whose attempts keep stalling is void after the stated number of them", () =>
+both("a ticket whose attempts keep stalling is void after the stated number of them", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -818,7 +829,7 @@ it.effect("a ticket whose attempts keep stalling is void after the stated number
         limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
       for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS; attempt += 1) {
         const held = yield* open(b, { headers, handshake: false });
@@ -831,7 +842,7 @@ it.effect("a ticket whose attempts keep stalling is void after the stated number
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a ticket survives fewer stalled attempts than the limit, for the real machine", () =>
+both("a ticket survives fewer stalled attempts than the limit, for the real machine", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -839,7 +850,7 @@ it.effect("a ticket survives fewer stalled attempts than the limit, for the real
         limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
       for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS - 1; attempt += 1) {
         const held = yield* open(b, { headers, handshake: false });
@@ -851,14 +862,14 @@ it.effect("a ticket survives fewer stalled attempts than the limit, for the real
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("six channels redeeming one ticket at the same moment get at most one slot", () =>
+both("six channels redeeming one ticket at the same moment get at most one slot", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
         limits: { anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
       const attempts = yield* Effect.all(
         Array.from({ length: 6 }, () => open(b, { headers })),
@@ -869,12 +880,12 @@ it.effect("six channels redeeming one ticket at the same moment get at most one 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a channel on a ticket alone is told to drain at the anonymous lifetime", () =>
+both("a channel on a ticket alone is told to drain at the anonymous lifetime", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       const ticketed = yield* open(b, { headers });
       if (ticketed.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(ticketed.channel, GET("/.well-known/t3/environment"));
@@ -884,7 +895,7 @@ it.effect("a channel on a ticket alone is told to drain at the anonymous lifetim
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("streams a peer opens while a channel drains are refused, however many, uncounted", () =>
+both("streams a peer opens while a channel drains are refused, however many, uncounted", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       // Only the lifetime ends this channel: its idle limit is out of the way.
@@ -928,7 +939,7 @@ it.effect("streams a peer opens while a channel drains are refused, however many
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a stream of any kind but http is refused", () =>
+both("a stream of any kind but http is refused", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -951,7 +962,7 @@ it.effect("a stream of any kind but http is refused", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a channel on a ticket alone never takes another such channel's slot", () =>
+both("a channel on a ticket alone never takes another such channel's slot", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -961,8 +972,8 @@ it.effect("a channel on a ticket alone never takes another such channel's slot",
         },
       });
       const bearer = yield* linkBearer(b);
-      const first = yield* earnedTicket(b, bearer);
-      const second = yield* earnedTicket(b, bearer);
+      const first = yield* earnedTicket(open, b, bearer);
+      const second = yield* earnedTicket(open, b, bearer);
       const holder = yield* open(b, { headers: first });
       expect(holder.channel).toBeDefined();
       expect((yield* open(b)).channel).toBeDefined();
@@ -972,14 +983,14 @@ it.effect("a channel on a ticket alone never takes another such channel's slot",
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a ticket channel a credential has promoted is no longer anyone's to take", () =>
+both("a ticket channel a credential has promoted is no longer anyone's to take", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
         limits: { authenticated: { ...DEFAULTS.authenticated, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       const promoted = yield* open(b, { headers });
       if (promoted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(promoted.channel, GET("/test/authenticated", bearer));
@@ -994,9 +1005,9 @@ it.effect("a ticket channel a credential has promoted is no longer anyone's to t
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
+both(
   "a channel that first found the authenticated pool full is promoted once it has room",
-  () =>
+  (open) =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* machine({
@@ -1023,14 +1034,14 @@ it("states how many stalled attempts void a ticket", () => {
   expect(MESH_TICKET_MAX_FAILED_ATTEMPTS).toBe(STATED_TICKET_FAILED_ATTEMPTS);
 });
 
-it.effect("a ticket spent on a finished handshake admits nothing once that channel has gone", () =>
+both("a ticket spent on a finished handshake admits nothing once that channel has gone", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
         limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
       const used = yield* open(b, { headers });
       expect(used.channel).toBeDefined();
@@ -1049,10 +1060,9 @@ const stepWallClockBack = Effect.gen(function* () {
   yield* TestClock.setTime(wall - Duration.toMillis(WALL_STEP_BACK));
 });
 /** A keepalive the responder answers, which is not activity but has the channel check its time. */
-const ping = (raw: Effect.Success<ReturnType<typeof open>>) =>
-  raw.channel?.ping(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1));
+const ping = (raw: RawChannel) => raw.channel?.ping(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1));
 
-it.effect("a wall clock taken back never stretches an anonymous channel's idle limit", () =>
+both("a wall clock taken back never stretches an anonymous channel's idle limit", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine();
@@ -1067,7 +1077,7 @@ it.effect("a wall clock taken back never stretches an anonymous channel's idle l
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a wall clock taken back never stretches an anonymous channel's lifetime", () =>
+both("a wall clock taken back never stretches an anonymous channel's lifetime", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -1083,14 +1093,14 @@ it.effect("a wall clock taken back never stretches an anonymous channel's lifeti
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a wall clock taken back never stretches a ticket's lifetime", () =>
+both("a wall clock taken back never stretches a ticket's lifetime", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
         limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(b, bearer);
+      const headers = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
       yield* stepWallClockBack;
       yield* TestClock.adjust(TICKET_LIFETIME_BOUND);

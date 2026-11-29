@@ -1,11 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - A raw initiator speaks to the route over a socket.
+import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
+import * as NodeTimers from "node:timers";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import {
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
+  MESH_CHANNEL_PROTOCOL,
+  MESH_CHANNEL_ROUTE,
   type PeerLink,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
@@ -41,7 +45,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { deriveAuthClientMetadata, isDirectSameHostRequest } from "../auth/utils.ts";
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -53,9 +57,18 @@ import { layerLinkingEnvironment, servePeer } from "../peer/PeerLinks.testkit.ts
 import * as ServerSettings from "../serverSettings.ts";
 import { type DiscoveredEntry, trustDiscovered } from "./discoveredEnvironments.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
+import * as MeshChannelOrigins from "./MeshChannelOrigins.ts";
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
 import * as MeshHostGuard from "./MeshHostGuard.ts";
+import {
+  binaryMessage,
+  clientFrame,
+  createServerFrameReader,
+  meshMessageCuts,
+  OPCODE,
+  webSocketHandshake,
+} from "./MeshChannelWebSocket.testkit.ts";
 
 export const withIdentity = (
   descriptor: ExecutionEnvironmentDescriptor,
@@ -169,6 +182,20 @@ const layerProbeRoutes = Layer.mergeAll(
       return HttpServerResponse.text("held");
     }),
   ),
+  // Echoes every WebSocket message back, as a stand-in for the RPC socket at `/ws`.
+  HttpRouter.add(
+    "GET",
+    "/test/socket",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const socket = yield* request.upgrade;
+      const reader = yield* socket.reader;
+      const writer = yield* socket.writer;
+      while (true) {
+        for (const message of yield* reader.pull) yield* writer.write(message);
+      }
+    }).pipe(Effect.scoped, Effect.ignoreCause, Effect.as(HttpServerResponse.empty())),
+  ),
   HttpRouter.add(
     "POST",
     "/test/echo",
@@ -189,6 +216,8 @@ export const serveMachine = <E = never, R = never>(options: {
   readonly channel: Effect.Effect<MeshChannelKey.MeshChannelKey["Service"]> | undefined;
   readonly settings?: Layer.Layer<ServerSettings.ServerSettingsService>;
   readonly limits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>;
+  /** What the route admits a page from; by default the OS's names and the desktop renderer. */
+  readonly origins?: typeof MeshChannelOrigins.MeshChannelOrigins.Service;
   /** More of its routes, as a machine serving linked threads has. */
   readonly routes?: Layer.Layer<never, E, R>;
 }) =>
@@ -211,6 +240,11 @@ export const serveMachine = <E = never, R = never>(options: {
                     ...options.limits,
                   }),
                 ),
+                Layer.provide(
+                  options.origins === undefined
+                    ? Layer.empty
+                    : Layer.succeed(MeshChannelOrigins.MeshChannelOrigins, options.origins),
+                ),
               ),
             )
         ).pipe(Layer.provide(MeshHostGuard.layer)),
@@ -224,7 +258,7 @@ export type ServedMachine = Effect.Success<ReturnType<typeof serveMachine>>;
 export const persistentState = Layer.build(
   Layer.mergeAll(Sqlite.layerMemory, ServerSecretStore.layer).pipe(
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mesh-state-" })),
-    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer)),
   ),
 ).pipe(Effect.map((context) => Layer.succeedContext(context)));
 
@@ -293,16 +327,30 @@ export const trust = (a: Linking, entry: DiscoveredEntry, issuer: ServedMachine)
     return { linked, code: pairing.credential };
   });
 
+/** Which upgrade a raw initiator opens the channel with: the custom one, or a standard WebSocket. */
+export type MeshTransport = "upgrade" | "websocket";
+export const MESH_TRANSPORTS: ReadonlyArray<MeshTransport> = ["upgrade", "websocket"];
+
 export interface RawChannel {
   /** The HTTP status line when the route answered anything but the upgrade. */
   readonly status: string | undefined;
+  /** The head of the route's answer, the 101 included. */
+  readonly head: string | undefined;
   readonly channel: MeshChannel | undefined;
   readonly transport: NoiseTransport | undefined;
   /** What the responder offered in its handshake reply. */
   readonly features: number | undefined;
   readonly socket: NodeNet.Socket;
+  /** Writes bytes as the channel's records, framed as WebSocket messages on that transport. */
+  readonly send: (bytes: Uint8Array) => void;
   /** Settles when the connection closes. */
   readonly closed: Promise<void>;
+  /** The responder's WebSocket close code, or nothing once the connection closed without one. */
+  readonly closeCode: Promise<number | undefined>;
+  /** Records received so far, the handshake's included. */
+  readonly received: () => number;
+  /** Settles once `count` records have arrived in all. */
+  readonly receivedAtLeast: (count: number) => Promise<void>;
   /** What the responder said on control streams: "drain", or "ticket <ticket>". */
   readonly notices: ReadonlyArray<string>;
   /** Settles once a notice starting with `prefix` has arrived. */
@@ -310,7 +358,7 @@ export interface RawChannel {
 }
 
 /**
- * A hand-written initiator, as anyone on the network could write one: it upgrades, checks the certificate against `identity` and finishes the handshake, or stops after the certificate when `handshake` is false. `headers` are added to the upgrade request.
+ * A hand-written initiator, as anyone on the network could write one: it upgrades (with `transport`, the custom upgrade by default), checks the certificate against `identity` and finishes the handshake, or stops after the certificate when `handshake` is false. `headers` are added to the upgrade request, and `host` is its `Host`. Over a WebSocket it offers `protocols`, `t3-mesh` by default, and sends each turn's records cut as `meshMessageCuts` describes.
  */
 export const rawChannel = (
   url: string,
@@ -319,7 +367,12 @@ export const rawChannel = (
   options: {
     readonly handshake?: boolean;
     readonly headers?: string;
+    readonly host?: string;
     readonly upgrade?: boolean;
+    readonly transport?: MeshTransport;
+    readonly protocols?: string | undefined;
+    /** How one turn's records become WebSocket messages; `meshMessageCuts` by default. */
+    readonly cuts?: (records: ReadonlyArray<Uint8Array>) => ReadonlyArray<Uint8Array>;
   } = {},
 ) =>
   Effect.flatMap(Clock.currentTimeMillis, (nowMillis) =>
@@ -327,19 +380,72 @@ export const rawChannel = (
       () =>
         new Promise<RawChannel>((resolve) => {
           const target = new URL(url);
+          const webSocket = options.transport === "websocket";
           const socket = NodeNet.connect(Number(target.port), target.hostname);
           const closed = new Promise<void>((settle) => socket.once("close", () => settle()));
+          let closeCode: number | undefined;
+          const closeCodeSeen = closed.then(() => closeCode);
           const notices: Array<string> = [];
           const listeners: Array<() => void> = [];
+          let received = 0;
+          const arrivals: Array<() => void> = [];
+          const receivedAtLeast = (count: number): Promise<void> =>
+            received >= count
+              ? Promise.resolve()
+              : new Promise<void>((settle) => arrivals.push(settle)).then(() =>
+                  receivedAtLeast(count),
+                );
           const noticed = (prefix: string): Promise<void> =>
             notices.some((notice) => notice.startsWith(prefix))
               ? Promise.resolve()
               : new Promise<void>((settle) => listeners.push(settle)).then(() => noticed(prefix));
-          const done = (result: Omit<RawChannel, "socket" | "closed" | "notices" | "noticed">) =>
-            resolve({ ...result, socket, closed, notices, noticed });
-          let head = Buffer.alloc(0);
+          let queued: Array<Uint8Array> = [];
+          const flush = () => {
+            const records = queued;
+            queued = [];
+            for (const message of (options.cuts ?? meshMessageCuts)(records)) {
+              socket.write(binaryMessage(message));
+            }
+          };
+          const send = (bytes: Uint8Array) => {
+            if (!webSocket) {
+              socket.write(bytes);
+              return;
+            }
+            if (queued.length === 0) queueMicrotask(flush);
+            queued.push(bytes);
+          };
+          let head: string | undefined;
+          const done = (
+            result: Omit<
+              RawChannel,
+              | "socket"
+              | "closed"
+              | "notices"
+              | "noticed"
+              | "send"
+              | "closeCode"
+              | "received"
+              | "receivedAtLeast"
+              | "head"
+            >,
+          ) =>
+            resolve({
+              ...result,
+              head,
+              socket,
+              send,
+              closed,
+              closeCode: closeCodeSeen,
+              received: () => received,
+              receivedAtLeast,
+              notices,
+              noticed,
+            });
+          let pending = Buffer.alloc(0);
           let headDone = false;
           const split = createMeshRecordReader();
+          const frames = createServerFrameReader();
           let finish:
             | ((second: Uint8Array) => { transport: NoiseTransport; features: number })
             | undefined;
@@ -355,14 +461,83 @@ export const rawChannel = (
                 features: undefined,
               });
           });
+          const onRecord = (record: Uint8Array) => {
+            received += 1;
+            for (const arrived of arrivals.splice(0)) arrived();
+            if (channel !== undefined) {
+              channel.receive(record);
+            } else if (finish === undefined) {
+              const verified = verifyMeshStaticKeyCertificate(parseMeshCertificate(record), {
+                identityPublicKey: identity.publicKey,
+                environmentId,
+                nowSeconds: Math.floor(nowMillis / 1000),
+              });
+              if (!verified.ok) throw new Error(verified.reason);
+              if (options.handshake === false) {
+                return done({
+                  status: undefined,
+                  channel: undefined,
+                  transport: undefined,
+                  features: undefined,
+                });
+              }
+              const nk = createNkInitiatorWith({
+                responderStaticPublicKey: verified.staticPublicKey,
+                ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+              });
+              finish = (second) => {
+                const established = nk.readSecond(second);
+                return {
+                  transport: established.transport,
+                  features: decodeMeshFeatures(established.payload),
+                };
+              };
+              send(meshRecord(nk.writeFirst()));
+            } else {
+              const handshake = finish(record);
+              const transport = handshake.transport;
+              channel = createMeshChannel({
+                transport,
+                features: handshake.features,
+                role: "initiator",
+                write: send,
+                accept: (_streamId, kind, head) => {
+                  if (kind === "control") {
+                    notices.push(new TextDecoder().decode(head));
+                    for (const listener of listeners.splice(0)) listener();
+                  }
+                  return undefined;
+                },
+                onClose: () => socket.destroy(),
+              });
+              done({ status: undefined, channel, transport, features: handshake.features });
+            }
+          };
+          const onBytes = (bytes: Uint8Array) => {
+            if (!webSocket) {
+              for (const record of split.push(bytes)) onRecord(record);
+              return;
+            }
+            for (const frame of frames.push(bytes)) {
+              if (frame.opcode === OPCODE.binary || frame.opcode === OPCODE.continuation) {
+                for (const record of split.push(frame.payload)) onRecord(record);
+              } else if (frame.opcode === OPCODE.close) {
+                closeCode = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : undefined;
+                // Answers the close as a browser does, then leaves.
+                socket.end(clientFrame(0x80 | OPCODE.close, frame.payload.subarray(0, 2)));
+                socket.destroy();
+              }
+            }
+          };
           socket.on("data", (chunk: Buffer) => {
             let rest: Uint8Array = chunk;
             if (!headDone) {
-              head = Buffer.concat([head, chunk]);
-              const end = head.indexOf("\r\n\r\n");
+              pending = Buffer.concat([pending, chunk]);
+              const end = pending.indexOf("\r\n\r\n");
               if (end === -1) return;
               headDone = true;
-              const status = head.subarray(0, head.indexOf("\r\n")).toString();
+              head = pending.subarray(0, end).toString();
+              const status = head.slice(0, head.indexOf("\r\n"));
               if (!status.includes(" 101 ")) {
                 return done({
                   status,
@@ -371,66 +546,43 @@ export const rawChannel = (
                   features: undefined,
                 });
               }
-              rest = head.subarray(end + 4);
+              rest = pending.subarray(end + 4);
             }
-            for (const record of split.push(rest)) {
-              if (channel !== undefined) {
-                channel.receive(record);
-              } else if (finish === undefined) {
-                const verified = verifyMeshStaticKeyCertificate(parseMeshCertificate(record), {
-                  identityPublicKey: identity.publicKey,
-                  environmentId,
-                  nowSeconds: Math.floor(nowMillis / 1000),
-                });
-                if (!verified.ok) throw new Error(verified.reason);
-                if (options.handshake === false) {
-                  return done({
-                    status: undefined,
-                    channel: undefined,
-                    transport: undefined,
-                    features: undefined,
-                  });
-                }
-                const nk = createNkInitiatorWith({
-                  responderStaticPublicKey: verified.staticPublicKey,
-                  ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
-                });
-                finish = (second) => {
-                  const established = nk.readSecond(second);
-                  return {
-                    transport: established.transport,
-                    features: decodeMeshFeatures(established.payload),
-                  };
-                };
-                socket.write(meshRecord(nk.writeFirst()));
-              } else {
-                const handshake = finish(record);
-                const transport = handshake.transport;
-                channel = createMeshChannel({
-                  transport,
-                  features: handshake.features,
-                  role: "initiator",
-                  write: (bytes) => socket.write(bytes),
-                  accept: (_streamId, kind, head) => {
-                    if (kind === "control") {
-                      notices.push(new TextDecoder().decode(head));
-                      for (const listener of listeners.splice(0)) listener();
-                    }
-                    return undefined;
-                  },
-                  onClose: () => socket.destroy(),
-                });
-                done({ status: undefined, channel, transport, features: handshake.features });
-              }
-            }
+            onBytes(rest);
           });
+          const host = options.host ?? "x";
+          const extra = options.headers ?? "";
+          if (webSocket && options.upgrade !== false) {
+            socket.write(
+              webSocketHandshake({
+                path: MESH_CHANNEL_ROUTE,
+                host,
+                key: NodeCrypto.randomBytes(16).toString("base64"),
+                protocols: "protocols" in options ? options.protocols : MESH_CHANNEL_PROTOCOL,
+                headers: extra,
+              }),
+            );
+            return;
+          }
           const upgrade =
             options.upgrade === false ? "" : "Connection: Upgrade\r\nUpgrade: t3-mesh\r\n";
           socket.write(
-            `GET /.well-known/t3/mesh-channel HTTP/1.1\r\nHost: x\r\n${upgrade}${options.headers ?? ""}\r\n`,
+            `GET ${MESH_CHANNEL_ROUTE} HTTP/1.1\r\nHost: ${host}\r\n${upgrade}${extra}\r\n`,
           );
         }),
     ),
+  );
+
+/** Whether the connection closed within `ms` of real time, whatever the test clock says. */
+export const closesWithin = (raw: RawChannel, ms: number) =>
+  Effect.promise(() =>
+    Promise.race([
+      raw.closed.then(() => true),
+      new Promise<boolean>((settle) =>
+        // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
+        NodeTimers.setTimeout(() => settle(false), ms).unref(),
+      ),
+    ]),
   );
 
 /** Sends one HTTP/1.1 request on a new stream of `channel`; resolves with the whole response. */
