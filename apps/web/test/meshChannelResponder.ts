@@ -16,10 +16,14 @@ import {
   generateMeshIdentityKeyPair,
   signMeshStaticKeyCertificate,
 } from "@t3tools/shared/mesh/identity";
+import { nobleMeshCrypto } from "@t3tools/shared/mesh/crypto";
 import { generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import { MESH_MAX_MESSAGE_BYTES, meshMessageCuts } from "./meshMessageCuts.ts";
+
+// The fixture runs in Node, and draws its responder's keys from Node's CSPRNG as the server does.
+const fixtureCrypto = nobleMeshCrypto((length) => new Uint8Array(NodeCrypto.randomBytes(length)));
 
 /** What a browser test needs to dial the responder: where it is and the identity to pin. */
 export interface MeshResponderAddress {
@@ -244,6 +248,7 @@ export async function startMeshResponder(
               staticKey,
               first: record,
               features: MESH_SUPPORTED_FEATURES,
+              crypto: fixtureCrypto,
             });
           } catch {
             // As the real responder does: a first message it cannot answer ends the connection.

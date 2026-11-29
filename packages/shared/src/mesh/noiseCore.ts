@@ -21,13 +21,9 @@ export interface NoiseKeyPair {
 
 const invalidInput = (detail: string) => new MeshProtocolError({ reason: "invalid_input", detail });
 
+/** A fresh key pair from noble's own randomness, for tests: the channel draws every key it uses from the platform's random-bytes function. */
 export function generateNoiseKeyPair(): NoiseKeyPair {
-  return localKeyPair(randomNoisePrivateKey());
-}
-
-/** A fresh X25519 private key, whose public half the handshake derives once, when it needs it. */
-export function randomNoisePrivateKey(): Uint8Array {
-  return x25519.utils.randomPrivateKey();
+  return localKeyPair(x25519.utils.randomPrivateKey());
 }
 
 /** The key pair for a stored X25519 private key, as for driving the core with fixed keys. */
@@ -276,15 +272,20 @@ export function createNkInitiatorCore(
 export function createNkResponderCore(
   // The pair, not its private half, so a responder derives its static public key once, not per
   // handshake: the handshake then costs it three X25519 operations.
-  options: CoreOptions & { readonly staticKey: NoiseKeyPair },
+  options: CoreOptions & {
+    readonly staticKey: NoiseKeyPair;
+    /** Every primitive the handshake and its transport use; noble when not given. */
+    readonly primitives?: MeshPrimitives;
+  },
 ) {
+  const { primitives = nobleMeshPrimitives } = options;
   const localStatic = options.staticKey;
   checkLocalPublicKey(localStatic.publicKey);
   if (localStatic.privateKey.length !== KEY_BYTES) {
     throw invalidInput("An X25519 private key is 32 bytes.");
   }
-  const e = localKeyPair(options.ephemeralPrivateKey);
-  const state = new SymmetricState(options.prologue);
+  const e = localKeyPair(options.ephemeralPrivateKey, primitives);
+  const state = new SymmetricState(options.prologue, primitives);
   state.mixHash(localStatic.publicKey);
   let phase:
     | { readonly step: "first" | "done" }
@@ -297,7 +298,7 @@ export function createNkResponderCore(
       checkMessageSize(message, KEY_BYTES + TAG_BYTES);
       const re = message.slice(0, KEY_BYTES);
       state.mixHash(re);
-      state.mixKey(dh(localStatic.privateKey, re));
+      state.mixKey(dh(localStatic.privateKey, re, primitives));
       const payload = state.decryptAndHash(message.slice(KEY_BYTES));
       phase = { step: "second", re };
       return payload;
@@ -309,7 +310,7 @@ export function createNkResponderCore(
       const { re } = phase;
       phase = { step: "done" };
       state.mixHash(e.publicKey);
-      state.mixKey(dh(e.privateKey, re));
+      state.mixKey(dh(e.privateKey, re, primitives));
       const message = concat(e.publicKey, state.encryptAndHash(payload));
       const [initiatorCipher, responderCipher] = state.split();
       return {

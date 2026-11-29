@@ -31,6 +31,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
+import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import { MeshChannelLimits } from "./MeshChannelRoute.ts";
 import {
   certified,
@@ -937,6 +938,7 @@ it.effect("a stream the responder opens with any kind but control carries no not
               staticKey: key.staticKey,
               first: record,
               features: 0,
+              crypto: nodeMeshCrypto,
             });
             socket.write(accepted.reply);
             const responder = createMeshChannel({

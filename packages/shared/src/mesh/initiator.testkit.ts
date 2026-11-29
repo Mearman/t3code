@@ -25,6 +25,14 @@ import type { MeshRecordTransport } from "./transport.ts";
 export const environmentId = EnvironmentId.make("environment-box");
 export const NOW = 1_800_000_000;
 
+// Taken once, so a test that removes the global still has a working responder beside the initiator it checks.
+const webCrypto = globalThis.crypto;
+
+/** The primitives with fresh randomness from the test runner's Web Crypto: fresh keys for every handshake. */
+const testMeshCrypto = nobleMeshCrypto((length) =>
+  webCrypto.getRandomValues(new Uint8Array(length)),
+);
+
 /** A seeded, deterministic random-bytes function, and every draw it gave. */
 export function seededRandom(seed = 1) {
   let state = seed;
@@ -209,6 +217,7 @@ export function serveResponder(
         try {
           accepted = acceptMeshInitiator({
             staticKey: options.staticKey,
+            crypto: testMeshCrypto,
             first: record,
             features: options.features,
           });
@@ -361,6 +370,7 @@ export function meshHandshakePair(offered: number, staticKey = generateNoiseKeyP
   });
   const accepted = acceptMeshInitiator({
     staticKey,
+    crypto: testMeshCrypto,
     first: initiator.writeFirst(),
     features: offered,
   });

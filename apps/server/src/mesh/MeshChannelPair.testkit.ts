@@ -14,6 +14,7 @@ import { createNkInitiatorWith, generateNoiseKeyPair } from "@t3tools/shared/mes
 import * as Effect from "effect/Effect";
 
 import * as MeshChannelKey from "./MeshChannelKey.ts";
+import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 const environmentId = EnvironmentId.make("environment-channel-pair");
@@ -32,6 +33,7 @@ export const channelPair = (server: NodeHttp.Server) =>
       staticKey: key.staticKey,
       first: nk.writeFirst(),
       features: MESH_SUPPORTED_FEATURES,
+      crypto: nodeMeshCrypto,
     });
     let initiator: MeshChannel | undefined;
     const responder: MeshChannel = createMeshChannel({

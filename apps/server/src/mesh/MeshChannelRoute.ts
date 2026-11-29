@@ -47,6 +47,7 @@ import {
   type MeshRecordPipeError,
   socketClosed,
 } from "./MeshChannelWebSocket.ts";
+import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 /** One pool's bounds: channels at once in total and from one source. */
@@ -378,6 +379,7 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
           staticKey: key.staticKey,
           first,
           features: state.limits.features,
+          crypto: nodeMeshCrypto,
         }),
       catch: (cause) => new MeshHandshakeRefused({ cause }),
     }).pipe(Effect.tapError(() => Effect.sync(() => (ending = "violation"))));

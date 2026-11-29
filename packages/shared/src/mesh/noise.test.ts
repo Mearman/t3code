@@ -7,8 +7,9 @@ import { CipherState, NOISE_MAX_NONCE } from "./cipherState.ts";
 import { failureOf, reasonOf } from "./errors.testkit.ts";
 import {
   createNkInitiatorWith,
-  createNkResponder,
+  createNkResponderWith,
   generateNoiseKeyPair,
+  type NoiseKeyPair,
   NOISE_MAX_MESSAGE_BYTES,
   NOISE_MAX_PLAINTEXT_BYTES,
 } from "./noise.ts";
@@ -21,6 +22,10 @@ import {
 } from "./noiseCore.ts";
 
 const hex = (text: string) => Result.getOrThrow(Hex.decode(text));
+
+/** A responder holding `staticKey`, with a fresh ephemeral key. */
+const freshResponder = (staticKey: NoiseKeyPair) =>
+  createNkResponderWith({ staticKey, ephemeralPrivateKey: generateNoiseKeyPair().privateKey });
 
 /** An initiator towards `responderStaticPublicKey` with a fresh ephemeral key. */
 const freshInitiator = (responderStaticPublicKey: Uint8Array) =>
@@ -95,7 +100,7 @@ const VECTORS = [
 function handshake() {
   const responderStatic = generateNoiseKeyPair();
   const initiator = freshInitiator(responderStatic.publicKey);
-  const responder = createNkResponder({ staticKey: responderStatic });
+  const responder = freshResponder(responderStatic);
   responder.readFirst(initiator.writeFirst());
   const second = responder.writeSecond();
   const first = initiator.readSecond(second.message);
@@ -107,7 +112,7 @@ function handshakeSides() {
   return {
     responderStatic,
     initiator: freshInitiator(responderStatic.publicKey),
-    responder: createNkResponder({ staticKey: responderStatic }),
+    responder: freshResponder(responderStatic),
   };
 }
 
@@ -162,7 +167,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
   it("fails the handshake when the initiator pinned a different responder key", () => {
     const responderStatic = generateNoiseKeyPair();
     const initiator = freshInitiator(generateNoiseKeyPair().publicKey);
-    const responder = createNkResponder({ staticKey: responderStatic });
+    const responder = freshResponder(responderStatic);
     expect(failureOf(() => responder.readFirst(initiator.writeFirst()))).toEqual({
       reason: "decrypt_failed",
       fatal: true,
@@ -176,7 +181,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
       responderStaticPublicKey: responderStatic.publicKey,
       ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
     });
-    const responder = createNkResponder({ staticKey: responderStatic });
+    const responder = freshResponder(responderStatic);
     expect(reasonOf(() => responder.readFirst(unversioned.writeFirst(new Uint8Array(0))))).toBe(
       "decrypt_failed",
     );
@@ -184,7 +189,7 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
 
   it("refuses a first message that carries a payload", () => {
     const responderStatic = generateNoiseKeyPair();
-    const responder = createNkResponder({ staticKey: responderStatic });
+    const responder = freshResponder(responderStatic);
     const withPayload = createNkInitiatorCore({
       prologue: new TextEncoder().encode("t3code-mesh/v1"),
       responderStaticPublicKey: responderStatic.publicKey,
@@ -273,16 +278,12 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
     [
       "a hand-built static key with a short private half",
       () =>
-        createNkResponder({
-          staticKey: { privateKey: new Uint8Array(31), publicKey: new Uint8Array(32).fill(9) },
-        }),
+        freshResponder({ privateKey: new Uint8Array(31), publicKey: new Uint8Array(32).fill(9) }),
     ],
     [
       "a short static public key",
       () =>
-        createNkResponder({
-          staticKey: { privateKey: new Uint8Array(32).fill(1), publicKey: new Uint8Array(31) },
-        }),
+        freshResponder({ privateKey: new Uint8Array(32).fill(1), publicKey: new Uint8Array(31) }),
     ],
     ["a small-order responder key", () => freshInitiator(new Uint8Array(32))],
   ])("refuses %s as local misuse", (_input, create) => {
@@ -372,7 +373,7 @@ describe("small-order X25519 keys", () => {
 
   it("are found in every encoding RFC 7748 decodes to them, exactly where noble refuses the agreement", () => {
     const encodings = smallOrder.flatMap((u) =>
-      [u, u + p].filter((w) => w < 2n ** 255n).flatMap((w) => [w, w | (1n << 255n)]),
+      [u, u + p].flatMap((w) => (w < 2n ** 255n ? [w, w | (1n << 255n)] : [])),
     );
     const privateKey = generateNoiseKeyPair().privateKey;
     const nobleRefuses = (publicKey: Uint8Array) =>
