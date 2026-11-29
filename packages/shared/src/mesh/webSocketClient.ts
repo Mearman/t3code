@@ -226,7 +226,6 @@ function openSocket(
     return close;
   };
 
-  /** Fails the connection: its close code goes out if a frame can still be masked, then the stream is reset. */
   /**
    * Fails the connection and resets the stream now. The close frame with its code is handed to the stream first, behind any frame already there, never behind frames still queued here: a server withholding credit cannot hold the reset back.
    */
