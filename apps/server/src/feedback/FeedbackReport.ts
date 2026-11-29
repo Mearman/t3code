@@ -147,6 +147,7 @@ export const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 environment discovered",
   "t3 environment link",
   "t3 environment list",
+  "t3 environment migrate",
   "t3 environment trust",
   "t3 environment unlink",
   "t3 browser",
