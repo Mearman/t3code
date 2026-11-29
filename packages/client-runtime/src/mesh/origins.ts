@@ -66,9 +66,8 @@ function writtenHost(authority: string): string {
   return host.replace(/[[\]]/gu, "").replace(/:[0-9]*\.*$/u, "");
 }
 
-// The URL standard drops leading and trailing C0 controls and spaces, and every tab and newline, before it parses.
-const cleaned = (url: string) =>
-  url.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/gu, "").replace(/[\t\n\r]/gu, "");
+// The URL standard drops leading and trailing C0 controls and spaces before it parses; inner tabs and newlines are dropped from a written host with the other invisible characters.
+const cleaned = (url: string) => url.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/gu, "");
 // An authority as written: after a scheme and any run of slashes or backslashes, or with no scheme after two or more of them, which a page resolves against itself keeping the host.
 const WRITTEN_AUTHORITY = /^(?:[A-Za-z][A-Za-z0-9+.-]*:[\\/]*|[\\/]{2,})([^/?#\\]*)/u;
 // A base no request reaches, so a string without a scheme resolves as a page would resolve it.
