@@ -891,3 +891,153 @@ describe("what a refused upgrade says", () => {
     ).toEqual({ reason: "handshake_failed", answer: undefined });
   });
 });
+
+describe("a refused upgrade whose answer the parser refuses", () => {
+  it.each([
+    [
+      "a 503 declaring a body past the bound",
+      "HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nContent-Length: 999999999999\r\n\r\n",
+      503,
+    ],
+    [
+      "a 401 with two framings",
+      "HTTP/1.1 401 No\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+      401,
+    ],
+    [
+      "a 503 with a repeated content-length",
+      "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+      503,
+    ],
+  ])("still carries %s's status and headers", async (_name, answer, status) => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link.accepted().then((far) => server(far).handshake(() => encoder.encode(answer)));
+    const result = await connectMeshWebSocket(stream, {
+      url: URL_,
+      random: countingRandom().random,
+    }).then(
+      () => "no error",
+      (error: unknown) =>
+        isMeshWebSocketError(error)
+          ? { reason: error.reason, status: error.answer?.status }
+          : error,
+    );
+    expect(result).toEqual({ reason: "handshake_failed", status });
+  });
+
+  it("carries a refused answer's retry-after even when its declared body is past the bound", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link
+      .accepted()
+      .then((far) =>
+        server(far).handshake(() =>
+          encoder.encode(
+            "HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nContent-Length: 999999999999\r\n\r\n",
+          ),
+        ),
+      );
+    const error = await connectMeshWebSocket(stream, {
+      url: URL_,
+      random: countingRandom().random,
+    }).catch((thrown: unknown) => thrown);
+    expect(isMeshWebSocketError(error) ? error.answer?.headers : error).toContainEqual([
+      "retry-after",
+      "7",
+    ]);
+  });
+
+  it("carries no answer for a 101 whose head is past the bound", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link
+      .accepted()
+      .then((far) =>
+        server(far).handshake(() =>
+          encoder.encode(`HTTP/1.1 101 S\r\nX: ${"a".repeat(70_000)}\r\n\r\n`),
+        ),
+      );
+    expect(
+      await connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }).then(
+        () => "no error",
+        (error: unknown) =>
+          isMeshWebSocketError(error) ? { reason: error.reason, answer: error.answer } : error,
+      ),
+    ).toEqual({ reason: "handshake_failed", answer: undefined });
+  });
+});
+
+describe("a refusal the HTTP layer makes before sending", () => {
+  it.each([
+    ["a URL that is not http", { url: "ftp://example.invalid/ws" }],
+    ["a client-owned header", { url: URL_, headers: [["Host", "x"]] as const }],
+  ])("is invalid_input for %s, and nothing is sent", async (_name, options) => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    expect(
+      await failureOf(
+        connectMeshWebSocket(stream, { ...options, random: countingRandom().random }),
+      ),
+    ).toEqual({
+      reason: "invalid_input",
+      closeCode: undefined,
+    });
+    await stream.end();
+    expect([...(await readAll(await link.accepted()))]).toEqual([]);
+  });
+});
+
+describe("an abort once the 101 is in but the request is still going out", () => {
+  it("fails the connect as aborted instead of handing over a reset stream", async () => {
+    let head: Uint8Array | undefined;
+    let wrote: () => void = () => {};
+    const written = new Promise<void>((resolve) => (wrote = resolve));
+    let rejectWrite: (error: unknown) => void = () => {};
+    let reads = 0;
+    const gone = () => new MeshByteStreamError({ reason: "reset", detail: "reset" });
+    // A stream that takes the request head but never finishes writing it, while answering with a 101 at once.
+    const stream: ByteStream = {
+      write: (data) => {
+        head ??= data;
+        wrote();
+        return new Promise<void>((_resolve, reject) => (rejectWrite = reject));
+      },
+      read: async () => {
+        reads += 1;
+        if (reads > 1) return new Promise<Uint8Array>(() => {});
+        await written;
+        let key = "";
+        for (const event of createHttpRequestParser({}).push(head ?? new Uint8Array(0))) {
+          if (event.type === "head")
+            key = httpHeaderValues(event.head.headers, "sec-websocket-key")[0] ?? "";
+        }
+        return buildHttpResponseHead({
+          status: 101,
+          reason: "Switching Protocols",
+          headers: [
+            ["upgrade", "websocket"],
+            ["connection", "Upgrade"],
+            ["sec-websocket-accept", webSocketAccept(key)],
+          ],
+          framing: { type: "none" },
+        });
+      },
+      end: () => Promise.resolve(),
+      reset: () => rejectWrite(gone()),
+    };
+    const controller = new AbortController();
+    const connecting = failureOf(
+      connectMeshWebSocket(stream, {
+        url: URL_,
+        random: countingRandom().random,
+        signal: controller.signal,
+      }),
+    );
+    await written;
+    // The 101 is read once the head is handed over; the abort comes while that write is still pending.
+    for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+    controller.abort();
+    expect(await connecting).toEqual({ reason: "aborted", closeCode: undefined });
+  });
+});

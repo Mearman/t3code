@@ -73,7 +73,7 @@ export interface MeshWebSocket {
 const isMeshHttpError = Schema.is(MeshHttpError);
 
 /**
- * Why the HTTP upgrade failed, kept as the cause it was: a stream that went away (refused, reset, a channel closing, an end before any answer) is `stream_failed`, which a caller retries, and only an answer that is not a valid handshake is `handshake_failed`, which says the peer cannot speak WebSocket. An upgrade carries no body, so `body_failed` never arises from one.
+ * Why the HTTP upgrade failed, kept as the cause it was: a stream that went away (refused, reset, a channel closing, an end before any answer) is `stream_failed`, which a caller retries, and only an answer that is not a valid handshake is `handshake_failed`: a status other than 101 (its status and headers then in the error's `answer`, to tell a refused credential, a fault or a busy machine apart) or a 101 that fails the handshake's checks, which says the peer cannot speak WebSocket. An upgrade carries no body, so `body_failed` never arises from one.
  */
 const UPGRADE_FAILURE: Record<MeshHttpErrorReason, MeshWebSocketErrorReason> = {
   invalid_input: "invalid_input",
@@ -154,9 +154,17 @@ export async function connectMeshWebSocket(
     ],
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   }).catch((error: unknown) => {
-    throw isMeshHttpError(error)
-      ? new MeshWebSocketError({ reason: UPGRADE_FAILURE[error.reason], detail: error.message })
-      : error;
+    if (!isMeshHttpError(error)) throw error;
+    // A status other than 101 whose framing the parser refused is still a refusal with a known answer.
+    const answer =
+      error.head !== undefined && error.head.status !== 101
+        ? { status: error.head.status, headers: error.head.headers }
+        : undefined;
+    throw new MeshWebSocketError({
+      reason: UPGRADE_FAILURE[error.reason],
+      detail: error.message,
+      ...(answer === undefined ? {} : { answer }),
+    });
   });
   if (!upgraded.upgraded) {
     // Cancelling the refusal resets the stream and takes the abort listener off the signal.
