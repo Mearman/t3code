@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import {
   buildHttpRequestHead,
@@ -442,8 +443,7 @@ describe("parsing HTTP/1.1 responses", () => {
     );
   });
 
-  // A folded line or a bare CR would also fail the token or field-value check after it, so the
-  // message is what shows the framing rule itself fired.
+  // A folded line or a bare CR would also fail the token or field-value check after it, so the message is what shows the framing rule itself fired.
   it("refuses an obs-fold, a bare CR and a bare LF by their own rule", () => {
     const detail = (text: string) => {
       try {
@@ -606,3 +606,90 @@ describe("building HTTP/1.1 responses", () => {
     ).toBe("invalid_input");
   });
 });
+
+describe("what the inspection found in the codec", () => {
+  const ok = (headers: string, body = "") => bytes(`HTTP/1.1 200 OK\r\n${headers}\r\n${body}`);
+
+  it.each([
+    ["HEAD", 200],
+    ["GET", 304],
+  ])(
+    "ends a %s %i at its head whatever content-length it names, past the body bound",
+    (method, status) => {
+      const parsed = feed(
+        response({ method }),
+        bytes(`HTTP/1.1 ${status} X\r\nContent-Length: 104857600\r\n\r\n`),
+        [],
+        false,
+      );
+      expect(parsed.ending).toBe("complete");
+    },
+  );
+
+  it("reads only SP and HTAB as whitespace around a transfer coding", () => {
+    expect(
+      refusal(response, latin1("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n\r\n0\r\n\r\n")),
+    ).toBe("malformed");
+  });
+
+  it("reads a content-length by its value, leading zeros and all", () => {
+    expect(
+      feed(response(), ok(`Content-Length: ${"0".repeat(16)}5\r\n`, "hello"), [], false).body,
+    ).toBe("hello");
+  });
+
+  it("ends a chunked body at a last chunk that carries an extension", () => {
+    expect(
+      feed(
+        response(),
+        ok("Transfer-Encoding: chunked\r\n", "1\r\nx\r\n0;ext=1\r\n\r\n"),
+        [],
+        false,
+      ),
+    ).toMatchObject({
+      body: "x",
+      ending: "complete",
+    });
+  });
+
+  it.each([Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY])(
+    "refuses a body bound of %d",
+    (maxBodyBytes) => {
+      expect(
+        reasonOf(() =>
+          createHttpResponseParser({ requestMethod: "GET", upgradeRequested: false, maxBodyBytes }),
+        ),
+      ).toBe("invalid_input");
+      expect(reasonOf(() => createHttpRequestParser({ maxBodyBytes }))).toBe("invalid_input");
+    },
+  );
+
+  it("hands a body over without copying it", () => {
+    const body = new Uint8Array(64 * 1024).fill(7);
+    const input = Uint8Array.from([
+      ...bytes(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`),
+      ...body,
+    ]);
+    const set = vi.spyOn(Uint8Array.prototype, "set");
+    const slice = vi.spyOn(Uint8Array.prototype, "slice");
+    try {
+      const events = response().push(input);
+      const copied =
+        set.mock.calls.reduce((total, [source]) => total + lengthOf(source), 0) +
+        slice.mock.results.reduce((total, result) => total + lengthOf(result.value), 0);
+      expect(
+        events
+          .filter((event) => event.type === "body")
+          .reduce((total, event) => total + (event.type === "body" ? event.data.length : 0), 0),
+      ).toBe(body.length);
+      // Only the head is copied, into the line buffer.
+      expect(copied).toBeLessThan(body.length);
+    } finally {
+      set.mockRestore();
+      slice.mockRestore();
+    }
+  });
+});
+
+const lengthOf = (value: unknown) =>
+  value instanceof Uint8Array || Array.isArray(value) ? value.length : 0;
