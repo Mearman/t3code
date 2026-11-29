@@ -5,7 +5,11 @@ import { MESH_KEEPALIVE_INTERVAL_MS } from "@t3tools/shared/mesh/keepalive";
 import { SOCKET_FRAME_PART_BYTES } from "@t3tools/shared/socketFrameParts";
 import { vi } from "vite-plus/test";
 
-import { isMeshTransportError, type MeshTransportFailure } from "./failure.ts";
+import {
+  isMeshTransportError,
+  meshFailureIsBlocking,
+  type MeshTransportFailure,
+} from "./failure.ts";
 import {
   countingSignal,
   fakeMeshNetwork,
@@ -42,6 +46,7 @@ function setup(
     readonly tickets?: Record<string, string | MeshStoredTicket>;
     readonly randomBytes?: (length: number) => Uint8Array;
     readonly crypto?: (crypto: MeshCrypto) => MeshCrypto;
+    readonly nowSeconds?: () => number;
     readonly answer?: Parameters<typeof fakeMeshNetwork>[1];
     readonly served?: Parameters<typeof fakeMeshNetwork>[2];
     readonly pinned?: boolean;
@@ -73,7 +78,7 @@ function setup(
         ? random.crypto
         : { ...random.crypto, randomBytes: input.randomBytes },
     ),
-    nowSeconds: clock.nowSeconds,
+    nowSeconds: input.nowSeconds ?? clock.nowSeconds,
     every: clock.every,
     tickets: input.store === undefined ? tickets.store : input.store(tickets.store),
     onTicketStoreFailure: (error) => storeFailures.push(error),
@@ -1184,6 +1189,26 @@ describe("mesh initiator outcomes", () => {
     });
     expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("unreachable");
     expect(network.sockets).toHaveLength(2);
+  });
+});
+
+describe("mesh device faults", () => {
+  // A clock reading that is not whole seconds is this device's own input, the same on every route: blocking, and the opening stops at its first dial.
+  it("stops at its first dial on a clock reading that is not whole seconds", async () => {
+    const { machine, network, transport } = setup({
+      routes: [ROUTE, "ws://192.0.2.11/c"],
+      nowSeconds: () => NOW + 0.5,
+    });
+    const failure = await failureOf(transport.fetch(`${machine.origin}/`));
+    expect(failure).toBe("invalid_request");
+    expect(meshFailureIsBlocking(failure)).toBe(true);
+    expect(network.sockets).toHaveLength(1);
+  });
+
+  it("refuses a pinned key that is not an Ed25519 public key before dialling", async () => {
+    const { machine, network, transport } = setup({ pinnedKey: new Uint8Array(31) });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("invalid_request");
+    expect(network.sockets).toHaveLength(0);
   });
 });
 

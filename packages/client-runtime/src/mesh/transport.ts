@@ -245,7 +245,18 @@ export function createMeshClientTransport(
     const identity = options.identities(fingerprint);
     if (identity === undefined)
       return failed("not_pinned", "No identity is pinned for this origin.");
-    if (!meshIdentityFingerprintMatches(identity.identityPublicKey, fingerprint)) {
+    let matches: boolean;
+    try {
+      matches = meshIdentityFingerprintMatches(identity.identityPublicKey, fingerprint);
+    } catch (error) {
+      // The shared check refuses a key that is not an Ed25519 public key; any other throw is not this check's to answer.
+      if (refusalOf(error) !== "invalid_input") throw error;
+      return failed(
+        "invalid_request",
+        "The key pinned for this environment is not an Ed25519 public key.",
+      );
+    }
+    if (!matches) {
       return failed(
         "identity_changed",
         `The key pinned for this environment is not the one the origin ${fingerprint} names.`,
@@ -353,6 +364,12 @@ export function createMeshClientTransport(
           }
           case "internal":
             return failed("closed", `${route}: ${error.detail}`);
+          case "invalid_input": {
+            // This device's own input (the pinned key or the clock reading): no other route or retry can cure it.
+            const fault = failed("invalid_request", `${route}: ${error.detail}`);
+            final.add(fault);
+            return fault;
+          }
           case "closed":
             if (timedOut) return failed("unreachable", `${route} did not open a channel in time.`);
             // This side closed for what the peer sent: text, or a message over one record.

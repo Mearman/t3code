@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 
 export const MeshTransportFailure = Schema.Literals([
-  /** The URL or request can never go through a channel: not a mesh origin, a port, credentials, a cookie session. Nothing was sent. */
+  /** The URL, the request or this device's own input can never go through a channel: not a mesh origin, a port, credentials, a cookie session, a pinned key that is not an Ed25519 public key, a clock reading that is not whole seconds. No request was sent. */
   "invalid_request",
   /** No identity is pinned for the mesh origin. Nothing was sent. */
   "not_pinned",
