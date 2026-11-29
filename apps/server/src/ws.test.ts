@@ -3,6 +3,9 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Bind an isolated WebSocket negotiation fixture.
 import * as NodeHttp from "node:http";
+import { meshByteStream } from "@t3tools/shared/mesh/byteStream";
+import { meshOriginFor } from "@t3tools/shared/mesh/origin";
+import { connectMeshWebSocket } from "@t3tools/shared/mesh/webSocketClient";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -69,6 +72,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as Ws from "./ws.ts";
+import { channelPair } from "./mesh/MeshChannelPair.testkit.ts";
 import { RpcGroup, RpcMessage, RpcServer } from "effect/rpc";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -945,13 +949,15 @@ const layerConfigSources = Layer.mergeAll(
 );
 
 it.live.each([
-  { subject: "desktop-bootstrap", extensions: "", framed: false },
-  { subject: "desktop-bootstrap", extensions: "", framed: true },
-  { subject: "one-time-token", extensions: "permessage-deflate", framed: false },
-  { subject: "cloud-connect", extensions: "permessage-deflate", framed: false },
+  { subject: "desktop-bootstrap", extensions: "", framed: false, mesh: false },
+  { subject: "desktop-bootstrap", extensions: "", framed: true, mesh: false },
+  { subject: "one-time-token", extensions: "permessage-deflate", framed: false, mesh: false },
+  { subject: "cloud-connect", extensions: "permessage-deflate", framed: false, mesh: false },
+  // The shared client inside a mesh channel offers no extension, so none is agreed.
+  { subject: "one-time-token", extensions: "", framed: false, mesh: true },
 ])(
-  "negotiates compression for $subject sessions (framed=$framed)",
-  ({ subject, extensions, framed }) =>
+  "negotiates compression for $subject sessions (framed=$framed, mesh=$mesh)",
+  ({ subject, extensions, framed, mesh }) =>
     Effect.gen(function* () {
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
@@ -999,10 +1005,11 @@ it.live.each([
         ProviderInstallationGate.layer,
         FetchHttpClient.layer,
       );
+      let listener: NodeHttp.Server | undefined;
       const context = yield* Layer.build(
         HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
           Layer.provideMerge(
-            NodeHttpServer.layer(NodeHttp.createServer, {
+            NodeHttpServer.layer(() => (listener = NodeHttp.createServer()), {
               host: "127.0.0.1",
               port: 0,
               websocket: { perMessageDeflate: true },
@@ -1013,16 +1020,36 @@ it.live.each([
         ),
       );
       const server = Context.get(context, HttpServer.HttpServer);
+      const query = `${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`;
+      if (mesh) {
+        // The same `/ws` route, reached through a channel stream the server reads as a socket.
+        if (listener === undefined) return yield* Effect.die("no listener");
+        const channel = yield* channelPair(listener);
+        const opened = meshByteStream(channel);
+        opened.attach(channel.open("http", new Uint8Array(0), opened.handlers));
+        const outcome = yield* Effect.promise(async () => {
+          const socket = await connectMeshWebSocket(opened.stream, {
+            url: `${meshOriginFor("abcdefghijklmnopqrstuvwxyz234567")}/ws?${query}`,
+            random: (length) => crypto.getRandomValues(new Uint8Array(length)),
+            headers: [["origin", "t3code://app"]],
+          });
+          await socket.ping(Uint8Array.of(1, 2));
+          const pong = await socket.receive();
+          return { pong, closed: await socket.close(1000, "") };
+        });
+        assert.deepStrictEqual(outcome, {
+          pong: { type: "pong", data: Uint8Array.of(1, 2) },
+          closed: { type: "close", code: 1000, reason: "", clean: true },
+        });
+        return;
+      }
       const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
       const socket = yield* Effect.acquireRelease(
         Effect.sync(
           () =>
-            new WebSocket(
-              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
-              {
-                origin: "t3code://app",
-              },
-            ),
+            new WebSocket(`${origin}/ws?${query}`, {
+              origin: "t3code://app",
+            }),
         ),
         (socket) => Effect.sync(() => socket.terminate()),
       );
