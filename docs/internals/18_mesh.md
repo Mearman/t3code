@@ -293,8 +293,12 @@ pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/me
 - **Limits.** B caps relayed channels in total and per source session, and meters each source's
   bytes both ways with an allowance that refills slowly and that reopening a channel does not
   reset. On its onward request B names its caller by an opaque value derived from the caller's
-  session there; the target counts each caller behind B as its own source, and all of B's callers
-  together within a share per relay, so one caller cannot take the target's slots from the rest.
+  session there; the target holds all of B's callers to B's own share and each named caller to a
+  smaller share within it, so one caller cannot take the slots of the others behind B. A name is
+  only B's word, so this holds for an honest relay: a session naming callers of its own gains no
+  slots by it. The target ends a relayed channel when B's session there ends, and counts it as a
+  trusted channel (no anonymous lifetime, no resumption ticket, no pool slot): B's limits admitted
+  it.
 - **Control.** Relaying is off until the owner turns on relayed connections (`meshRelayEnabled`),
   and a machine says in its descriptor (`meshRelay`) whether it relays now. Turning it off ends
   the channels it carries and the kept channels it took; so does the caller's unlink, for the
@@ -302,7 +306,8 @@ pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/me
   private-network-only listener: such a machine takes relayed and kept channels only with the
   same setting on, and only over its private network, since their streams report the connection
   they came on (the relay's, or the kept channel's) and the listener's gate applies to them as to
-  any other.
+  any other. The `meshRelay` answer a keeper read stands for `refusedWait`, so a machine that
+  starts relaying may wait that long before machines behind NAT keep a channel to it.
 - **What a relay can still do.** Refuse, drop or delay the channels it carries, so denial of
   service through it is always possible; see who talks to whom, when and how much (sizes and
   timing); and spend the caller's and target's limits. It sees the caller's and target's
@@ -313,20 +318,24 @@ pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/me
   only after every direct address failed, each pinned machine in turn.
 - **Kept channels.** A machine B cannot dial (behind NAT, or on a network B is not on) keeps one
   outbound channel to each machine it pinned that says it relays, up to a few, so they can reach
-  it; links that do not relay are never offered one and never count towards that cap. Once the
+  it. Only a relay it reaches and that takes the channel holds a place under that cap: one that
+  does not relay, cannot be reached (its earlier answer then no longer stands) or refuses gives
+  its place to the next. Once the
   handshake is done it opens a `control` stream whose head is an initiator hello: its
   environment, signed by its identity key over the channel's handshake hash, so the hello cannot
   be replayed into another channel. B takes the channel only while relayed connections are on
-  there and only when the hello verifies against an identity B itself pinned; then the channel
-  moves to B's authenticated pool, as one that showed a credential would, so machines behind one
-  address do not fill that address's anonymous share, and B answers one taken byte and END, or
-  refuses with RESET, which the keeper remembers for a long while. B then uses the kept channel
-  as its route to that machine, opening streams in it, so its own link traffic and the relays it
+  there, only when the hello verifies against an identity B itself pinned, and only once the
+  channel moves to B's authenticated pool, as one that showed a credential would, so machines
+  behind one address do not fill that address's anonymous share; it then answers one taken byte
+  and END, and otherwise (its authenticated pool full included) refuses with RESET, which the
+  keeper remembers for a long while. B uses the kept channel as its route to that machine ahead of
+  any channel it reached the machine through before, which may have been relayed, opening streams
+  in it, so its own link traffic and the relays it
   carries reach the machine with every check above unchanged: the streams arrive at the machine's
   own routes and need B's link token there. A channel the machine opened for any other reason
   refuses streams from the far end. Kept channels close like any other (idle, linking off); the
-  keeper opens another as soon as one closes, after a backoff that doubles on each failure, and it
-  sends nothing to keep one open.
+  keeper opens another as soon as one closes, after a backoff that doubles on each failure (a
+  channel closed soon after it was taken counts as one), and it sends nothing to keep one open.
 - **Wire format.** Nothing new is framed: the hello rides the existing `control` stream kind from
   the opener, and streams in both directions use the parity rule the frame layer has always had
   (the opener's ids are odd, the answering side's even). The answering side's own `control`
