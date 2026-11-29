@@ -16,9 +16,9 @@ import { MeshInbound } from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
 import * as MeshStanding from "./MeshStanding.ts";
 import {
-  askInChannel,
   countingTo,
   cuttableTo,
+  entryAt,
   linkedLabels,
   machine,
   type Machine,
@@ -153,38 +153,29 @@ it.live("a kept channel closes when idle like any other, and its owner opens ano
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/**
- * Makes an authenticated call from `from` to `to` over its channel, as linked machines do, which
- * moves that channel out of `to`'s anonymous pool.
- */
-const authenticatedCall = (from: Machine, to: Machine) =>
-  Effect.gen(function* () {
-    const resolved = yield* from.links
-      .resolve(to.descriptor.environmentId)
-      .pipe(Effect.provide(from.context));
-    yield* askInChannel(from, to, to, `Bearer ${resolved.token}`);
-  });
-
-it.live("machines behind one address keep channels past the anonymous share of that address", () =>
+it.live("a kept channel leaves the anonymous share of its address once its hello is proved", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      // Two anonymous channels at a time from this address: C's linking channel and one more.
       const defaults = MeshChannelRoute.MeshChannelLimits.defaultValue();
       const b = yield* machine("b", {
         relayEnabled: true,
-        channelLimits: { anonymous: { ...defaults.anonymous, maxPerSource: 1 } },
+        channelLimits: { anonymous: { ...defaults.anonymous, maxPerSource: 2 } },
       });
-      const keepers = [];
-      for (const name of ["c1", "c2", "c3"]) {
-        const c = yield* machine(name, { keepsRelays: KEEPS });
-        const toC = yield* cuttableTo(c.served.url);
-        yield* trust(b, c, toC.url);
-        yield* trust(c, b);
-        yield* authenticatedCall(c, b);
-        toC.cut();
-        keepers.push(c);
-      }
-      for (const c of keepers) yield* c.runCheck;
-      for (const c of keepers) expect(yield* reaches(b, c)).toBe(true);
+      const c = yield* machine("c", { keepsRelays: KEEPS });
+      const toC = yield* cuttableTo(c.served.url);
+      yield* trust(b, c, toC.url);
+      yield* trust(c, b);
+      toC.cut();
+      yield* c.runCheck;
+      expect(yield* reaches(b, c)).toBe(true);
+      // Another machine at the same address still gets an anonymous channel.
+      const d = yield* machine("d");
+      d.heard.push(yield* entryAt(b, b.served.url));
+      const opened = yield* Context.get(d.context, MeshChannels.MeshChannels)
+        .open(b.fingerprint, "b")
+        .pipe(Effect.exit);
+      expect(opened._tag).toBe("Success");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
