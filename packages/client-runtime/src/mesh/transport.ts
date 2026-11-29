@@ -150,7 +150,7 @@ function dialledRoute(route: string): string | MeshTransportError {
 }
 
 /**
- * What a failed opening reports, from every route's failure. Routes are hints, not identities: an address that reached some other machine or answered with a fault close says nothing about the pinned machine, which may be back at another address. So any route that failed transiently makes the whole opening transient (`unreachable`, naming every route); only when every route answered and none was the pinned machine is it blocking, `incompatible` if one closed with a protocol fault, else `identity_refused`.
+ * What a failed opening reports, from every route's failure: the design's aggregation rule. Routes are hints, not identities: an address that reached some other machine, answered with a fault close or replayed a certificate says nothing about the pinned machine, which may be back at another address. So any route that failed transiently makes the whole opening transient (`unreachable`, naming every route). Only when every route answered with an unproven blocking answer is it blocking, the first of `incompatible` (a fault close), `certificate_expired` (a certificate the pinned key signed, which any route can replay) and `identity_refused`.
  */
 function routeFailure(
   failures: ReadonlyArray<readonly [string, MeshTransportError]>,
@@ -162,6 +162,12 @@ function routeFailure(
   }
   if (failures.some(([, error]) => error.failure === "incompatible")) {
     return failed("incompatible", `Every route answered with a fault (${tried}).`);
+  }
+  if (failures.some(([, error]) => error.failure === "certificate_expired")) {
+    return failed(
+      "certificate_expired",
+      `A route answered with an expired certificate (${tried}).`,
+    );
   }
   return failed("identity_refused", `Every route answered as another machine (${tried}).`);
 }
@@ -428,7 +434,6 @@ export function createMeshClientTransport(
       if (
         outcome.failure === "random_failed" ||
         outcome.failure === "unsupported_socket" ||
-        outcome.failure === "certificate_expired" ||
         final.has(outcome)
       ) {
         throw outcome;
@@ -725,18 +730,21 @@ function httpFailure(error: unknown, signal: AbortSignal): unknown {
   }
 }
 
-/** A `retry-after` in delta seconds (RFC 9110 section 10.2.3); an HTTP date or anything else leaves the wait to the caller's own backoff. */
+/** A `retry-after` in delta seconds (RFC 9110 section 10.2.3) that is a safe integer; an HTTP date, a value too large to count exactly or anything else leaves the wait to the caller's own backoff. */
 function retryAfterSeconds(headers: MeshWebSocketRefusal["headers"]): number | undefined {
   const value = headers.find(([name]) => name === "retry-after")?.[1];
-  return value !== undefined && /^\d+$/u.test(value) ? Number(value) : undefined;
+  if (value === undefined || !/^\d+$/u.test(value)) return undefined;
+  const seconds = Number(value);
+  return Number.isSafeInteger(seconds) ? seconds : undefined;
 }
 
 /**
- * What a status answer to the socket's upgrade says, as the server means it. The `/ws` route answers 401 for a credential it refuses (`failEnvironmentAuthInvalid`), 426 for an orchestration protocol it does not speak and 500 for its own fault; a server in front of it may answer 429 or 503 when busy. Any other refusal is a route that cannot serve this socket, so the machine is incompatible.
+ * What a status answer to the socket's upgrade says, as the server means it. A channel hands its streams straight to the pinned machine's own HTTP server, so every status is that machine's: 401 for a credential it refuses (`failEnvironmentAuthInvalid` on `/ws`), 403 for a scope the credential lacks (the media and speech upgrades), 408, 500 and any other 5xx for a request it failed or timed out, 429 and 503 for a machine too busy for it, and any other status (a 404 for a path it does not serve, a 426 for an orchestration protocol it does not speak) for a socket it cannot serve, which is the machine being incompatible.
  */
 function refusalFailure(answer: MeshWebSocketRefusal, detail: string): MeshTransportError {
   const { status } = answer;
   if (status === 401) return failed("credential_refused", detail);
+  if (status === 403) return failed("permission_refused", detail);
   if (status === 429 || status === 503) {
     const seconds = retryAfterSeconds(answer.headers);
     return new MeshTransportError({
@@ -745,7 +753,7 @@ function refusalFailure(answer: MeshWebSocketRefusal, detail: string): MeshTrans
       ...(seconds === undefined ? {} : { retryAfterSeconds: seconds }),
     });
   }
-  if (status >= 500) return failed("server_error", detail);
+  if (status === 408 || status >= 500) return failed("server_error", detail);
   return failed("incompatible", detail);
 }
 

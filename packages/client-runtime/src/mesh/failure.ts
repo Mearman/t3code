@@ -19,9 +19,11 @@ export const MeshTransportFailure = Schema.Literals([
   "incompatible",
   /** The machine refused the request's credential (an upgrade answered 401): the bearer or its DPoP proof is no longer accepted, so it needs a fresh credential. */
   "credential_refused",
+  /** The machine refused the socket a scope its credential lacks (an upgrade answered 403): the credential needs that scope granted. */
+  "permission_refused",
   /** The machine is too busy for the request (an upgrade answered 429 or 503); `retryAfterSeconds` says how long it asked the client to wait, when it said. */
   "busy",
-  /** The machine failed the request itself (an upgrade answered 500 or another 5xx). */
+  /** The machine failed the request itself or timed it out (an upgrade answered 408, 500 or another 5xx). */
   "server_error",
   /** No route opened a channel: refused, dark or timed out before the handshake finished. */
   "unreachable",
@@ -49,7 +51,7 @@ export class MeshTransportError extends Schema.TaggedError<MeshTransportError>()
 export const isMeshTransportError = Schema.is(MeshTransportError);
 
 /**
- * Whether the failure stands until something other than time changes: the user pairs again or brings a fresh credential, fixes a clock or a setting, or the machine is updated. Only a failure that is not blocking may be retried into success.
+ * Whether the failure stands until something other than time changes: the user pairs again, brings a fresh credential or one with the scope it needs, fixes a clock or a setting, or the machine is updated. Only a failure that is not blocking may be retried into success.
  */
 export function meshFailureIsBlocking(failure: MeshTransportFailure): boolean {
   switch (failure) {
@@ -62,6 +64,7 @@ export function meshFailureIsBlocking(failure: MeshTransportFailure): boolean {
     case "unsupported_socket":
     case "incompatible":
     case "credential_refused":
+    case "permission_refused":
       return true;
     case "unreachable":
     case "closed":

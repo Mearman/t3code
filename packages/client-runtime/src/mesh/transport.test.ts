@@ -252,7 +252,12 @@ describe("mesh fetch", () => {
     ["a fault close and a dark route", ["fault", "refuse"], "unreachable"],
     ["only fault closes", ["fault", "fault"], "incompatible"],
     ["other machines and fault closes", ["impostor", "fault"], "incompatible"],
-    ["the pinned identity's expired certificate", ["refuse", "expired"], "certificate_expired"],
+    // A certificate is sent to any caller, so an expired one proves nothing about the pinned machine: it ranks after a fault close and before another machine, and only when no route failed transiently.
+    ["an expired certificate beside a dark route", ["refuse", "expired"], "unreachable"],
+    ["an expired certificate before a dark route", ["expired", "refuse"], "unreachable"],
+    ["an expired certificate and another machine", ["impostor", "expired"], "certificate_expired"],
+    ["an expired certificate and a fault close", ["expired", "fault"], "incompatible"],
+    ["only expired certificates", ["expired", "expired"], "certificate_expired"],
   ])("aggregates %s as %s", async (_name, kinds, expected) => {
     const machine = meshMachine();
     const impostor = meshMachine();
@@ -277,6 +282,20 @@ describe("mesh fetch", () => {
       },
     });
     expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe(expected);
+  });
+
+  it("reaches the pinned machine on a later route past a replayed expired certificate", async () => {
+    const machine = meshMachine();
+    const expired = meshMachine({ notAfter: NOW - 1, signer: machine.identity.privateKey });
+    const stale = "ws://192.0.2.30/c";
+    const { network, transport } = setup({
+      machine,
+      routes: [stale, ROUTE],
+      behaviour: (url, served) =>
+        url === stale ? { kind: "serve", machine: expired } : { kind: "serve", machine: served },
+    });
+    expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    expect(network.sockets.map((socket) => socket.url)).toEqual([stale, ROUTE]);
   });
 
   it("fails blocking when the platform socket keeps binaryType other than arraybuffer", async () => {
@@ -1357,7 +1376,8 @@ describe("mesh socket failures", () => {
   // A status answer to the upgrade is the server's own word on the request, mapped as the server means it: only a route that cannot serve the socket at all is the machine being incompatible.
   it.each<[string, MeshTransportFailure]>([
     ["/status/401", "credential_refused"],
-    ["/status/403", "incompatible"],
+    ["/status/403", "permission_refused"],
+    ["/status/408", "server_error"],
     ["/status/429", "busy"],
     ["/status/503", "busy"],
     ["/status/500", "server_error"],
@@ -1382,6 +1402,8 @@ describe("mesh socket failures", () => {
     ["soon", undefined],
     ["-5", undefined],
     ["Wed, 21 Oct 2015 07:28:00 GMT", undefined],
+    ["99999999999999999999", undefined],
+    ["9".repeat(400), undefined],
   ])("reads a busy answer's retry-after of %j as %j seconds", async (value, seconds) => {
     const { machine, transport } = setup();
     const error = await transport

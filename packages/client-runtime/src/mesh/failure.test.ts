@@ -7,6 +7,7 @@ const BLOCKED_STATES: ReadonlyArray<MeshTransportFailure> = [
   "identity_refused",
   "identity_changed",
   "credential_refused",
+  "permission_refused",
   "certificate_expired",
   "incompatible",
   "unsupported_socket",
