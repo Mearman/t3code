@@ -24,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import {
   certified,
+  closesWithin,
   holdEntered,
   MESH_TRANSPORTS,
   meshSettings,
@@ -43,6 +44,8 @@ import {
 } from "./MeshChannelRoute.ts";
 import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
+// Real time an abandoned channel's connection has to end; a polite close would wait out the WebSocket close handshake's own timeout.
+const ABANDONED_CUT_MS = 20_000;
 const box = descriptorOf("environment-box", "Box");
 const DEFAULTS = MeshChannelLimits.defaultValue();
 // The bounds a deployment relies on, stated apart from the defaults so a looser default fails.
@@ -240,7 +243,8 @@ both("an initiator that stops reading cannot make the machine queue its replies"
           meshRecord(transport.encrypt(encodeMeshFrame({ type: "ping", streamId: 0, data }))),
         );
       }
-      yield* Effect.promise(() => raw.closed);
+      // Cut, not closed politely: a close frame queued behind unread replies would never arrive.
+      expect(yield* closesWithin(raw, ABANDONED_CUT_MS)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
