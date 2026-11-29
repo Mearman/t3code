@@ -107,6 +107,11 @@ const LONG_LIVED = {
   anonymous: { ...ANONYMOUS, lifetime: Duration.hours(1), idleLimit: Duration.minutes(30) },
 };
 
+/**
+ * The responder's handshake deadline runs on the test clock, so a round's jump would pass it while a dial the layer's own tick started is still on the real network. These tests are about routes.
+ */
+const UNHURRIED = { handshakeDeadline: Duration.days(1) };
+
 /** A machine with the channel, and the machine that reaches it. */
 const routedMachine = (
   limits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>,
@@ -118,7 +123,7 @@ const routedMachine = (
       descriptor: withIdentity(box, identity),
       proof: identity,
       channel: certified(identity, box.environmentId),
-      ...(limits === undefined ? {} : { limits }),
+      limits: { ...UNHURRIED, ...limits },
     });
     const probeTimeout =
       options.quickProbe === true
@@ -633,6 +638,7 @@ it.effect("counts an address that proves another identity as down", () =>
         descriptor: withIdentity(other, wrong),
         proof: wrong,
         channel: certified(wrong, other.environmentId),
+        limits: UNHURRIED,
       });
       const impostor = yield* tapTo(c.url);
       const live = yield* tapTo(b.url);
