@@ -271,6 +271,23 @@ describe("mesh stream mux", () => {
     },
   );
 
+  it("carries a keepalive on stream 0 with its 8-byte payload, and refuses any other shape", () => {
+    const link = pair();
+    const payload = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 9);
+    link.initiator.ping(payload);
+    expect(link.toResponderNow()).toEqual([{ type: "ping", streamId: 0, data: payload }]);
+    link.responder.pong(payload);
+    expect(link.toInitiatorNow()).toEqual([{ type: "pong", streamId: 0, data: payload }]);
+    expect(reasonOf(() => link.initiator.ping(Uint8Array.of(1)))).toBe("invalid_input");
+    // Type 6 is PING, type 7 PONG: on a stream, or with any other payload, it is malformed.
+    for (const bad of [frame(6, 1, 0, 0, 0, 0, 0, 0, 0, 1), frame(6, 0, 1), frame(7, 0)]) {
+      expect(failureOf(() => pair().responder.receive(bad))).toEqual({
+        reason: "malformed_frame",
+        fatal: true,
+      });
+    }
+  });
+
   it("refuses a head that does not fit one frame", () => {
     const link = pair();
     expect(

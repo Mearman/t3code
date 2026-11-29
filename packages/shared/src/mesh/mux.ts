@@ -11,7 +11,9 @@ export type MeshResetCode = typeof MeshResetCode.Type;
 // On the wire a kind or reset code is its index in the literal list, plus one.
 const STREAM_KINDS = MeshStreamKind.literals;
 const RESET_CODES = MeshResetCode.literals;
-const FRAME_TYPES = ["open", "data", "end", "reset", "window"] as const;
+const FRAME_TYPES = ["open", "data", "end", "reset", "window", "ping", "pong"] as const;
+/** A keepalive's payload: the sender's counter, echoed back unchanged. */
+export const MESH_KEEPALIVE_PAYLOAD_BYTES = 8;
 const HEADER_BYTES = 5;
 const MAX_STREAM_ID = 0xffff_ffff;
 /** Every frame is the plaintext of one Noise transport message. */
@@ -34,7 +36,10 @@ export type MeshFrame =
   | { readonly type: "data"; readonly streamId: number; readonly data: Uint8Array }
   | { readonly type: "end"; readonly streamId: number }
   | { readonly type: "reset"; readonly streamId: number; readonly code: MeshResetCode }
-  | { readonly type: "window"; readonly streamId: number; readonly increment: number };
+  | { readonly type: "window"; readonly streamId: number; readonly increment: number }
+  // Keepalives belong to the channel, not a stream, so they travel on the reserved stream 0.
+  | { readonly type: "ping"; readonly streamId: 0; readonly data: Uint8Array }
+  | { readonly type: "pong"; readonly streamId: 0; readonly data: Uint8Array };
 
 const malformed = (detail: string) => new MeshProtocolError({ reason: "malformed_frame", detail });
 
@@ -46,7 +51,7 @@ export function encodeMeshFrame(frame: MeshFrame): Uint8Array {
           bytes[0] = STREAM_KINDS.indexOf(frame.kind) + 1;
           bytes.set(frame.head, 1);
         })
-      : frame.type === "data"
+      : frame.type === "data" || frame.type === "ping" || frame.type === "pong"
         ? frame.data
         : frame.type === "end"
           ? new Uint8Array(0)
@@ -74,6 +79,15 @@ function decodeMeshFrame(bytes: Uint8Array): MeshFrame {
   const streamId = view.getUint32(1);
   const body = bytes.subarray(HEADER_BYTES);
   if (type === undefined) throw malformed("The frame type is unknown.");
+  if (type === "ping" || type === "pong") {
+    if (streamId !== 0) throw malformed("A keepalive travels on stream 0.");
+    if (body.length !== MESH_KEEPALIVE_PAYLOAD_BYTES) {
+      throw malformed("A keepalive carries an 8-byte payload.");
+    }
+    return type === "ping"
+      ? { type, streamId: 0, data: body.slice() }
+      : { type, streamId: 0, data: body.slice() };
+  }
   if (streamId === 0) throw malformed("Stream 0 is reserved.");
   switch (type) {
     case "open": {
@@ -103,6 +117,8 @@ function decodeMeshFrame(bytes: Uint8Array): MeshFrame {
 
 export type MeshMuxEvent =
   | Extract<MeshFrame, { type: "open" | "data" | "end" | "reset" }>
+  /** A ping the caller answers with `pong`, or a pong to one this side sent. */
+  | Extract<MeshFrame, { type: "ping" | "pong" }>
   | { readonly type: "credit"; readonly streamId: number; readonly credit: number };
 
 /**
@@ -122,6 +138,10 @@ export interface MeshMux {
   /** Bytes `send` may still write to the stream; 0 once it is closed or ended locally. */
   credit(streamId: number): number;
   receive(frame: Uint8Array): MeshMuxEvent | undefined;
+  /** Sends a keepalive carrying `data`, which the peer echoes in a pong. */
+  ping(data: Uint8Array): void;
+  /** Answers a ping with its own payload. */
+  pong(data: Uint8Array): void;
 }
 
 interface Stream {
@@ -264,8 +284,21 @@ export function createMeshMux(options: {
       const stream = streams.get(streamId);
       return stream === undefined || stream.localEnded ? 0 : stream.sendCredit;
     },
+    ping(data) {
+      if (data.length !== MESH_KEEPALIVE_PAYLOAD_BYTES) {
+        throw new MeshProtocolError({
+          reason: "invalid_input",
+          detail: "A keepalive carries an 8-byte payload.",
+        });
+      }
+      send({ type: "ping", streamId: 0, data });
+    },
+    pong(data) {
+      send({ type: "pong", streamId: 0, data });
+    },
     receive(bytes) {
       const frame = decodeMeshFrame(bytes);
+      if (frame.type === "ping" || frame.type === "pong") return frame;
       const { streamId } = frame;
       if (frame.type === "open") {
         if (isLocal(streamId) || streamId <= lastRemoteId) {

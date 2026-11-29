@@ -2,7 +2,12 @@ import type { EnvironmentId } from "@t3tools/contracts";
 
 import { MeshProtocolError } from "./errors.ts";
 import { type MeshStaticKeyCertificate, verifyMeshStaticKeyCertificate } from "./identity.ts";
-import { createMeshMux, type MeshResetCode, type MeshStreamKind } from "./mux.ts";
+import {
+  createMeshMux,
+  type MeshMuxEvent,
+  type MeshResetCode,
+  type MeshStreamKind,
+} from "./mux.ts";
 import {
   createNkInitiator,
   createNkResponder,
@@ -177,9 +182,22 @@ export interface MeshChannelStreamHandlers {
   credit(): void;
 }
 
+/** How often an initiator sends a keepalive on a channel it holds. */
+export const MESH_KEEPALIVE_INTERVAL_MS = 15_000;
+/** Keepalives left unanswered in a row before the initiator counts the route as failed. */
+export const MESH_KEEPALIVE_MAX_MISSES = 3;
+
+/** What a record or a write was: a keepalive, or anything a stream carried. */
+export type MeshRecordKind = "keepalive" | "traffic";
+
 export interface MeshChannel {
-  /** One record from the wire, after the handshake. A violation closes the channel. */
-  receive(record: Uint8Array): void;
+  /**
+   * One record from the wire, after the handshake, and what it was; a violation closes the
+   * channel. A keepalive is never activity, so it cannot keep an idle channel open.
+   */
+  receive(record: Uint8Array): MeshRecordKind;
+  /** Sends a keepalive carrying `data`; its pong reaches `onPong`. */
+  ping(data: Uint8Array): void;
   open(kind: MeshStreamKind, head: Uint8Array, handlers: MeshChannelStreamHandlers): number;
   /** Sends at most the stream's credit; see `MeshMux.send`. */
   send(streamId: number, data: Uint8Array): void;
@@ -201,7 +219,9 @@ export interface MeshChannel {
 export function createMeshChannel(options: {
   readonly transport: NoiseTransport;
   readonly role: "initiator" | "responder";
-  readonly write: (record: Uint8Array) => void;
+  readonly write: (record: Uint8Array, kind: MeshRecordKind) => void;
+  /** A pong to a keepalive this side sent, with its payload. */
+  readonly onPong?: (data: Uint8Array) => void;
   readonly accept?: (
     streamId: number,
     kind: MeshStreamKind,
@@ -213,13 +233,28 @@ export function createMeshChannel(options: {
   const { transport } = options;
   const handlers = new Map<number, MeshChannelStreamHandlers>();
   let closed = false;
+  // Set while the mux writes a keepalive, so the write is labelled as one.
+  let writingKeepalive = false;
   const mux = createMeshMux({
     role: options.role,
     maxStreams: options.maxStreams ?? DEFAULT_MAX_STREAMS,
     write: (frame) => {
-      if (!closed) options.write(meshRecord(transport.encrypt(frame)));
+      if (!closed) {
+        options.write(
+          meshRecord(transport.encrypt(frame)),
+          writingKeepalive ? "keepalive" : "traffic",
+        );
+      }
     },
   });
+  const keepalive = (write: () => void) => {
+    writingKeepalive = true;
+    try {
+      write();
+    } finally {
+      writingKeepalive = false;
+    }
+  };
   const close = (violation: unknown) => {
     if (closed) return;
     closed = true;
@@ -228,9 +263,21 @@ export function createMeshChannel(options: {
     for (const stream of open) stream.reset("internal");
     options.onClose(violation);
   };
-  const dispatch = (record: Uint8Array) => {
+  const dispatch = (record: Uint8Array): MeshRecordKind => {
     const event = mux.receive(transport.decrypt(record));
-    if (event === undefined) return;
+    if (event === undefined) return "traffic";
+    if (event.type === "ping") {
+      keepalive(() => mux.pong(event.data));
+      return "keepalive";
+    }
+    if (event.type === "pong") {
+      options.onPong?.(event.data);
+      return "keepalive";
+    }
+    dispatchStream(event);
+    return "traffic";
+  };
+  const dispatchStream = (event: Exclude<MeshMuxEvent, { type: "ping" | "pong" }>) => {
     if (event.type === "open") {
       const accepted = options.accept?.(event.streamId, event.kind, event.head);
       if (accepted === undefined) mux.reset(event.streamId, "refused");
@@ -259,12 +306,16 @@ export function createMeshChannel(options: {
       return handlers.size;
     },
     receive(record) {
-      if (closed) return;
+      if (closed) return "traffic";
       try {
-        dispatch(record);
+        return dispatch(record);
       } catch (violation) {
         close(violation);
+        return "traffic";
       }
+    },
+    ping(data) {
+      if (!closed) keepalive(() => mux.ping(data));
     },
     open(kind, head, streamHandlers) {
       const streamId = mux.open(kind, head);

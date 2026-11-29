@@ -195,6 +195,62 @@ describe("channel", () => {
   });
 });
 
+const lastRecord = (writes: ReadonlyArray<readonly [Uint8Array, string]>) => {
+  const last = writes.at(-1);
+  if (last === undefined) throw new Error("nothing written");
+  return last[0];
+};
+
+describe("keepalive", () => {
+  it("answers a ping with a pong, and labels both as keepalives, never traffic", () => {
+    const { identity, staticKey, record } = certificateRecord();
+    const started = startMeshInitiator({
+      certificateRecord: record,
+      identityPublicKey: identity.publicKey,
+      environmentId,
+      nowSeconds: NOW,
+    });
+    if (!started.ok) throw new Error(started.reason);
+    const accepted = acceptMeshInitiator({
+      staticPrivateKey: staticKey.privateKey,
+      first: unpacked(started.first),
+    });
+    const toResponder: Array<[Uint8Array, string]> = [];
+    const toInitiator: Array<[Uint8Array, string]> = [];
+    const pongs: Array<Uint8Array> = [];
+    const responder = createMeshChannel({
+      transport: accepted.transport,
+      role: "responder",
+      write: (framed, kind) => toInitiator.push([unpacked(framed), kind]),
+      accept: () => ({ data: () => {}, end: () => {}, reset: () => {}, credit: () => {} }),
+      onClose: () => {},
+    });
+    const initiator = createMeshChannel({
+      transport: started.finish(unpacked(accepted.reply)),
+      role: "initiator",
+      write: (framed, kind) => toResponder.push([unpacked(framed), kind]),
+      onPong: (data) => pongs.push(data),
+      onClose: () => {},
+    });
+    const payload = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1);
+    initiator.ping(payload);
+    expect(toResponder.map(([, kind]) => kind)).toEqual(["keepalive"]);
+    expect(responder.receive(lastRecord(toResponder))).toBe("keepalive");
+    expect(toInitiator.map(([, kind]) => kind)).toEqual(["keepalive"]);
+    expect(initiator.receive(lastRecord(toInitiator))).toBe("keepalive");
+    expect(pongs).toEqual([payload]);
+    // A stream's frames are traffic, both ways.
+    initiator.open("http", new Uint8Array(0), {
+      data: () => {},
+      end: () => {},
+      reset: () => {},
+      credit: () => {},
+    });
+    expect(toResponder.at(-1)?.[1]).toBe("traffic");
+    expect(responder.receive(lastRecord(toResponder))).toBe("traffic");
+  });
+});
+
 describe("mesh origins", () => {
   it("names an identity by its fingerprint and nothing else", () => {
     const origin = meshOriginFor("ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567");
