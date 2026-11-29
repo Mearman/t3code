@@ -5,7 +5,13 @@ import * as NodeModule from "node:module";
 import { describe, expect, it } from "@effect/vitest";
 
 // The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, so nothing it imports, however indirectly, may use them. Its own modules also draw no randomness: every random byte comes from the function the platform passes in. Modules further down the graph hold the responder too, which still draws its own. Comments and string contents are stripped first, so prose and protocol names may mention what the code must not use.
-const ENTRY_MODULES = ["initiator.ts", "channelWebSocket.ts", "transport.ts", "crypto.ts"];
+const ENTRY_MODULES = [
+  "initiator.ts",
+  "channelWebSocket.ts",
+  "transport.ts",
+  "crypto.ts",
+  "streamRoom.ts",
+];
 const BUILTINS = new Set(NodeModule.builtinModules);
 const SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"']+)["']/gu;
 const PLATFORM: ReadonlyArray<readonly [string, RegExp]> = [

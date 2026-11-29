@@ -3,6 +3,7 @@ import { createMeshKeepalive } from "./keepalive.ts";
 import type { MeshStaticKeyCertificate } from "./identity.ts";
 import {
   createMeshMux,
+  MESH_MAX_STREAMS,
   type MeshMuxEvent,
   type MeshResetCode,
   type MeshStreamKind,
@@ -214,6 +215,14 @@ export interface MeshChannel {
   readonly closed: boolean;
   /** Streams open in either direction. */
   readonly streams: number;
+  /** Open, with as many streams as the cap both ends share, so `open` would meet the peer's refusal. */
+  readonly full: boolean;
+  /**
+   * Resolves when one of this channel's streams goes (all of them do when it closes), when `wakeStreamWaiters` runs, or when `signal` aborts. Others woken with the caller may take the room first, so the caller checks `full` again and opens in the same turn.
+   */
+  whenStreamFreed(signal?: AbortSignal): Promise<void>;
+  /** Wakes every `whenStreamFreed` waiter, as a caller does when the channel stops taking streams, so they move on instead of waiting here. */
+  wakeStreamWaiters(): void;
 }
 
 /**
@@ -277,12 +286,23 @@ export function createMeshChannel(options: {
       writingKeepalive = false;
     }
   };
+  // Whatever waits for room, woken each time a stream's handlers go, so the count `full` reads has dropped.
+  let roomWaiters: Array<() => void> = [];
+  const wakeStreamWaiters = () => {
+    const waiters = roomWaiters;
+    roomWaiters = [];
+    for (const resume of waiters) resume();
+  };
+  const forgetStream = (streamId: number) => {
+    if (handlers.delete(streamId)) wakeStreamWaiters();
+  };
   const close = (violation: unknown) => {
     if (closed) return;
     closed = true;
     const open = [...handlers.values()];
     handlers.clear();
     for (const stream of open) stream.reset("internal");
+    wakeStreamWaiters();
     options.onClose(violation);
   };
   const dispatch = (record: Uint8Array): MeshRecordKind => {
@@ -347,7 +367,7 @@ export function createMeshChannel(options: {
       case "end":
         return stream.end();
       case "reset":
-        handlers.delete(event.streamId);
+        forgetStream(event.streamId);
         return stream.reset(event.code);
       case "credit":
         return stream.credit();
@@ -357,6 +377,15 @@ export function createMeshChannel(options: {
     get closed() {
       return closed;
     },
+    get full() {
+      return !closed && handlers.size >= MESH_MAX_STREAMS;
+    },
+    whenStreamFreed: (signal) =>
+      new Promise<void>((resume) => {
+        roomWaiters.push(resume);
+        signal?.addEventListener("abort", () => resume(), { once: true });
+      }),
+    wakeStreamWaiters,
     get streams() {
       return handlers.size;
     },
@@ -398,7 +427,7 @@ export function createMeshChannel(options: {
     send: (streamId, data) => mux.send(streamId, data),
     end: (streamId) => mux.end(streamId),
     reset(streamId, code) {
-      handlers.delete(streamId);
+      forgetStream(streamId);
       if (!closed) mux.reset(streamId, code);
     },
     consume: (streamId, bytes) => mux.consume(streamId, bytes),

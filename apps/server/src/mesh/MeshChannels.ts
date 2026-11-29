@@ -11,6 +11,7 @@ import {
   printableText,
 } from "@t3tools/contracts";
 import type { MeshChannel } from "@t3tools/shared/mesh/channel";
+import { waitForMeshStream } from "@t3tools/shared/mesh/streamRoom";
 import {
   isMeshInitiatorError,
   type MeshInitiatorFailure,
@@ -35,13 +36,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
-import {
-  meshChannelFull,
-  meshStreamFreed,
-  MeshStreamReset,
-  MeshStreamSocket,
-  wakeMeshStreamWaiters,
-} from "./MeshStreamSocket.ts";
+import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
 
@@ -366,7 +361,7 @@ const makeMeshChannels = (options: {
       void opening.then(({ channel }) => {
         draining.add(channel);
         // Requests waiting for one of its streams go to a fresh channel instead.
-        wakeMeshStreamWaiters(channel);
+        channel.wakeStreamWaiters();
         if (channel.streams === 0) channel.close();
       });
     };
@@ -420,20 +415,20 @@ const makeMeshChannels = (options: {
     outgoing: Request,
     body: Uint8Array | undefined,
   ) => {
-    const { signal } = outgoing;
-    let channel = first;
-    // At the cap both sides share, a request waits for a stream to end rather than fail, so this
-    // side never meets the responder's cap and a refusal it gets always means a drain.
-    while (true) {
-      signal.throwIfAborted();
-      // A channel that drained or closed while the request waited never carried it, so the
-      // request moves to a fresh one.
-      if (channel.closed || draining.has(channel)) channel = (await connect(fingerprint)).channel;
-      if (!meshChannelFull(channel)) break;
-      await meshStreamFreed(channel, signal);
-    }
-    return send(channel, outgoing, body, () => {
-      if (draining.has(channel) && channel.streams === 0) channel.close();
+    let current = first;
+    // A request waits at the shared cap rather than fail, so a refusal here always means a drain; a
+    // channel that drained or closed meanwhile is swapped for a fresh one, and `send` opens its
+    // stream in the turn the room was found.
+    return waitForMeshStream({
+      channel: async () => {
+        if (current.closed || draining.has(current)) current = (await connect(fingerprint)).channel;
+        return current;
+      },
+      open: (channel) =>
+        send(channel, outgoing, body, () => {
+          if (draining.has(channel) && channel.streams === 0) channel.close();
+        }),
+      signal: outgoing.signal,
     });
   };
 
