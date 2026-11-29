@@ -146,6 +146,13 @@ describe("acceptsPrivateNetworkConnection", () => {
     expect(accepts("fd00:1::10", undefined)).toBe(false);
   });
 
+  it("refuses an IPv4 peer in mapped form unless it is private, as a `::` listener sees it", () => {
+    expect(accepts("::ffff:192.168.1.20", "::ffff:203.0.113.7")).toBe(false);
+    expect(accepts("::ffff:192.168.1.20", "::ffff:169.254.1.2")).toBe(false);
+    expect(accepts("::ffff:203.0.113.7", "::ffff:192.168.1.31")).toBe(false);
+    expect(accepts("::ffff:192.168.1.20", "::ffff:192.168.1.31")).toBe(true);
+  });
+
   it("closes connections from or to a public address", () => {
     // A cloud VM's public address is NATed to a private interface address.
     expect(accepts("172.31.4.10", "203.0.113.7")).toBe(false);
@@ -166,13 +173,50 @@ describe("defaultPrivateNetworkHost", () => {
     scopeid: 0,
   });
 
-  it("binds the IPv6 wildcard only where a network has IPv6", () => {
-    expect(defaultPrivateNetworkHost({ en0: [ipv4("192.168.1.10"), v6("fd00:1::10")] })).toBe("::");
-    expect(defaultPrivateNetworkHost({ en0: [ipv4("192.168.1.10")] })).toBe("0.0.0.0");
-    // Loopback's own ::1 is no network.
-    expect(defaultPrivateNetworkHost({ lo: [ipv4("127.0.0.1", true), v6("::1", true)] })).toBe(
-      "0.0.0.0",
-    );
+  it("binds the IPv6 wildcard only where a real interface holds a stable unique-local address", () => {
+    const lan = ipv4("192.168.1.10");
+    const bind = (interfaces: Record<string, NodeOS.NetworkInterfaceInfo[]>) =>
+      defaultPrivateNetworkHost(interfaces, "linux");
+    expect(bind({ en0: [lan, v6("fd00:1::10")] })).toBe("::");
+    expect(bind({ en0: [lan, v6("fc00:1::10")] })).toBe("::");
+    // Link-local only, global only, or both: a `::` listener would take TCP from the internet.
+    expect(bind({ en0: [lan, v6("fe80::1"), v6("2001:db8::10")] })).toBe("0.0.0.0");
+    expect(bind({ en0: [lan], awdl0: [v6("fe80::a")] })).toBe("0.0.0.0");
+    expect(bind({ en0: [lan], docker0: [v6("fe80::42")] })).toBe("0.0.0.0");
+    // A unique-local address that only a tunnel, a container network or loopback holds.
+    expect(bind({ en0: [lan], tun0: [v6("fd00:9::1")] })).toBe("0.0.0.0");
+    expect(bind({ en0: [lan], docker0: [v6("fd00:9::1")] })).toBe("0.0.0.0");
+    expect(bind({ lo: [ipv4("127.0.0.1", true), v6("fd00:9::1", true)] })).toBe("0.0.0.0");
+    // A temporary or deprecated one is not stable.
+    expect(
+      defaultPrivateNetworkHost(
+        { en0: [lan, v6("fd00:1::aaaa")] },
+        "linux",
+        new Set(["fd00:1:0:0:0:0:0:aaaa"]),
+      ),
+    ).toBe("0.0.0.0");
+  });
+
+  it("keeps a service started on `::` at the IPv4 loopback origin", () => {
+    expect(resolveLocalOrigin("::", 3773, true)).toBe("http://127.0.0.1:3773");
+    // An explicit `::` bind is not the service default, and keeps its IPv6 origin.
+    expect(resolveLocalOrigin("::", 3773)).toBe("http://[::1]:3773");
+  });
+
+  it("skips tunnels, container networks and unstable addresses for the connection string", () => {
+    const interfaces = {
+      utun4: [{ ...v6("fd7a:115c:a1e0::1"), mac: "00:00:00:00:00:00" }],
+      docker0: [v6("fd00:9::1")],
+      en0: [v6("fd00:1::aaaa"), v6("fd00:1::10")],
+    };
+    expect(
+      resolveHeadlessConnectionString("::", 3773, {
+        interfaces,
+        platform: "linux",
+        privateNetworkOnly: true,
+        unstableIpv6: new Set(["fd00:1:0:0:0:0:0:aaaa"]),
+      }),
+    ).toBe("http://[fd00:1::10]:3773");
   });
 
   it("gives an IPv6-only private host a unique-local address in its connection string", () => {

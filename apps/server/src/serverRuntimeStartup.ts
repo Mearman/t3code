@@ -348,7 +348,12 @@ const resolveStartupBrowserTarget = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
   const baseTarget =
-    serverConfig.devUrl?.toString() ?? resolveLocalOrigin(serverConfig.host, serverConfig.port);
+    serverConfig.devUrl?.toString() ??
+    resolveLocalOrigin(
+      serverConfig.host,
+      serverConfig.port,
+      serverConfig.privateNetworkOnly === true,
+    );
   return serverConfig.mode === "desktop"
     ? baseTarget
     : yield* serverAuth.issueStartupPairingUrl(baseTarget);
