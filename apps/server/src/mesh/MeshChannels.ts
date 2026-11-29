@@ -542,7 +542,6 @@ const makeMeshChannels = (options: {
     }
   };
 
-
   const establish = async (machine: Machine) => {
     const failures: Array<MeshChannelFailure> = [];
     const current = machine.current;
@@ -604,19 +603,29 @@ const makeMeshChannels = (options: {
     }
     refresh(machine);
     const current = machine.current;
-    // An open channel's route is checked inside it for free, unless its price predates a network
-    // change or the re-pricing interval: then a handshake prices it, as every other route is.
-    const fresh =
-      current !== undefined && !machine.router.needsHandshake(current.key, options.nowMillis());
-    const free = new Set(fresh ? [current.key] : []);
-    const due = machine.router.dueProbes(options.nowMillis(), free);
-    const open =
-      current !== undefined && free.has(current.key) && due.some((r) => r.key === current.key);
+    const nowMs = options.nowMillis();
+    // The open channel's route carries the traffic, so pricing it by a handshake comes first from
+    // the budget, ahead of the other routes: while its price is short of a full window, predates a
+    // network change or is older than the re-pricing interval.
+    const priceOpen =
+      current !== undefined &&
+      machine.router.needsHandshake(current.key, nowMs) &&
+      machine.router.spendProbe(nowMs);
+    // The open channel is also checked inside it for free: only that shows the channel works.
+    const free = new Set(current === undefined ? [] : [current.key]);
+    const due = machine.router.dueProbes(nowMs, free);
+    const open = current === undefined ? undefined : due.find((r) => r.key === current.key);
+    const openRoute = priceOpen
+      ? machine.router.order().find((r) => r.key === current.key)
+      : undefined;
+    const handshaken = [
+      ...(openRoute === undefined ? [] : [openRoute]),
+      ...due.filter((route) => !free.has(route.key)),
+    ];
     // One handshake at a time, so probing a machine holds at most one of its per-source slots; the
-    // open channel is measured alongside, since that takes no slot.
+    // open channel is checked alongside, since that takes no slot.
     const handshakes = (async () => {
-      for (const route of due) {
-        if (free.has(route.key)) continue;
+      for (const route of handshaken) {
         const channel = await measure(machine, route, false).catch(() => undefined);
         if (channel === undefined) continue;
         // Only a channel in use is moved; one the machine closed, at its lifetime or idle limit,
@@ -628,7 +637,10 @@ const makeMeshChannels = (options: {
         else channel.close();
       }
     })();
-    await Promise.all([handshakes, open ? measureOpen(machine, current) : undefined]);
+    await Promise.all([
+      handshakes,
+      current !== undefined && open !== undefined ? measureOpen(machine, current) : undefined,
+    ]);
     closeDead(machine);
   };
 
