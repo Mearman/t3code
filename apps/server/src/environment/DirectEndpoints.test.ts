@@ -21,7 +21,12 @@ import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "./DirectEndpoints.ts";
 import { realInterfaces } from "../mesh/MeshDiscoveryTransport.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
-import { readIsolatedLinuxBridges, resolveBoundEndpoints } from "./DirectEndpoints.ts";
+import {
+  readIsolatedLinuxBridges,
+  readUnstableIpv6,
+  resolveBoundEndpoints,
+} from "./DirectEndpoints.ts";
+import { realInterfaceGroups } from "../startupAccess.ts";
 
 const INTERFACES: ReturnType<typeof NodeOS.networkInterfaces> = {
   lo0: [
@@ -416,6 +421,141 @@ describe("resolveBoundEndpoints over IPv6", () => {
   it("never reports an explicit global or link-local bind", () => {
     for (const host of ["2001:db8::10", "fe80::1"]) {
       expect(resolveBoundEndpoints({ ...wildcard, host, interfaces: WITH_ULA })).toEqual([]);
+    }
+  });
+});
+
+describe("resolveBoundEndpoints tagging and spelling", () => {
+  const raAdvertised = {
+    en0: [
+      ...(INTERFACES.en0 ?? []).filter((entry) => entry.family === "IPv4"),
+      ipv6Entry("fe80::1"),
+      // A Router Advertisement put an address in Tailscale's range on the LAN interface.
+      ipv6Entry("fd7a:115c:a1e0::abcd"),
+    ],
+  };
+
+  it("never tags an address on a non-tunnel interface as tailnet, whatever its range", () => {
+    for (const host of ["::", "0.0.0.0"]) {
+      const endpoints = resolveBoundEndpoints({
+        platform: "linux",
+        host,
+        port: 3773,
+        interfaces: raAdvertised,
+      });
+      expect(endpoints.length).toBeGreaterThan(0);
+      expect(endpoints.every((endpoint) => endpoint.kind === "lan")).toBe(true);
+    }
+    expect(
+      resolveBoundEndpoints({
+        platform: "linux",
+        host: "::",
+        port: 3773,
+        interfaces: raAdvertised,
+        onCloudVm: true,
+      }),
+    ).toEqual([]);
+  });
+
+  it("lists an explicit bind however it is spelt, as the interface spells it", () => {
+    for (const host of [
+      "FD00:1::10",
+      "fd00:1:0::10",
+      "fd00:0001::10",
+      "fd00:1::10%en0",
+      "[fd00:1::10]",
+    ]) {
+      expect(
+        resolveBoundEndpoints({ platform: "linux", host, port: 3773, interfaces: WITH_ULA }),
+      ).toEqual([{ kind: "lan", httpBaseUrl: "http://[fd00:1::10]:3773/" }]);
+    }
+  });
+
+  it("lists nothing for an explicit bind held only by an isolated bridge", () => {
+    const interfaces = { isolated0: [ipv6Entry("fd42:1::1", "00:16:3e:00:00:01")] };
+    const bridges = { isolated: new Set(["isolated0"]), ports: new Set<string>() };
+    expect(
+      resolveBoundEndpoints({
+        platform: "linux",
+        host: "fd42:1::1",
+        port: 3773,
+        interfaces,
+        bridges,
+      }),
+    ).toEqual([]);
+    expect(
+      resolveBoundEndpoints({ platform: "linux", host: "fd42:1::1", port: 3773, interfaces }),
+    ).toEqual([{ kind: "lan", httpBaseUrl: "http://[fd42:1::1]:3773/" }]);
+  });
+
+  it("lists fc00::/8 as well as fd00::/8, treats [::] as a wildcard, and skips internal addresses", () => {
+    const interfaces = {
+      en0: [ipv6Entry("fc00:1::10")],
+      lo1: [{ ...ipv6Entry("fd00:9::1"), internal: true }],
+    };
+    expect(
+      resolveBoundEndpoints({ platform: "linux", host: "[::]", port: 3773, interfaces }),
+    ).toEqual([{ kind: "lan", httpBaseUrl: "http://[fc00:1::10]:3773/" }]);
+  });
+
+  it("lists no temporary or deprecated address when the kernel flags it", () => {
+    const interfaces = {
+      en0: [ipv6Entry("fd00:1::10"), ipv6Entry("fd00:1::aaaa"), ipv6Entry("fd00:1::bbbb")],
+    };
+    expect(
+      resolveBoundEndpoints({
+        platform: "linux",
+        host: "::",
+        port: 3773,
+        interfaces,
+        unstableIpv6: new Set(["fd00:1:0:0:0:0:0:aaaa", "fd00:1:0:0:0:0:0:bbbb"]),
+      }),
+    ).toEqual([{ kind: "lan", httpBaseUrl: "http://[fd00:1::10]:3773/" }]);
+  });
+
+  effectIt.effect("reads the flags from /proc/net/if_inet6", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const file = `${dir}/if_inet6`;
+      yield* fs.writeFileString(
+        file,
+        [
+          "fd000001000000000000000000000010 02 40 00 00 en0",
+          "fd00000100000000000000000000aaaa 02 40 00 01 en0",
+          "fd00000100000000000000000000bbbb 02 40 00 21 en0",
+          "fd00000100000000000000000000cccc 02 40 00 40 en0",
+          "garbage",
+        ].join("\n"),
+      );
+      const unstable = yield* readUnstableIpv6(file);
+      expect([...unstable].toSorted()).toEqual([
+        "fd00:1:0:0:0:0:0:aaaa",
+        "fd00:1:0:0:0:0:0:bbbb",
+        "fd00:1:0:0:0:0:0:cccc",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it("classifies the names of overlay and container networks as virtual on every platform", () => {
+    const names = [
+      "cilium_host",
+      "kube-ipvs0",
+      "weave",
+      "nebula1",
+      "zt5u4abcde",
+      "vxlan.calico",
+      "geneve0",
+      "tunl0",
+      "incusbr0",
+      "lxcbr0",
+      "lxdbr0",
+      "vmnet8",
+      "flannel.1",
+    ];
+    for (const platform of ["linux", "darwin", "win32"] as const) {
+      const interfaces = Object.fromEntries(names.map((name) => [name, [ipv6Entry("fd00:5::1")]]));
+      expect(realInterfaceGroups(interfaces, platform)).toEqual([]);
     }
   });
 });

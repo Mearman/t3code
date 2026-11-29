@@ -22,6 +22,7 @@ import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import { isUniqueLocalIpv6 } from "@t3tools/shared/hostClassification";
 import { readLinuxBridges } from "../environment/DirectEndpoints.ts";
 import {
   isPrivateNetworkAddress,
@@ -150,11 +151,6 @@ const isIpv6LinkLocal = (address: string) => {
   return prefix !== undefined && (prefix & 0xffc0) === 0xfe80;
 };
 
-const isIpv6UniqueLocal = (address: string) => {
-  const prefix = ipv6Prefix(address);
-  return prefix !== undefined && (prefix & 0xfe00) === 0xfc00;
-};
-
 const isLinkLocal = (address: string) => address.startsWith("169.254.");
 
 /** Whether a received zone names the interface: by name, or by index as on Windows. */
@@ -173,7 +169,7 @@ export const acceptsDiscoverySource = (
   const [address = "", zone] = source.split("%");
   if (NodeNet.isIPv6(address)) {
     const linkLocal = isIpv6LinkLocal(address);
-    if (!linkLocal && !isIpv6UniqueLocal(address)) return false;
+    if (!linkLocal && !isUniqueLocalIpv6(address)) return false;
     return interfaces.some(
       (candidate) =>
         NodeNet.isIPv6(candidate.address) &&

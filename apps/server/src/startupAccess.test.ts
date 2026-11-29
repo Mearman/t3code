@@ -18,6 +18,7 @@ import * as ServerConfig from "./config.ts";
 import {
   acceptsPrivateNetworkConnection,
   closeNonPrivateNetworkConnections,
+  defaultPrivateNetworkHost,
   headlessServeOutput,
   loopbackUrlHostForAddress,
   resolveHeadlessConnectionString,
@@ -135,12 +136,61 @@ describe("acceptsPrivateNetworkConnection", () => {
     expect(accepts("100.101.102.103", "100.90.1.2")).toBe(true);
   });
 
+  it("serves IPv6 loopback and unique-local peers, and only those", () => {
+    expect(accepts("::1", "::1")).toBe(true);
+    expect(accepts("fd00:1::10", "fd00:1::31")).toBe(true);
+    expect(accepts("fc00:1::10", "fdaa:2::31")).toBe(true);
+    expect(accepts("fd00:1::10", "2001:db8::7")).toBe(false);
+    expect(accepts("2001:db8::10", "fd00:1::31")).toBe(false);
+    expect(accepts("fe80::1", "fe80::2")).toBe(false);
+    expect(accepts("fd00:1::10", undefined)).toBe(false);
+  });
+
   it("closes connections from or to a public address", () => {
     // A cloud VM's public address is NATed to a private interface address.
     expect(accepts("172.31.4.10", "203.0.113.7")).toBe(false);
     expect(accepts("203.0.113.7", "192.168.1.31")).toBe(false);
     expect(accepts("169.254.10.1", "169.254.10.2")).toBe(false);
     expect(accepts(undefined, "192.168.1.31")).toBe(false);
+  });
+});
+
+describe("defaultPrivateNetworkHost", () => {
+  const v6 = (address: string, internal = false): NodeOS.NetworkInterfaceInfo => ({
+    address,
+    netmask: "ffff:ffff:ffff:ffff::",
+    family: "IPv6",
+    mac: "aa:bb:cc:dd:ee:ff",
+    internal,
+    cidr: `${address}/64`,
+    scopeid: 0,
+  });
+
+  it("binds the IPv6 wildcard only where a network has IPv6", () => {
+    expect(defaultPrivateNetworkHost({ en0: [ipv4("192.168.1.10"), v6("fd00:1::10")] })).toBe("::");
+    expect(defaultPrivateNetworkHost({ en0: [ipv4("192.168.1.10")] })).toBe("0.0.0.0");
+    // Loopback's own ::1 is no network.
+    expect(defaultPrivateNetworkHost({ lo: [ipv4("127.0.0.1", true), v6("::1", true)] })).toBe(
+      "0.0.0.0",
+    );
+  });
+
+  it("gives an IPv6-only private host a unique-local address in its connection string", () => {
+    const interfaces = { en0: [v6("fd00:1::10"), v6("2001:db8::10")] };
+    expect(
+      resolveHeadlessConnectionString("::", 3773, {
+        interfaces,
+        platform: "linux",
+        privateNetworkOnly: true,
+      }),
+    ).toBe("http://[fd00:1::10]:3773");
+    expect(
+      resolveHeadlessConnectionString("::", 3773, {
+        interfaces: { en0: [v6("2001:db8::10")] },
+        platform: "linux",
+        privateNetworkOnly: true,
+      }),
+    ).toBe("http://[::1]:3773");
   });
 });
 
