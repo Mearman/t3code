@@ -2,21 +2,35 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { meshFailureIsBlocking, MeshTransportFailure } from "./failure.ts";
 
-// Every failure value, so a new one fails to compile here until it is placed.
-const BLOCKING: Record<MeshTransportFailure, boolean> = {
-  invalid_request: true,
-  not_pinned: true,
-  identity_changed: true,
-  identity_refused: true,
-  certificate_expired: true,
-  random_failed: true,
-  incompatible: true,
-  unreachable: false,
-  closed: false,
-};
+// What each failure means for the user, from the mesh failure states of the connection model: a blocked state needs something other than time (pairing again, a clock, a setting, an update, a fixed platform); a transient one is retried by the supervisor.
+const BLOCKED_STATES: ReadonlyArray<MeshTransportFailure> = [
+  "identity_refused",
+  "identity_changed",
+  "certificate_expired",
+  "incompatible",
+  "unsupported_socket",
+  "not_pinned",
+  "invalid_request",
+  "random_failed",
+];
+const TRANSIENT_STATES: ReadonlyArray<MeshTransportFailure> = [
+  "unreachable",
+  "closed",
+  "queue_full",
+];
 
 describe("meshFailureIsBlocking", () => {
-  it.each(MeshTransportFailure.literals)("classes %s", (failure) => {
-    expect(meshFailureIsBlocking(failure)).toBe(BLOCKING[failure]);
+  it("places every failure in exactly one of the two lists", () => {
+    expect([...BLOCKED_STATES, ...TRANSIENT_STATES].toSorted()).toEqual(
+      [...MeshTransportFailure.literals].toSorted(),
+    );
+  });
+
+  it.each(BLOCKED_STATES)("blocks on %s", (failure) => {
+    expect(meshFailureIsBlocking(failure)).toBe(true);
+  });
+
+  it.each(TRANSIENT_STATES)("retries %s", (failure) => {
+    expect(meshFailureIsBlocking(failure)).toBe(false);
   });
 });

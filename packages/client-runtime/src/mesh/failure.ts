@@ -13,12 +13,16 @@ export const MeshTransportFailure = Schema.Literals([
   "certificate_expired",
   /** The platform's random source threw or gave the wrong length. */
   "random_failed",
+  /** The platform's WebSocket cannot carry binary messages as `ArrayBuffer`s, so no channel can run over it. */
+  "unsupported_socket",
   /** The machine answered with a protocol fault: a responder close code, or a response that breaks HTTP or WebSocket framing. */
   "incompatible",
   /** No route opened a channel: refused, dark or timed out before the handshake finished. */
   "unreachable",
   /** The channel or its stream ended before the request finished. */
   "closed",
+  /** More requests wait for a stream on the identity's channel than the transport holds. Nothing was sent. */
+  "queue_full",
 ]);
 export type MeshTransportFailure = typeof MeshTransportFailure.Type;
 
@@ -45,10 +49,12 @@ export function meshFailureIsBlocking(failure: MeshTransportFailure): boolean {
     case "identity_refused":
     case "certificate_expired":
     case "random_failed":
+    case "unsupported_socket":
     case "incompatible":
       return true;
     case "unreachable":
     case "closed":
+    case "queue_full":
       return false;
   }
 }
