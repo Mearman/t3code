@@ -131,16 +131,17 @@ export const makeChannelAdmissions = (limits: Pick<PoolLimits, "maxOpen" | "maxP
   };
 };
 
-// Sources tracked at once; a full bucket is forgotten first, and past this a new source waits.
-const MAX_RATED_SOURCES = 4096;
+/** Sources whose rate is tracked at once; past this the source used least recently is forgotten. */
+export const MAX_RATED_SOURCES = 4096;
 
 /**
- * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill.
+ * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. The table never refuses a newcomer: when it is full, the source used least recently is forgotten and starts again with a burst, so a sender with more sources than the table holds gets a burst per source, as any sender with many sources gets slots (#82).
  */
 export const makeAdmissionRate = (
   limits: { readonly admissionBurst: number; readonly admissionRefill: Duration.Duration },
   now: () => number,
 ) => {
+  // In order of last use: every take moves its source to the end, so the first is the one to forget.
   const buckets = new Map<string, { tokens: number; at: number }>();
   const refillMillis = Duration.toMillis(limits.admissionRefill);
   const tokensAt = (bucket: { tokens: number; at: number }, t: number) =>
@@ -149,20 +150,16 @@ export const makeAdmissionRate = (
     take(address: string) {
       const source = sourceOf(address);
       const t = now();
-      if (!buckets.has(source) && buckets.size >= MAX_RATED_SOURCES) {
-        for (const [key, bucket] of buckets) {
-          if (tokensAt(bucket, t) >= limits.admissionBurst) buckets.delete(key);
-        }
-        if (buckets.size >= MAX_RATED_SOURCES) return false;
-      }
       const bucket = buckets.get(source);
-      const tokens = bucket === undefined ? limits.admissionBurst : tokensAt(bucket, t);
-      if (tokens < 1) {
-        buckets.set(source, { tokens, at: t });
-        return false;
+      buckets.delete(source);
+      if (bucket === undefined && buckets.size >= MAX_RATED_SOURCES) {
+        const leastRecent = buckets.keys().next();
+        if (leastRecent.done !== true) buckets.delete(leastRecent.value);
       }
-      buckets.set(source, { tokens: tokens - 1, at: t });
-      return true;
+      const tokens = bucket === undefined ? limits.admissionBurst : tokensAt(bucket, t);
+      const admitted = tokens >= 1;
+      buckets.set(source, { tokens: admitted ? tokens - 1 : tokens, at: t });
+      return admitted;
     },
   };
 };

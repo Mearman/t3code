@@ -1,7 +1,7 @@
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 
-import { makeAdmissionRate } from "./MeshChannelRoute.ts";
+import { makeAdmissionRate, MAX_RATED_SOURCES } from "./MeshChannelRoute.ts";
 
 const limits = { admissionBurst: 3, admissionRefill: Duration.seconds(2) };
 
@@ -46,5 +46,38 @@ describe("makeAdmissionRate", () => {
     const hosts = Array.from({ length: 10 }, (_, index) => `2001:db8:1:2::${index + 1}`);
     expect(hosts.filter((host) => rate.take(host)).length).toBe(limits.admissionBurst);
     expect(rate.take("2001:db8:1:3::1")).toBe(true);
+  });
+});
+
+describe("a full table of sources", () => {
+  const drainedTable = () => {
+    let t = 0;
+    const rate = makeAdmissionRate({ admissionBurst: 1, admissionRefill: Duration.seconds(2) }, () => t);
+    const sources = Array.from(
+      { length: MAX_RATED_SOURCES },
+      (_, index) => `10.${index >> 16}.${(index >> 8) & 255}.${index & 255}`,
+    );
+    for (const source of sources) {
+      expect(rate.take(source)).toBe(true);
+      t += 0.1;
+    }
+    return { rate, sources };
+  };
+
+  it("still admits a newcomer, forgetting the source used least recently", () => {
+    const { rate, sources } = drainedTable();
+    expect(rate.take("192.0.2.1")).toBe(true);
+    // The first source was forgotten, so it starts again with a burst; the rest are still drained.
+    expect(rate.take(sources[0] ?? "")).toBe(true);
+    expect(rate.take(sources[2] ?? "")).toBe(false);
+  });
+
+  it("keeps a source that was just refused, since refusing it used it", () => {
+    const { rate, sources } = drainedTable();
+    expect(rate.take(sources[0] ?? "")).toBe(false);
+    expect(rate.take("192.0.2.1")).toBe(true);
+    expect(rate.take(sources[0] ?? "")).toBe(false);
+    // The source used least recently went in its place.
+    expect(rate.take(sources[1] ?? "")).toBe(true);
   });
 });
