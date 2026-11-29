@@ -175,34 +175,46 @@ its session there.
 [`routes.ts`](../../packages/shared/src/mesh/routes.ts) ranks the ways known to reach one identity,
 with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChannels.ts) dials them.
 
-- **Candidates.** The addresses the machine announces, the addresses its link keeps, and the
-  addresses that last completed a handshake here. An https origin, a loopback tunnel and a tailnet
-  address are each only an address. The open channel is the active route: requests reuse it and cost
-  nothing to measure.
-- **Measured by the handshake.** A route is measured by opening the channel over it, certificate
-  check and Noise handshake included, then closing it. A ping or an open port says nothing about
-  whether the pinned identity answers there; a completed handshake says exactly that. A machine that
-  answers busy is reached, so its route is not counted down. The round trip is smoothed as TCP's is,
-  and each kind of route can add a standing cost, which is how a relay route
-  ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
+- **Candidates.** The addresses the machine announces, the addresses its link keeps, the addresses
+  that last completed a handshake here, and the address of the open channel, however it was learnt.
+  An https origin, a loopback tunnel and a tailnet address are each only an address.
+- **Measured by reaching the identity.** A route is measured by opening the channel over it,
+  certificate check and Noise handshake included, then closing it. A ping or an open port says
+  nothing about whether the pinned identity answers there; a completed handshake says exactly that.
+  The route under the open channel is measured instead by one small request inside that channel,
+  which takes no handshake and no slot at the machine, and which a route gone dark under an open
+  connection fails. The round trip is smoothed as TCP's is, and each kind of route can add a
+  standing cost, which is how a relay route ([#67](https://github.com/Mearman/t3code/issues/67))
+  joins as another kind.
+- **Busy answers.** A machine that answers that it is full was reached, but anything that holds the
+  address can answer that, so only a few busy answers in a row count as reaching it; after that each
+  counts as a failure.
 - **No flapping.** A working route replaces the active one only when it is clearly cheaper, by a
   ratio and by an absolute margin, and not soon after the last switch. A channel replaced by a
   cheaper route carries its requests to the end before it closes.
-- **A dead route.** Consecutive failed handshakes mark a route down. The best other working route
+- **A dead route.** Consecutive failed measurements mark a route down. The best other working route
   takes new requests at once, and a channel over the down route is closed, so requests stuck on it
-  fail rather than hang.
+  fail rather than hang. A down route is measured or dialled again only after a longer wait.
 - **Channels end.** The machine closes every channel at its lifetime or idle limit. Measuring never
-  reopens one, so an idle machine is not kept open; the next request opens a new channel at the best
-  route.
+  opens a channel to keep; the next request opens one at the best route.
 - **Network changes.** When discovery sees the interfaces change, each in-use machine is measured
-  again at once, the switch delay is lifted, and one failed handshake marks a route down. With
+  again at once, the switch delay is lifted, and one failed measurement marks a route down. With
   discovery off, a dead route is found by the periodic measurement, later.
-- **Cost.** Only machines with an open channel or recent use are measured, one handshake at a time,
-  so measuring holds at most one of the machine's per-source slots. Each machine's handshakes come
-  from a small budget that refills slowly, over a capped number of routes.
-- **Known limits.** The channel has no keepalive frame, so a request already riding a route that
-  went dark waits until measurement finds it down. Addresses that completed a handshake are kept in
-  memory only. Only the server routes so far; browsers and the mobile app cannot open the channel.
+- **Cost.** A machine is measured only for a while after a request last used it. Measuring an open
+  channel is traffic that keeps it from the machine's idle close, so a channel nobody uses stays
+  open for at most that while plus the idle limit, then closes. Handshakes run one at a time, so
+  measuring holds at most one of the machine's per-source slots, and come from a small budget that
+  refills slowly, spent on the least recently measured route first so every route takes its turn.
+  Requests that find no open channel dial from a budget of their own: one dial per known route at
+  once, then one more each refill. Routing state is kept for a bounded number of machines; the least
+  recently used one with no open channel makes room, and unlinking a machine drops its state.
+- **Clock.** Routes are scheduled on a monotonic clock, so a wall clock step neither stalls
+  measuring nor blocks a switch.
+- **Known limits.** The channel has no keepalive record
+  ([#84](https://github.com/Mearman/t3code/issues/84)), so a request already riding a route that
+  went dark waits until its channel's measurement times out twice. Addresses that completed a
+  handshake are kept in memory only. Only the server routes so far; browsers and the mobile app
+  cannot open the channel ([#79](https://github.com/Mearman/t3code/issues/79)).
 
 ### The channel
 
