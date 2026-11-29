@@ -142,7 +142,14 @@ type UnregisterAction =
   | { readonly _tag: "Wait"; readonly done: Deferred.Deferred<void> }
   | { readonly _tag: "Close"; readonly entry: ActiveRegisteredInstance };
 
-export const layer = Layer.effect(
+/** The worker that recovers backends a previous desktop left, where the platform has one. */
+export class DesktopBackendRecoveryWorker extends Context.Service<
+  DesktopBackendRecoveryWorker,
+  Effect.Success<typeof makeRecovery>
+>()("@t3tools/desktop/backend/DesktopBackendPool/DesktopBackendRecoveryWorker") {}
+
+/** The pool, using whatever recovery worker the context provides. */
+export const layerWithRecoveryWorker = Layer.effect(
   DesktopBackendPool,
   Effect.gen(function* () {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -154,7 +161,7 @@ export const layer = Layer.effect(
     const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
     const { primaryBackendStartup, databaseMigrationProgress, mainShowsPrimaryUnavailable } =
       yield* DesktopState.DesktopState;
-    const recovery = yield* makeRecovery;
+    const recovery = yield* DesktopBackendRecoveryWorker;
     // Parent instance scopes to the pool so shutdown runs stop finalizers before the OS kills backends.
     const layerScope = yield* Scope.Scope;
     const factoryContext = yield* Effect.context<BackendInstanceFactoryRequirements>();
@@ -509,3 +516,7 @@ export const layerTest = (
       });
     }),
   );
+
+export const layer = layerWithRecoveryWorker.pipe(
+  Layer.provide(Layer.effect(DesktopBackendRecoveryWorker, makeRecovery)),
+);
