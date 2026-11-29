@@ -83,6 +83,36 @@ export const MESH_IDENTITY_PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
 export const MESH_CHANNEL_ROUTE = "/.well-known/t3/mesh-channel";
 export const MESH_CHANNEL_PROTOCOL = "t3-mesh";
 
+/**
+ * Where a linked machine asks this one for a channel to an identity: an HTTP upgrade to
+ * `MESH_RELAY_PROTOCOL` naming the target's fingerprint. This machine relays only to identities
+ * it pinned itself, and answers in its own name when it is the target.
+ */
+export const MESH_RELAY_ROUTE = "/.well-known/t3/mesh-relay";
+export const MESH_RELAY_PROTOCOL = "t3-mesh-relay";
+export const MESH_RELAY_TARGET_HEADER = "t3-mesh-relay-target";
+/** Relays the request has already passed through; absent from the machine that started it. */
+export const MESH_RELAY_HOPS_HEADER = "t3-mesh-relay-hops";
+/**
+ * On an onward request, who the relay is asking for: an opaque name for the caller's session at
+ * the relay, so the target counts each caller behind one relay apart.
+ */
+export const MESH_RELAY_CALLER_HEADER = "t3-mesh-relay-caller";
+/** Why a relay request was refused, on the refusal. */
+export const MESH_RELAY_REFUSED_HEADER = "t3-mesh-relay-refused";
+export const MeshRelayRefusal = Schema.Literals([
+  "relay_off",
+  "not_linked",
+  "unknown_target",
+  "nested",
+  "hop_limit",
+  "limit",
+  "unreachable",
+  "private_network_only",
+  "outside_channel",
+]);
+export type MeshRelayRefusal = typeof MeshRelayRefusal.Type;
+
 /** The longest origin a proof request may name, so the whole request is a few hundred bytes. */
 export const MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH = 256;
 

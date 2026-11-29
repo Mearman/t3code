@@ -1577,6 +1577,12 @@ export const ServerSettings = Schema.Struct({
    * it hears. Needs linked environments too; off, nothing is sent or listened for.
    */
   meshDiscoveryEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Beta: relayed connections. Carry encrypted channels between linked machines that cannot reach
+   * each other, to identities pinned here, seeing only ciphertext and sizes; on a private-network
+   * listener, also accept channels relayed to this machine. Needs linked environments.
+   */
+  meshRelayEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: durable workflows from the workflows folder of the T3 home. Off runs none of them. */
   workflowsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Skipped top-level runs kept per workflow; older ones are deleted. */
@@ -2022,6 +2028,7 @@ export const ServerSettingsPatch = Schema.Struct({
   guestSharingEnabled: Schema.optionalKey(Schema.Boolean),
   linkedEnvironmentsEnabled: Schema.optionalKey(Schema.Boolean),
   meshDiscoveryEnabled: Schema.optionalKey(Schema.Boolean),
+  meshRelayEnabled: Schema.optionalKey(Schema.Boolean),
   workflowsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowSkippedRunsKept: Schema.optionalKey(WorkflowSkippedRunsKept),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),

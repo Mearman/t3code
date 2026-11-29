@@ -2,7 +2,11 @@
 import * as NodeStream from "node:stream";
 import * as NodeTimers from "node:timers";
 
-import type { MeshChannel, MeshChannelStreamHandlers } from "@t3tools/shared/mesh/channel";
+import {
+  MESH_MAX_STREAMS,
+  type MeshChannel,
+  type MeshChannelStreamHandlers,
+} from "@t3tools/shared/mesh/channel";
 import * as Schema from "effect/Schema";
 
 /**
@@ -24,6 +28,29 @@ export interface MeshStreamAddresses {
   readonly localAddress?: string | undefined;
   readonly localPort?: number | undefined;
 }
+
+// Whatever waits for a stream of a full channel, woken each time one of its sockets goes.
+const roomWaiters = new WeakMap<MeshChannel, Array<() => void>>();
+
+const wakeRoom = (channel: MeshChannel) => {
+  const waiters = roomWaiters.get(channel) ?? [];
+  roomWaiters.delete(channel);
+  for (const resume of waiters) resume();
+};
+
+/** Whether `channel` is open with as many streams as the cap both ends share. */
+export const meshChannelFull = (channel: MeshChannel) =>
+  !channel.closed && channel.streams >= MESH_MAX_STREAMS;
+
+/**
+ * Resolves when a socket on `channel` next goes, freeing its stream, as all of them do when the
+ * channel closes. A caller checks `meshChannelFull` again and opens in the same turn, since others
+ * woken with it may take the room first.
+ */
+export const meshStreamFreed = (channel: MeshChannel) =>
+  new Promise<void>((resume) => {
+    roomWaiters.set(channel, [...(roomWaiters.get(channel) ?? []), resume]);
+  });
 
 /**
  * One channel stream as a Node socket. Writes wait for the stream's credit, and bytes are reported
@@ -136,6 +163,8 @@ export class MeshStreamSocket extends NodeStream.Duplex {
     if (this.#idleTimer !== undefined) NodeTimers.clearTimeout(this.#idleTimer);
     // A stream both sides ended is already gone, and resetting it sends nothing.
     this.#channel.reset(this.#streamId, "cancel");
+    // The stream is gone by now, so whatever waits for room sees it free.
+    wakeRoom(this.#channel);
     done(error);
   }
 

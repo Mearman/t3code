@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import {
   createMeshChannel,
+  type MeshChannelStreamHandlers,
   createMeshRecordReader,
   decodeMeshFeatures,
   MESH_FEATURE_KEEPALIVE,
@@ -66,9 +67,29 @@ export interface MeshInitiatorOptions {
   readonly onMissed: () => void;
   /** Runs once when an established channel closes, with the violation that closed it, or nothing. */
   readonly onClose: (channel: MeshChannel, violation: unknown) => void;
+  /**
+   * For a channel kept for the responder to open streams in: each HTTP stream it opens, which is
+   * refused when this returns nothing. Absent, every stream the responder opens is refused.
+   */
+  readonly accept?: (
+    streamId: number,
+    channel: MeshChannel,
+  ) => MeshChannelStreamHandlers | undefined;
+  /**
+   * A statement naming this side, sent once the channel is open as the head of a `control` stream,
+   * bound to the channel by its handshake hash. `answered` hears whether the responder took it:
+   * the one taken byte then END, or else a reset (which also comes when a taken channel closes).
+   */
+  readonly hello?: {
+    readonly statement: (handshakeHash: Uint8Array) => Uint8Array;
+    readonly answered: (taken: boolean) => void;
+  };
 }
 
-// Each hook runs in its own microtask, so one that throws can neither be read as the responder's violation nor stop the channel's own bookkeeping. Its error is the caller's and is thrown from that microtask, as a throwing event listener's is: in Node, an uncaught exception that ends the process unless the caller handles `uncaughtException`.
+/** What a responder that takes a kept channel answers on the hello's stream. */
+const TAKEN = 1;
+
+// Each hook runs in its own microtask, so one that throws can neither be read as the responder's violation nor stop the channel's own bookkeeping; its error surfaces as the caller's, as a throwing event listener's does.
 const callHook = (hook: () => void) => queueMicrotask(hook);
 
 const isMeshProtocolError = Schema.is(MeshProtocolError);
@@ -114,7 +135,7 @@ type Phase =
   | { readonly step: "done" };
 
 /**
- * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, and `drain` and `ticket` notices reach the caller. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport: until the channel is handed over, anything on this side that throws (a primitive, the timer, the transport, an unusable pinned key or clock reading) is `internal`. Hooks run in their own microtasks, so a hook that throws is the caller's error and never the responder's violation; that error, like one a caller's transport throws after the hand-over, is thrown from its microtask, which in Node is an uncaught exception that ends the process unless the caller handles `uncaughtException`.
+ * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, except the HTTP streams `accept` takes on a channel kept for them, and `drain` and `ticket` notices reach the caller; a `hello` goes out once the channel is open. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport: until the channel is handed over, anything on this side that throws (a primitive, the timer, the transport, an unusable pinned key or clock reading) is `internal`. Hooks run in their own microtasks, so a hook that throws is the caller's error and never the responder's violation; that error, like one a caller's transport throws after the hand-over, is thrown from its microtask, which in Node is an uncaught exception that ends the process unless the caller handles `uncaughtException`.
  */
 export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshChannel> {
   const { transport } = options;
@@ -252,7 +273,7 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         features,
         write,
         onMissed: () => callHook(options.onMissed),
-        accept: (_streamId, kind, head) => {
+        accept: (streamId, kind, head) => {
           if (kind === "control") {
             const notice = decoder.decode(head);
             if (notice === "drain") callHook(options.onDrain);
@@ -260,8 +281,10 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
               const ticket = notice.slice(TICKET_NOTICE.length);
               callHook(() => options.onTicket(ticket));
             }
+            return undefined;
           }
-          return undefined;
+          // Only a channel kept for it takes the responder's own HTTP streams.
+          return kind === "http" ? options.accept?.(streamId, channel) : undefined;
         },
         onClose: (violation) => {
           stopKeepalive?.();
@@ -271,6 +294,26 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         },
       });
       phase = { step: "open", channel };
+      const { hello } = options;
+      if (hello !== undefined) {
+        // Taken only by the one taken byte, alone in the stream's only data frame.
+        const frames: Array<Uint8Array> = [];
+        channel.end(
+          channel.open("control", hello.statement(established.transport.handshakeHash), {
+            data: (bytes) => {
+              frames.push(bytes);
+            },
+            end: () =>
+              callHook(() =>
+                hello.answered(
+                  frames.length === 1 && frames[0]?.length === 1 && frames[0][0] === TAKEN,
+                ),
+              ),
+            reset: () => callHook(() => hello.answered(false)),
+            credit: () => {},
+          }),
+        );
+      }
       // A responder that did not offer keepalives would close the channel on a PING.
       if ((features & MESH_FEATURE_KEEPALIVE) !== 0) {
         stopKeepalive = options.every(MESH_KEEPALIVE_INTERVAL_MS, () => channel.keepaliveTick());

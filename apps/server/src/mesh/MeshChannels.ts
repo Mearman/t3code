@@ -10,10 +10,11 @@ import {
   PeerLinkError,
   printableText,
 } from "@t3tools/contracts";
-import { MESH_MAX_STREAMS, type MeshChannel } from "@t3tools/shared/mesh/channel";
+import type { MeshChannel, MeshChannelStreamHandlers } from "@t3tools/shared/mesh/channel";
 import {
   isMeshInitiatorError,
   type MeshInitiatorFailure,
+  type MeshInitiatorOptions,
   openMeshInitiator,
 } from "@t3tools/shared/mesh/initiator";
 import {
@@ -35,7 +36,13 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
-import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
+import {
+  type MeshStreamAddresses,
+  meshChannelFull,
+  meshStreamFreed,
+  MeshStreamReset,
+  MeshStreamSocket,
+} from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
 
@@ -52,6 +59,22 @@ export interface MeshRouteEntry {
   readonly identityKey: string;
   readonly urls: ReadonlyArray<string>;
 }
+
+/**
+ * Opens a channel to `fingerprint` other than at its own addresses, as through a relay; `heard` is
+ * its announcement, if any. It keeps alive on `clock.every`, bounds its handshake on `clock.after`
+ * and reports a silent route to `clock.onMissed`. Fails with `MeshChannelError`.
+ */
+export type MeshRelayDialer = (
+  fingerprint: string,
+  heard: MeshRoute | undefined,
+  onClosed: (channel: MeshChannel) => void,
+  clock: {
+    readonly every: (ms: number, tick: () => void) => () => void;
+    readonly after: (ms: number, run: () => void) => () => void;
+    readonly onMissed: (failure: MeshRouteFailure) => void;
+  },
+) => Promise<MeshChannel>;
 
 const MeshChannelFailure = Schema.Literals([
   "no_route",
@@ -87,8 +110,26 @@ const FAILURE_ORDER: ReadonlyArray<MeshChannelFailure> = [
   "no_route",
 ];
 
+const mostSpecific = (failures: ReadonlyArray<MeshChannelFailure>) =>
+  FAILURE_ORDER.find((failure) => failures.includes(failure)) ?? "no_route";
+
+const failureOf = (error: unknown): MeshChannelFailure =>
+  isMeshChannelError(error) ? error.failure : "unreachable";
+
 const MESH_DIAL_TIMEOUT = Duration.seconds(10);
+const normalisedKey = (fingerprint: string) => fingerprint.replace(/[\s-]/gu, "").toUpperCase();
 const EMPTY = new Uint8Array(0);
+
+/** A channel this machine keeps open for the far end to open streams in; see `MeshChannelPaths`. */
+export interface MeshStandingOptions {
+  /** Each HTTP stream the far end opens, with the ends of the connection the channel runs on. */
+  readonly accept?: (
+    streamId: number,
+    channel: MeshChannel,
+    addresses: MeshStreamAddresses,
+  ) => MeshChannelStreamHandlers | undefined;
+  readonly hello?: MeshInitiatorOptions["hello"];
+}
 
 interface LiveChannel {
   readonly channel: MeshChannel;
@@ -108,6 +149,8 @@ interface DialHooks {
   readonly every: (ms: number, tick: () => void) => () => void;
   /** Runs `run` once after `ms` unless the returned cancel runs first. */
   readonly after: (ms: number, run: () => void) => () => void;
+  /** Set for a channel this machine keeps for the far end to open streams in. */
+  readonly standing?: MeshStandingOptions;
 }
 
 /**
@@ -190,6 +233,19 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
         onTicket: hooks.onTicket,
         onMissed: () => hooks.onMissed(url),
         onClose: (channel) => hooks.onClosed(channel),
+        ...(hooks.standing?.hello === undefined ? {} : { hello: hooks.standing.hello }),
+        ...(hooks.standing?.accept === undefined
+          ? {}
+          : {
+              // A stream the far end opens reports this connection's ends as its own.
+              accept: (streamId: number, channel: MeshChannel) =>
+                hooks.standing?.accept?.(streamId, channel, {
+                  remoteAddress: socket.remoteAddress,
+                  remotePort: socket.remotePort,
+                  localAddress: socket.localAddress,
+                  localPort: socket.localPort,
+                }),
+            }),
       }).then(
         (channel) => {
           settled = true;
@@ -287,6 +343,8 @@ const makeMeshChannels = (options: {
   /** Runs `run` once after `ms` on the layer's clock unless the returned cancel runs first. */
   readonly after: (ms: number, run: () => void) => () => void;
   readonly onRouteFailed: (failure: MeshRouteFailure) => void;
+  /** Tried when the identity has no address heard here, or none of them opened. */
+  readonly relay: () => MeshRelayDialer | undefined;
 }) => {
   const open = new Map<string, Promise<LiveChannel>>();
   const live = new Set<MeshChannel>();
@@ -310,6 +368,9 @@ const makeMeshChannels = (options: {
 
   // The latest resumption ticket each identity's responder handed out, used once.
   const tickets = new Map<string, string>();
+  // Channels pinned machines keep here, proved by their hello: a route when they cannot be dialled.
+  const inbound = new Map<string, MeshChannel>();
+  const relayedChannels = new WeakSet<MeshChannel>();
 
   const establish = async (
     route: MeshRoute,
@@ -339,16 +400,32 @@ const makeMeshChannels = (options: {
         failures.push(isMeshChannelError(error) ? error.failure : "unreachable");
       }
     }
-    const worst = FAILURE_ORDER.find((failure) => failures.includes(failure)) ?? "no_route";
-    throw channelError(worst);
+    throw channelError(mostSpecific(failures));
   };
 
-  const connect = (fingerprint: string): Promise<LiveChannel> => {
-    const key = fingerprint.replace(/[\s-]/gu, "").toUpperCase();
+  /**
+   * The channel to the identity of `fingerprint`, opening one if need be. With `allowRelay` false
+   * only a direct or kept channel will do, as for a relay's own onward hop.
+   */
+  const connect = (fingerprint: string, allowRelay = true): Promise<LiveChannel> => {
+    const key = normalisedKey(fingerprint);
+    // A channel the machine keeps here is a direct route, so it wins over any channel in the cache,
+    // which may have come through a relay.
+    const kept = inbound.get(key);
+    if (kept !== undefined && !kept.closed) return Promise.resolve({ channel: kept });
     const current = open.get(key);
-    if (current !== undefined) return current;
+    if (current !== undefined) {
+      return allowRelay
+        ? current
+        : current.then((live) =>
+            relayedChannels.has(live.channel) ? Promise.reject(channelError("no_route")) : live,
+          );
+    }
     const route = resolveRoute(key);
-    if (route === undefined) return Promise.reject(channelError("no_route"));
+    const relay = allowRelay ? options.relay() : undefined;
+    if (route === undefined && relay === undefined) {
+      return Promise.reject(channelError("no_route"));
+    }
     // A closed, failed or draining channel leaves the cache, so the next request opens a fresh one;
     // a draining one serves the streams already on it, and this side closes it once it is empty.
     const uncache = () => {
@@ -365,7 +442,25 @@ const makeMeshChannels = (options: {
       if (closed !== undefined) live.delete(closed);
       uncache();
     };
-    const opening = establish(route, key, { onClosed: forget, onDrain: drain });
+    const relayed = (): Promise<LiveChannel> =>
+      relay === undefined
+        ? Promise.reject(channelError("no_route"))
+        : relay(key, route, forget, {
+            every: options.every,
+            after: options.after,
+            onMissed: options.onRouteFailed,
+          }).then((channel) => {
+            relayedChannels.add(channel);
+            return { channel };
+          });
+    const opening =
+      route === undefined
+        ? relayed()
+        : establish(route, key, { onClosed: forget, onDrain: drain }).catch((direct: unknown) =>
+            relayed().catch((relayError: unknown) => {
+              throw channelError(mostSpecific([failureOf(direct), failureOf(relayError)]));
+            }),
+          );
     open.set(key, opening);
     opening.then(
       ({ channel }) => {
@@ -405,25 +500,12 @@ const makeMeshChannels = (options: {
 
   // Channels told to drain: each is closed by this side once its last stream ends.
   const draining = new WeakSet<MeshChannel>();
-  // Requests waiting for one of a full channel's streams to end.
-  const waiting = new WeakMap<MeshChannel, Array<() => void>>();
-  const wake = (channel: MeshChannel) => {
-    const waiters = waiting.get(channel) ?? [];
-    waiting.delete(channel);
-    for (const resume of waiters) resume();
-  };
   const sendOn = async (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) => {
     // At the cap both sides share, a request waits for a stream to end rather than fail, so this
-    // side never meets the responder's cap and a refusal it gets always means a drain.
-    while (!channel.closed && channel.streams >= MESH_MAX_STREAMS) {
-      await new Promise<void>((resume) => {
-        waiting.set(channel, [...(waiting.get(channel) ?? []), resume]);
-      });
-    }
-    // A request waits only while every stream is taken, and each of those wakes it as it closes,
-    // the channel closing included.
+    // side never meets the responder's cap and a refusal it gets always means a drain. Every
+    // stream's socket wakes it as it goes, the channel closing included.
+    while (meshChannelFull(channel)) await meshStreamFreed(channel);
     return send(channel, outgoing, body, () => {
-      wake(channel);
       if (draining.has(channel) && channel.streams === 0) channel.close();
     });
   };
@@ -433,13 +515,48 @@ const makeMeshChannels = (options: {
 
   /** Closes every channel, as when the process or a test ends. */
   const closeAll = () => {
-    for (const channel of live) channel.close();
+    for (const channel of [...live, ...inbound.values()]) channel.close();
     live.clear();
     open.clear();
+    inbound.clear();
+  };
+
+  /** A channel to `fingerprint` at its own addresses, not cached or relayed, kept by its owner. */
+  const openStanding = (
+    fingerprint: string,
+    standing: MeshStandingOptions,
+    onClosed: (channel: MeshChannel) => void,
+  ) => {
+    const key = normalisedKey(fingerprint);
+    const route = resolveRoute(key);
+    if (route === undefined) return Promise.reject(channelError("no_route"));
+    // A drain needs nothing here: the channel closes after it, and its keeper opens another.
+    return establish(route, key, { onClosed, onDrain: () => {}, standing }).then(({ channel }) => {
+      live.add(channel);
+      return channel;
+    });
+  };
+
+  const adoptInbound = (fingerprint: string, channel: MeshChannel) => {
+    const key = normalisedKey(fingerprint);
+    const previous = inbound.get(key);
+    if (previous !== undefined && previous !== channel) previous.close();
+    inbound.set(key, channel);
+    return () => {
+      if (inbound.get(key) === channel) inbound.delete(key);
+    };
+  };
+
+  const closeInbound = () => {
+    for (const channel of inbound.values()) channel.close();
+    inbound.clear();
   };
 
   return {
     connect,
+    openStanding,
+    adoptInbound,
+    closeInbound,
     fetchVia,
     closeAll,
     addressesOf,
@@ -524,6 +641,32 @@ export const MeshKeepaliveSchedule = Context.Reference("t3/mesh/MeshChannels/Kee
   defaultValue: () => everyOnClock,
 });
 
+/** The same channels as `MeshChannels`, at the level a relay works: whole channels. */
+export class MeshChannelPaths extends Context.Service<
+  MeshChannelPaths,
+  {
+    /** The open channel to the identity of `fingerprint`, opening one if need be. */
+    readonly channel: (
+      fingerprint: string,
+      options?: { readonly relay: boolean },
+    ) => Effect.Effect<MeshChannel, MeshChannelError>;
+    /** How identities with no direct route are reached; see `MeshRelayDialer`. */
+    readonly setRelay: (dialer: MeshRelayDialer) => Effect.Effect<void>;
+    /** Opens a channel this machine keeps for the far end to open streams in, at its addresses. */
+    readonly openStanding: (
+      fingerprint: string,
+      options: MeshStandingOptions & { readonly onClosed: (channel: MeshChannel) => void },
+    ) => Effect.Effect<MeshChannel, MeshChannelError>;
+    /**
+     * Takes a channel the identity of `fingerprint` keeps here, proved, as a route to it, closing
+     * any it kept before. The returned function drops it again, once it has closed.
+     */
+    readonly adoptInbound: (fingerprint: string, channel: MeshChannel) => Effect.Effect<() => void>;
+    /** Closes every channel taken by `adoptInbound`, as when this machine stops relaying. */
+    readonly closeInbound: Effect.Effect<void>;
+  }
+>()("t3/mesh/MeshChannels/MeshChannelPaths") {}
+
 /** The channels; `layerHttpClient` is the client that sends mesh origins through them. */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -533,8 +676,10 @@ export const layer = Layer.unwrap(
     // Dial deadlines run as fibers on this layer's clock, so tests drive them with TestClock.
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     let routes: () => ReadonlyArray<MeshRouteEntry> = () => [];
+    let relay: MeshRelayDialer | undefined;
     const channels = makeMeshChannels({
       routes: () => routes(),
+      relay: () => relay,
       nowSeconds: () => Math.floor(clock.currentTimeMillisUnsafe() / 1000),
       every: (ms, tick) => schedule(ms, tick, runFork),
       after: (ms, run) => {
@@ -577,6 +722,34 @@ export const layer = Layer.unwrap(
                 openFailure(isMeshChannelError(error) ? error.failure : "unreachable", label),
             });
           }),
+        }),
+      ),
+      Layer.succeed(
+        MeshChannelPaths,
+        MeshChannelPaths.of({
+          channel: Effect.fn("MeshChannels.channel")(function* (fingerprint, choice) {
+            const live = yield* Effect.tryPromise({
+              try: () => channels.connect(fingerprint, choice?.relay ?? true),
+              catch: (error) => (isMeshChannelError(error) ? error : channelError("unreachable")),
+            });
+            return live.channel;
+          }),
+          setRelay: Effect.fn("MeshChannels.setRelay")(function* (dialer) {
+            yield* Effect.sync(() => {
+              relay = dialer;
+            });
+          }),
+          openStanding: Effect.fn("MeshChannels.openStanding")(function* (fingerprint, standing) {
+            const { onClosed, ...rest } = standing;
+            return yield* Effect.tryPromise({
+              try: () => channels.openStanding(fingerprint, rest, onClosed),
+              catch: (error) => (isMeshChannelError(error) ? error : channelError("unreachable")),
+            });
+          }),
+          adoptInbound: Effect.fn("MeshChannels.adoptInbound")(function* (fingerprint, channel) {
+            return yield* Effect.sync(() => channels.adoptInbound(fingerprint, channel));
+          }),
+          closeInbound: Effect.sync(() => channels.closeInbound()),
         }),
       ),
     );

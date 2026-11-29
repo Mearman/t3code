@@ -159,8 +159,8 @@ Linking and link traffic travel inside the channel to the identity stored on the
 target serves its normal HTTP routes, so every scope and fence applies unchanged. A link through the
 channel keeps the addresses that last reached its machine, refreshed whenever discovery hears it, so
 it works with discovery off, with the machine unheard and after a restart, and unlinking still ends
-its session there. A router choosing among those addresses, https origins and relays, moving streams
-when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
+its session there. A router choosing among those addresses, https origins and [relays](#relay), moving
+streams when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
 
 ### The channel
 
@@ -262,13 +262,93 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
 
 ## Relay
 
-With no direct path, the initiator picks a source route through at most two trusted machines that
-report reaching the target. Each hop checks the caller's session, that the target is pinned there,
-the path rules and per-caller limits, and forwards nothing before its own handshake with the target
-succeeds, so a relay cannot be pointed at arbitrary hosts. The inner channel is end to end, so a
-relay sees only ciphertext and metadata. Machines behind NAT hold outbound channels to their best
-peers so relayed traffic can reach them. Under `privateNetworkOnly` relayed connections are refused
-unless the owner enables them ([#67](https://github.com/Mearman/t3code/issues/67)).
+When none of a pinned machine's addresses opens a channel, this machine asks another machine it
+pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/mesh/MeshRelay.ts),
+[`MeshRelayRoute.ts`](../../apps/server/src/mesh/MeshRelayRoute.ts) and
+[`MeshStanding.ts`](../../apps/server/src/mesh/MeshStanding.ts); the route kind and limits are in
+[`relay.ts`](../../packages/shared/src/mesh/relay.ts).
+
+- **Two channels, one end to end.** The caller A opens its own channel to the relay B and, inside
+  it, sends an upgrade to `/.well-known/t3/mesh-relay` naming the target C's fingerprint, with A's
+  link token at B. B checks it and asks onward the same way through its own channel to C, with
+  B's link token at C. When both upgrades are through, A runs a second Noise NK handshake to C's
+  pinned identity over the joined streams, exactly as it would over TCP, and links or calls C
+  through that inner channel. B carries opaque bytes: it cannot read the pairing code, the token
+  or the requests, a changed byte fails C's or A's authentication and ends the channel, and B
+  cannot finish the handshake as C because it holds no static key C's identity certified.
+- **No open proxy.** B never dials an address or host from the request. The only target it goes
+  to is an identity it pinned on a link of its own, reached through that link's channel, direct
+  or kept, never through another relay. It answers the relay route only inside a mesh channel it
+  serves, and only for a linked machine's own session (not a browser, guest or tool). An identity
+  B has only heard is refused before anything is sent to it, and nothing from A is read before C
+  has answered B's upgrade.
+- **Loops and depth.** A relayed channel passes through one relay. The hop count travels with the
+  request and B refuses one that has already passed a relay; a machine also refuses to relay from
+  inside a channel that was itself relayed, so relays cannot be chained however the header is
+  set. A dialler never uses a machine as a relay while that machine's own channel is opening.
+  Paths through two relays, which [#67](https://github.com/Mearman/t3code/issues/67) allows,
+  need a source route and are not built.
+- **Deadline.** A relay has a fixed time to hand over its stream; past it the attempt fails,
+  leaves the channel cache and the next pinned machine is tried, so one that stalls holds nothing.
+- **Limits.** B caps relayed channels in total and per source session, and meters each source's
+  bytes both ways with an allowance that refills slowly and that reopening a channel does not
+  reset. On its onward request B names its caller by an opaque value derived from the caller's
+  session there; the target holds all of B's callers to B's own share and each named caller to a
+  smaller share within it, so one caller cannot take the slots of the others behind B. A name is
+  only B's word, so this holds for an honest relay: a session naming callers of its own gains no
+  slots by it. A source is a link session, since nothing B has verified ties a session to a machine (a
+  session records only the label and client details the linking side sent, and a channel's
+  initiator is anonymous until it proves a hello); relinking does not revoke
+  the old session at B, so a machine that keeps its old tokens holds one allowance per session,
+  bounded by the pairing codes B's owner issues and by B's total cap. Keying on the caller rather
+  than the session is [#101](https://github.com/Mearman/t3code/issues/101). The target ends a relayed channel when B's session there ends, and counts it as a
+  trusted channel (no anonymous lifetime, no resumption ticket, no pool slot): B's limits admitted
+  it.
+- **Control.** Relaying is off until the owner turns on relayed connections (`meshRelayEnabled`),
+  and a machine says in its descriptor (`meshRelay`) whether it relays now. Turning it off ends
+  the channels it carries and the kept channels it took; so does the caller's unlink, for the
+  channels carried for that caller. A private-network-only target turning it off ends the
+  relayed channels it holds as well. Being reached through a relay needs no setting, except on a
+  private-network-only listener: such a machine takes relayed and kept channels only with the
+  same setting on, and only over its private network, since their streams report the connection
+  they came on (the relay's, or the kept channel's) and the listener's gate applies to them as to
+  any other. The `meshRelay` answer a keeper read stands for `refusedWait`, so a machine that
+  starts relaying may wait that long before machines behind NAT keep a channel to it.
+- **What a relay can still do.** Refuse, drop or delay the channels it carries, so denial of
+  service through it is always possible; see who talks to whom, when and how much (sizes and
+  timing); and spend the caller's and target's limits. It sees the caller's and target's
+  fingerprints, since it routes by them.
+- **Route choice.** A relay is a route kind (`relay`, keyed by the fingerprint it goes through) so
+  the router of [#66](https://github.com/Mearman/t3code/issues/66) can rank it beside direct
+  addresses, with a cost of its own so a direct route wins a near tie. Until then a relay is tried
+  only after every direct address failed, each pinned machine in turn.
+- **Kept channels.** A machine B cannot dial (behind NAT, or on a network B is not on) keeps one
+  outbound channel to each machine it pinned that says it relays, up to a few, so they can reach
+  it. Only a relay it reaches and that takes the channel holds a place under that cap: one that
+  does not relay, cannot be reached (its earlier answer then no longer stands), refuses or does
+  not answer within a deadline gives its place to the next, and a refused channel is closed. Once
+  the handshake is done it opens a `control` stream whose head is an initiator hello: its
+  environment, signed by its identity key over the channel's handshake hash, so the hello cannot
+  be replayed into another channel. B takes the channel only while relayed connections are on
+  there, only when the hello verifies against an identity B itself pinned, and only once the
+  channel moves to B's authenticated pool, as one that showed a credential would, so machines
+  behind one address do not fill that address's anonymous share; it then answers one taken byte
+  and END, and otherwise (its authenticated pool full included) refuses with RESET, which the
+  keeper remembers for a long while. B uses the kept channel as its route to that machine ahead of
+  any channel it reached the machine through before, which may have been relayed, opening streams
+  in it, so its own link traffic and the relays it carries reach the machine with every check above unchanged: the streams arrive at the machine's
+  own routes and need B's link token there. A channel the machine opened for any other reason
+  refuses streams from the far end. Kept channels close like any other (idle, linking off); the
+  keeper opens another as soon as one closes, after a backoff that doubles on each failure (a
+  channel closed soon after it was taken counts as one). Keepalive pings, sent when the answering
+  side offered them, never count as activity, so they do not keep an idle kept channel open. B
+  drops a kept channel from its routes once it closes, and a newer one from the same machine
+  replaces and closes the one before.
+- **Wire format.** Nothing new is framed: the hello rides the existing `control` stream kind from
+  the opener, and streams in both directions use the parity rule the frame layer has always had
+  (the opener's ids are odd, the answering side's even). The answering side's own `control`
+  streams carry its notices (`drain`, `ticket ...`) and the opener refuses them once read, so they
+  never meet the hello, which only the opener sends.
 
 ## Migration from tunnel links
 

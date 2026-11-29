@@ -116,6 +116,9 @@ import * as MeshChannelKey from "./mesh/MeshChannelKey.ts";
 import * as MeshChannelRoute from "./mesh/MeshChannelRoute.ts";
 import * as MeshChannels from "./mesh/MeshChannels.ts";
 import * as MeshIdentity from "./mesh/MeshIdentity.ts";
+import * as MeshRelay from "./mesh/MeshRelay.ts";
+import * as MeshRelayRoute from "./mesh/MeshRelayRoute.ts";
+import * as MeshStanding from "./mesh/MeshStanding.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -414,28 +417,27 @@ const layerHttpServer = Layer.unwrap(
     });
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-    return NodeHttpServer.layer(
-      () => {
-        const server = rejectRequestsUntilServing(
-          keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
-          () => Ref.getUnsafe(migrationProgress.current),
-        );
-        if (config.privateNetworkOnly) {
-          runSync(closeNonPrivateNetworkConnections(server));
-        }
-        return server;
-      },
-      {
-        host: bindHost,
-        port: config.port,
-        gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-        // Context takeover stays enabled (ws default) so the compression
-        // window is shared across frames — that also makes small frames cheap
-        // to compress, so no size threshold is set (ws only honors
-        // `threshold` when context takeover is disabled).
-        websocket: { perMessageDeflate: true },
-      },
-    ).pipe(Layer.merge(layerSpawner));
+    const server = rejectRequestsUntilServing(
+      keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+      () => Ref.getUnsafe(migrationProgress.current),
+    );
+    if (config.privateNetworkOnly) {
+      runSync(closeNonPrivateNetworkConnections(server));
+    }
+    return NodeHttpServer.layer(() => server, {
+      host: bindHost,
+      port: config.port,
+      gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
+      // Context takeover stays enabled (ws default) so the compression
+      // window is shared across frames — that also makes small frames cheap
+      // to compress, so no size threshold is set (ws only honors
+      // `threshold` when context takeover is disabled).
+      websocket: { perMessageDeflate: true },
+    }).pipe(
+      Layer.merge(layerSpawner),
+      // Streams a relay opens in a channel this machine keeps are served by the same listener.
+      Layer.merge(Layer.succeed(MeshStanding.MeshListener, { server })),
+    );
   }),
 ).pipe(
   Layer.provide(ManagedPolicy.layer),
@@ -1017,8 +1019,10 @@ const layerMakeRoutes = Layer.mergeAll(
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
-    MeshChannelRoute.layer.pipe(
-      Layer.provide(MeshChannelKey.layer.pipe(Layer.provide(MeshIdentity.layer))),
+    // One channel key for both: a relayed channel ends at the same certified static key.
+    Layer.mergeAll(MeshChannelRoute.layer, MeshRelayRoute.layer).pipe(
+      Layer.provide(MeshChannelKey.layer.pipe(Layer.provideMerge(MeshIdentity.layer))),
+      Layer.provide(MeshStanding.layerInbound),
     ),
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
@@ -1060,6 +1064,10 @@ const layerMakeRoutes = Layer.mergeAll(
       PeerClientPairing.layer,
       // Announces this environment and lists the ones it hears, untrusted until linked.
       MeshDiscovery.layer.pipe(Layer.provide(MeshDiscoveryTransport.layerUdp())),
+      // Reaches pinned machines with no direct route through other pinned machines.
+      MeshRelay.layer,
+      // Keeps channels to relays it trusts, so they can reach it when it cannot be dialled.
+      MeshStanding.layer.pipe(Layer.provide(MeshIdentity.layer)),
     ).pipe(Layer.provideMerge(PeerMcpClient.layer), Layer.provideMerge(PeerLinks.layer)),
   ),
   Layer.provide(
