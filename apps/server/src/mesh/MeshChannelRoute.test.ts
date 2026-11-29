@@ -14,7 +14,7 @@ import {
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { createNkInitiatorWith, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
-import { expect, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -29,6 +29,7 @@ import {
   holdEntered,
   MESH_TRANSPORTS,
   meshSettings,
+  noticedWithin,
   rawChannel,
   type RawChannel,
   requestOver,
@@ -392,7 +393,7 @@ both(
         yield* Effect.promise(() => entered);
         yield* TestClock.adjust(Duration.sum(DEFAULTS.anonymous.lifetime, Duration.seconds(5)));
         // Draining: told so, and a new stream is refused.
-        yield* Effect.promise(() => raw.noticed("drain"));
+        expect(yield* noticedWithin(raw, "drain", ANSWER_WITHIN_MS)).toBe(true);
         const refused = yield* requestOver(channel, GET("/.well-known/t3/environment")).pipe(
           Effect.as("answered"),
           Effect.catchDefect(() => Effect.succeed("refused")),
@@ -465,10 +466,14 @@ both("an authenticated channel still closes when idle", (open) =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/** The ticket a credentialed request on `raw` earns once the responder has sent it, or "" if none comes within a bound of real time. */
+/** The ticket a credentialed request on `raw` earns; the test fails if none comes within a bound of real time. */
 const ticketOf = (raw: RawChannel) =>
-  Effect.promise(() => settlesWithin(raw.noticed("ticket "), ANSWER_WITHIN_MS, undefined)).pipe(
-    Effect.map(() => raw.notices.find((notice) => notice.startsWith("ticket "))?.slice(7) ?? ""),
+  noticedWithin(raw, "ticket ", ANSWER_WITHIN_MS).pipe(
+    Effect.map(() => {
+      const ticket = raw.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
+      assert.isDefined(ticket, "the responder sent no ticket within the bound");
+      return ticket;
+    }),
   );
 
 both("a ticket admits the next channel past a full anonymous pool, once", (open) =>
@@ -903,7 +908,7 @@ both("a channel on a ticket alone is told to drain at the anonymous lifetime", (
       if (ticketed.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(ticketed.channel, GET("/.well-known/t3/environment"));
       yield* TestClock.adjust(DEFAULTS.anonymous.lifetime);
-      yield* Effect.promise(() => ticketed.noticed("drain"));
+      expect(yield* noticedWithin(ticketed, "drain", ANSWER_WITHIN_MS)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -925,7 +930,7 @@ both("streams a peer opens while a channel drains are refused, however many, unc
       );
       yield* Effect.promise(() => entered);
       yield* TestClock.adjust(DEFAULTS.anonymous.lifetime);
-      yield* Effect.promise(() => raw.noticed("drain"));
+      expect(yield* noticedWithin(raw, "drain", ANSWER_WITHIN_MS)).toBe(true);
       // Far more than the flood bound, all sent after the drain began, one after another.
       const codes: Array<string> = [];
       for (let index = 0; index < MESH_MAX_REFUSED_STREAMS * 4; index += 1) {
@@ -1039,7 +1044,7 @@ both(
         holder.socket.end();
         yield* Effect.promise(() => holder.closed);
         yield* requestOver(waiting.channel, GET("/test/authenticated", bearer));
-        expect((yield* ticketOf(waiting)).length).toBeGreaterThan(0);
+        yield* ticketOf(waiting);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1102,7 +1107,7 @@ both("a wall clock taken back never stretches an anonymous channel's lifetime", 
       yield* stepWallClockBack;
       yield* TestClock.adjust(DEFAULTS.anonymous.lifetime);
       ping(raw);
-      yield* Effect.promise(() => raw.noticed("drain"));
+      expect(yield* noticedWithin(raw, "drain", ANSWER_WITHIN_MS)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1137,7 +1142,7 @@ both("a refused page spends no ticket, and a full pool spends no admission", (op
       const trusted = yield* open(b);
       if (trusted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
-      yield* Effect.promise(() => trusted.noticed("ticket "));
+      expect(yield* noticedWithin(trusted, "ticket ", ANSWER_WITHIN_MS)).toBe(true);
       const ticket = trusted.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
       // A page from another site offering the ticket is refused before the ticket is read.
       const refused = yield* open(b, {
@@ -1172,7 +1177,7 @@ both("a ticket that finds the authenticated pool full takes no unrated anonymous
       const trusted = yield* open(b);
       if (trusted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
-      yield* Effect.promise(() => trusted.noticed("ticket "));
+      expect(yield* noticedWithin(trusted, "ticket ", ANSWER_WITHIN_MS)).toBe(true);
       const ticket = trusted.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
       // The anonymous pool has room, but this source has no admission left to spend on it.
       expect((yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` })).status).toContain(

@@ -624,6 +624,16 @@ export const settlesWithin = <A>(promise: Promise<A>, ms: number, fallback: A) =
     ),
   ]);
 
+/** Whether the responder sent a control notice starting with `prefix` within `ms` of real time, whatever the test clock says. */
+export const noticedWithin = (raw: RawChannel, prefix: string, ms: number) =>
+  Effect.promise(() =>
+    settlesWithin(
+      raw.noticed(prefix).then(() => true),
+      ms,
+      false,
+    ),
+  );
+
 /** Whether the connection closed within `ms` of real time, whatever the test clock says. */
 export const closesWithin = (raw: RawChannel, ms: number) =>
   Effect.promise(() =>
