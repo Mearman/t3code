@@ -199,18 +199,31 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   in total and per source (an IPv6 /64 counting as one).
 - **Tickets.** Only a channel on which a credential has shown is handed a ticket, once: it admits
   the initiator's next channel to the authenticated pool, so a linked machine reconnects past a full
-  anonymous pool. A ticket is spent only once it has bought a slot and a finished handshake, so a
-  dead address or a full pool leaves it for the next try. A channel on a ticket alone earns no
-  ticket and closes at the anonymous lifetime and grace unless a credential shows, and its slot is
-  the first a credentialed channel takes when the authenticated pool is full, so tickets with
-  nothing behind them never keep a linked machine out. The ticket travels in the upgrade request,
-  before the handshake, so a party in between can read it: spending it first gains at most one such
-  channel and makes the real machine's next channel start anonymous. Tickets live in memory, so
-  after a restart a linked machine's first channel is anonymous until its first request.
-- **Lifetime with drain.** At an anonymous channel's lifetime the responder takes no new streams
-  and tells the initiator, which opens a fresh channel for new requests and closes the drained one
-  once its last stream ends. A stream that reached the responder after the drain began is refused
-  before anything on it is read, and the initiator sends it again on the fresh channel. The streams
+  anonymous pool. One attempt at a time holds a ticket: an upgrade offering it claims it at
+  admission, and while that claim stands any other offer of it is treated as offering none. The
+  claim is spent when the attempt's handshake finishes; an attempt that ends first (a stalled or
+  failed handshake, an eviction) gives it back, and the third such attempt voids it. A ticket that
+  finds the authenticated pool full is not claimed, so a full pool or a dead address leaves it for
+  the next try. From admission until a credential shows, a slot held on a ticket is one a
+  credentialed channel takes when the authenticated pool refuses it: one of its own source's if that
+  source is at its cap (none, if its source holds no such slot), otherwise any source's. A channel
+  on a ticket alone earns no ticket, and is drained and closed at the anonymous lifetime and grace
+  unless a credential shows. A ticket is not tied to the address that offered it, as a linked
+  machine reconnects from wherever it now is. The ticket travels in the clear upgrade request, and
+  the initiator offers it to an address before that address has proved its identity, so a party in
+  between, or a host answering at a remembered address, can read it. Spending it first gains one
+  channel with an anonymous channel's life; stalling with it holds one slot a credentialed channel
+  takes back, at most three times; either way the real machine's next channel starts anonymous.
+  Tickets live in memory, so after a restart a linked machine's first channel is anonymous until its
+  first request.
+- **Lifetime with drain.** At the anonymous lifetime, a channel that is anonymous or on a ticket
+  alone takes no new streams and tells the initiator, which opens a fresh channel for new requests
+  and closes the drained one once its last stream ends. A stream opened after the drain began is
+  refused before anything on it is read, however many there are: these refusals do not count toward
+  the bound on refused streams, as the initiator may have sent them before it heard. The initiator
+  never opens more streams than the cap both sides share, waiting for one to end instead, so a
+  refusal is always such a crossing, and it sends the request once more on the fresh channel. A
+  stream reset any other way is never sent again, as the responder may have acted on it. The streams
   already open get a bounded grace. Turning linking off closes every channel, handshaking ones
   included, and a channel closes when its initiator is slow to finish the handshake, when nothing
   has passed either way for its pool's idle limit, or when its initiator stops reading the replies.
@@ -238,13 +251,14 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
 - **What it does not.** It does not hide that two machines talk, when, or how much. A sender with
   many source addresses can fill the anonymous pool and keep it full by reopening channels as they
   close, which delays a new, unlinked machine's first contact (trust) and a linked machine's first
-  channel after a restart, until its first request is in; channels already authenticated, and linked
-  machines holding an unspent ticket, are unaffected
-  ([#82](https://github.com/Mearman/t3code/issues/82)). A leaked static key and its certificate stay
-  usable until the certificate expires, which can be up to a day after the leak, even across a
-  restart: the running server certifies the same key afresh twice a day, and the verifier checks
-  only expiry. Only HTTP streams are carried ([#78](https://github.com/Mearman/t3code/issues/78)),
-  and only servers open channels ([#79](https://github.com/Mearman/t3code/issues/79)).
+  channel after a restart, until its first request is in; channels already authenticated are
+  unaffected, and a linked machine holding its ticket gets past it unless someone who read the
+  ticket has spent, held or voided it first ([#82](https://github.com/Mearman/t3code/issues/82)). A
+  leaked static key and its certificate stay usable until the certificate expires, which can be up
+  to a day after the leak, even across a restart: the running server certifies the same key afresh
+  twice a day, and the verifier checks only expiry. Only HTTP streams are carried
+  ([#78](https://github.com/Mearman/t3code/issues/78)), and only servers open channels
+  ([#79](https://github.com/Mearman/t3code/issues/79)).
 
 ## Relay
 
