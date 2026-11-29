@@ -544,12 +544,13 @@ const makeMeshChannels = (options: {
   const establish = async (machine: Machine) => {
     const failures: Array<MeshChannelFailure> = [];
     const current = machine.current;
-    const free = new Set(current === undefined ? [] : [current.key]);
-    for (const route of machine.router.dialPlan(options.nowMillis(), free)) {
+    for (const route of machine.router.dialPlan(options.nowMillis())) {
       // The open channel's route is already connected: a second channel there buys nothing.
       if (current !== undefined && route.key === current.key && !current.channel.closed) {
         return { channel: current.channel };
       }
+      // Only a dial made is charged, so the routes after the first that opens stay due.
+      if (!machine.router.dialing(route.key, options.nowMillis())) break;
       try {
         const channel = await measure(machine, route, true);
         adopt(machine, channel, route.key);

@@ -234,25 +234,22 @@ it.effect("spends the handshake budget on the other routes, not on the open chan
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine(LONG_LIVED);
       const live = yield* tapTo(b.url);
-      // More other routes than the budget can measure, so every handshake it allows is used.
-      const others = yield* Effect.forEach(Array.from({ length: 2 * MESH_ROUTE_PROBE_BURST }), () =>
+      const others = yield* Effect.forEach(Array.from({ length: MESH_ROUTE_PROBE_BURST }), () =>
         tapTo(b.url),
       );
       const entry = yield* entryFor(box, identity, live.url, ...others.map((tap) => tap.url));
       yield* a.channels.setRoutes(() => [entry]);
+      // The request opens the channel; the round after it spends the whole burst on the others.
       expect(yield* askThrough(a, identity)).toBe(200);
-      const rounds = 20;
-      for (let round = 0; round < rounds; round++) {
-        yield* nextRound(a);
-        // A request each round keeps the machine in use.
-        expect(yield* askThrough(a, identity)).toBe(200);
-      }
-      const handshakes = others.reduce((total, tap) => total + tap.connections(), 0);
-      const earned =
-        MESH_ROUTE_PROBE_BURST +
-        Math.floor((rounds * MESH_ROUTE_PROBE_INTERVAL_MS) / MESH_ROUTE_PROBE_REFILL_MS);
-      // Charging the open channel's measurements would leave the others about half of this.
-      expect(handshakes).toBeGreaterThanOrEqual(earned - 2);
+      yield* a.channels.probe;
+      const dialled = () => others.reduce((total, tap) => total + tap.connections(), 0);
+      expect(dialled()).toBe(MESH_ROUTE_PROBE_BURST);
+
+      // One interval earns this many handshakes, and every route is due again; the open channel's
+      // route comes first, so a check charged to the budget would take one of them.
+      const earned = Math.floor(MESH_ROUTE_PROBE_INTERVAL_MS / MESH_ROUTE_PROBE_REFILL_MS);
+      yield* nextRound(a);
+      expect(dialled()).toBe(MESH_ROUTE_PROBE_BURST + earned);
       expect(live.connections()).toBe(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
