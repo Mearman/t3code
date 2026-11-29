@@ -670,3 +670,80 @@ describe("upgrades and uploads, at their edges", () => {
     },
   );
 });
+
+/** A body source that counts how often it is pulled and finalised; `gate` holds its second pull. */
+function countingSource(plan: "pending" | "finite" | "throws" | "endless", gate: Promise<void>) {
+  const counts = { next: 0, return: 0 };
+  let index = 0;
+  const iterator: AsyncIterator<Uint8Array> = {
+    async next() {
+      counts.next += 1;
+      index += 1;
+      if (plan === "throws" && index === 2) throw new Error("source broke");
+      if (plan === "finite" && index > 2) return { done: true, value: undefined };
+      if (plan === "pending" && index === 2) await gate;
+      return { done: false, value: encoder.encode("x".repeat(plan === "endless" ? 32 * 1024 : 1)) };
+    },
+    async return() {
+      counts.return += 1;
+      return { done: true, value: undefined };
+    },
+  };
+  return { counts, body: { [Symbol.asyncIterator]: () => iterator } };
+}
+
+describe("the request body source's life", () => {
+  it.each([
+    ["a response while a pull is pending", "pending", "respond", 1],
+    ["an abort while a pull is pending", "pending", "abort", 1],
+    ["a reset by the server mid-upload", "endless", "reset", 1],
+    ["a response before all of an endless upload", "endless", "respond", 1],
+    ["a source that ran out", "finite", "read", 0],
+    ["a source that threw", "throws", "read", 0],
+  ] as const)("is finalised exactly as needed after %s", async (_name, plan, how, finalised) => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    let open: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const { counts, body } = countingSource(plan, gate);
+    const controller = new AbortController();
+    const result = (async () => {
+      const response = await sendMeshHttpRequest(stream, {
+        method: "POST",
+        url: ORIGIN,
+        signal: controller.signal,
+        body,
+      });
+      await bodyText(response);
+    })().catch(() => {});
+    const far = await link.accepted();
+    await readHead(far);
+    if (how === "abort") controller.abort();
+    else if (how === "reset") far.reset();
+    else if (how === "respond")
+      await far.write(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+    else {
+      // Read to the last chunk, or the reset a throwing source causes, then answer.
+      try {
+        let seen = "";
+        while (!seen.endsWith("0\r\n\r\n")) {
+          const chunk = await far.read();
+          if (chunk === undefined) break;
+          seen += decoder.decode(chunk);
+        }
+        await far.write(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+        await far.end();
+      } catch {
+        // The client reset the stream.
+      }
+    }
+    await result;
+    const pullsWhenSettled = counts.next;
+    open();
+    await link.drain();
+    await link.drain();
+    expect(counts.return).toBe(finalised);
+    // Once the exchange has settled, the source is never pulled again.
+    expect(counts.next).toBe(pullsWhenSettled);
+  });
+});
