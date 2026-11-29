@@ -114,6 +114,29 @@ describe("mesh route choice", () => {
     expect(routes.active?.key).toBe("other");
   });
 
+  it("keeps a route working on a liveness check, without changing its round trip", () => {
+    const routes = settled(20, 18);
+    routes.failed("active", 1);
+    routes.alive("active", 2);
+    routes.failed("active", 3);
+    // The check cleared the first failure, so one more does not take the route down...
+    expect(routes.isWorking("active")).toBe(true);
+    // ...and the routes still cost what their handshakes said, so nothing moves.
+    routes.alive("active", MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(routes.active?.key).toBe("active");
+  });
+
+  it("asks for a handshake again for a route whose figure predates a network change", () => {
+    const routes = settled(20, 18);
+    expect(routes.isStale("active")).toBe(false);
+    routes.networkChanged();
+    expect(routes.isStale("active")).toBe(true);
+    routes.alive("active", 1);
+    expect(routes.isStale("active")).toBe(true);
+    routes.succeeded("active", 20, 2);
+    expect(routes.isStale("active")).toBe(false);
+  });
+
   it("smooths the round trip, so one fast reading does not move the active route", () => {
     const routes = settled(20, 100);
     routes.succeeded("other", 5, MESH_ROUTE_SWITCH_DWELL_MS);
