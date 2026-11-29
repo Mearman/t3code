@@ -329,16 +329,16 @@ describe("resolveInitialServerAuthGateState", () => {
     await expect(fetchSessionState()).resolves.toMatchObject({ authenticated: true });
   });
 
-  // When the main process publishes the address after a probe cycle that started just inside its
-  // bound: with the session check, with a session issued by the bundled CLI, and at the end of the
-  // slowest cycle (owner probed twice, CLI run to issue and to list, a token checked and revoked).
-  // The times are main's own constants written out, so a changed safety cap cannot move them.
+  // Main publishing late: after a cycle begun just inside its bound (with an existing or a newly
+  // issued session), after a timed-out issue then a list and a revoke, and at the end of its slowest
+  // pair of cycles. The times are main's constants written out, so a cap missing a term fails.
   it.each([
     { path: "an existing session", publishAtMs: 189_000 },
     { path: "a session issued by the CLI", publishAtMs: 219_000 },
+    { path: "a timed-out issue, then a list and a revoke", publishAtMs: 296_000 },
     {
-      path: "the slowest cycle",
-      publishAtMs: 180_000 + 2_000 + 2 * 2_000 + 2 * 30_000 + 2 * 5_000 - 500,
+      path: "the slowest pair of cycles",
+      publishAtMs: 180_000 + 2_000 + 2 * (5 * 2_000 + 2 * 30_000 + 3 * 5_000) - 500,
     },
   ])(
     "waits for an attached owner that main publishes late through $path",
