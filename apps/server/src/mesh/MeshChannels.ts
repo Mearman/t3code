@@ -492,11 +492,16 @@ const makeMeshChannels = (options: {
           onTicket: (issued) => tickets.set(machine.fingerprint, issued),
           every: options.every,
           after: options.after,
-          onMissed: (failedUrl) =>
+          onMissed: (failedUrl) => {
+            // The channel missed its keepalives: its route is down now, so the next request takes
+            // the standby at once instead of dialling an address that stopped answering.
+            machine.router.down(route.key, options.nowMillis());
+            closeDead(machine);
             options.onRouteFailed({
               fingerprint: meshIdentityFingerprint(machine.identityPublicKey),
               url: failedUrl,
-            }),
+            });
+          },
         },
       );
 
@@ -791,8 +796,8 @@ export class MeshChannels extends Context.Service<
     /** A `fetch` that sends mesh origins through the channels and everything else to `base`. */
     readonly fetchVia: (base: typeof globalThis.fetch) => typeof globalThis.fetch;
     /**
-     * Each route whose channel missed too many keepalives in a row, for whatever chooses routes to
-     * mark failed. The channel is already closed, so the next request opens another.
+     * Each route whose channel missed too many keepalives in a row. The channels have already
+     * counted the route down and closed the channel, so the next request takes another route.
      */
     readonly routeFailures: Stream.Stream<MeshRouteFailure>;
     /** Measures the routes due now. The layer runs it on an interval. */

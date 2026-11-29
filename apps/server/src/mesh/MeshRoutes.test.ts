@@ -188,8 +188,10 @@ it.effect("reopens at the best route once the machine ends a channel at its life
     Effect.gen(function* () {
       // The idle limit is longer than the lifetime, so the lifetime is what ends the channel.
       const lifetime = ANONYMOUS.lifetime;
+      // One clock jump crosses the lifetime, so the responder offers no keepalive to miss in it.
       const { identity, b, a } = yield* routedMachine({
         anonymous: { ...ANONYMOUS, idleLimit: Duration.times(lifetime, 2) },
+        features: 0,
       });
       const dead = yield* tapTo(b.url);
       dead.goDark();
@@ -838,7 +840,9 @@ it.effect("keeps measuring when the wall clock steps back", () =>
 it.effect("a request in flight when its channel drains finishes there, and the route stays", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const limits = { anonymous: { ...ANONYMOUS, idleLimit: Duration.minutes(30) } };
+      // One clock jump crosses the lifetime, so a keepalive could not hear its answers in time;
+      // the responder offers none, and only the drain ends anything.
+      const limits = { anonymous: { ...ANONYMOUS, idleLimit: Duration.minutes(30) }, features: 0 };
       const { identity, b, a } = yield* routedMachine(limits);
       // The standby is slower, so a drain read as a dead route would move requests to it.
       const best = yield* tapTo(b.url);
