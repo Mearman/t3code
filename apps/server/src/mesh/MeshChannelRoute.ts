@@ -41,7 +41,7 @@ import {
 } from "./MeshChannelOrigins.ts";
 import {
   acceptMeshWebSocket,
-  isMeshWebSocketOffer,
+  meshWebSocketOffer,
   type MeshChannelEnd,
   type MeshRecordPipe,
   type MeshRecordPipeError,
@@ -581,7 +581,10 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
       headers: { upgrade: MESH_CHANNEL_PROTOCOL },
     });
   }
-  if (webSocket && !isMeshWebSocketOffer(request.headers["sec-websocket-protocol"])) {
+  const offer = webSocket
+    ? meshWebSocketOffer(request.headers["sec-websocket-protocol"])
+    : undefined;
+  if (webSocket && offer === undefined) {
     return HttpServerResponse.text("Bad Request", { status: 400 });
   }
   const incoming = NodeHttpServerRequest.toIncomingMessage(request);
@@ -601,8 +604,9 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
     return HttpServerResponse.text("Forbidden", { status: 403 });
   }
   // A ticket this attempt alone has claimed goes to the authenticated pool; an offer of a ticket
-  // another attempt holds counts as no ticket.
-  const offered = request.headers[TICKET_HEADER];
+  // another attempt holds counts as no ticket. A page offers it as a subprotocol, which it can set;
+  // anything else may send the header.
+  const offered = offer?.ticket ?? request.headers[TICKET_HEADER];
   const slot = acquireSlot(state, clientAddress, offered);
   const release = slot?.release;
   const ticketed = slot?.ticket !== undefined;

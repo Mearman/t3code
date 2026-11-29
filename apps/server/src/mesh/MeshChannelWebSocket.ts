@@ -49,23 +49,25 @@ const MESH_WEBSOCKET_TICKET_PREFIX = "t3-mesh-ticket.";
 const TICKET = /^[A-Za-z0-9_-]+$/u;
 
 /**
- * Whether `header` (`Sec-WebSocket-Protocol`) offers exactly `t3-mesh`, optionally with one `t3-mesh-ticket.<ticket>`; any other set is refused. The responder selects only `t3-mesh`, so a ticket is never echoed. Redeeming an offered ticket is the ticket redesign's to add here: until then a page's channel is admitted as anonymous, as a ticketless one is, and the ticket is never read further, echoed or logged.
+ * What `header` (`Sec-WebSocket-Protocol`) offers when it is exactly `t3-mesh`, optionally with one `t3-mesh-ticket.<ticket>`: the ticket, if any, which a page cannot send as a header. Any other set has no offer and is refused. The responder selects only `t3-mesh`, so a ticket is never echoed.
  */
-export function isMeshWebSocketOffer(header: string | undefined): boolean {
-  if (header === undefined) return false;
+export function meshWebSocketOffer(
+  header: string | undefined,
+): { readonly ticket: string | undefined } | undefined {
+  if (header === undefined) return undefined;
   let mesh = false;
-  let ticket = false;
+  let ticket: string | undefined;
   for (const offered of header.split(",").map((protocol) => protocol.trim())) {
     if (offered === MESH_CHANNEL_PROTOCOL && !mesh) mesh = true;
     else if (
       offered.startsWith(MESH_WEBSOCKET_TICKET_PREFIX) &&
-      !ticket &&
+      ticket === undefined &&
       TICKET.test(offered.slice(MESH_WEBSOCKET_TICKET_PREFIX.length))
     ) {
-      ticket = true;
-    } else return false;
+      ticket = offered.slice(MESH_WEBSOCKET_TICKET_PREFIX.length);
+    } else return undefined;
   }
-  return mesh;
+  return mesh ? { ticket } : undefined;
 }
 
 // One whole record per message at most, never `permessage-deflate` (ciphertext does not compress), and text delivered unchecked so every text message is refused the same way, with 1003.
