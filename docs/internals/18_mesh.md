@@ -160,6 +160,11 @@ an already trusted machine opens.
   for the other through `peerLinks.pairLink`, and the client surfaces will offer discovered
   machines there ([#68](https://github.com/Mearman/t3code/issues/68),
   [#69](https://github.com/Mearman/t3code/issues/69)).
+- **Pinning without approval.** Moving a tunnel link onto the mesh (below) is the one path that
+  stores a key no person approved: with no `--fingerprint`, it pins the key the tunnel proves. A
+  dry run lists each fingerprint first, and `--fingerprint` for one machine pins only the approved
+  one. `--all` takes no fingerprint, since one list of approvals per machine is what moving one at
+  a time already is.
 - The way out is unlinking, as for any link: the machine drops back to discovered.
 
 ## Routes
@@ -363,30 +368,37 @@ unless the owner enables them ([#67](https://github.com/Mearman/t3code/issues/67
 
 Links made with a pairing code over an ssh tunnel to loopback keep working throughout.
 `t3 environment migrate` (and `peerLinks.migrateToMesh`, which takes what linking takes) moves
-one link or all of them, and is safe to run again.
+one link or all of them, and is safe to run again. Only links with a loopback address are moved;
+an https, tailnet or LAN link is left as it is, since moving it would change a working route for
+no gain and could only be undone with a new pairing code.
 
 - **Same credentials.** A link session's token is not bound to the origin it was issued at, so
   the link keeps its token, access and dates and only its addresses change. No pairing code is
   needed, and none is sent.
 - **Which identity.** The link's stored key, or else the key whatever answers at the tunnel's
-  loopback port proves now. That is pinning on first use: it binds the key to whoever holds that
-  port at the time, not to the machine the link was made with. A local process holding the port
-  while the tunnel is down, announcing the link's environment id, would be pinned, and re-linking
-  the real machine then needs an unlink first. That process can already take the link's token in
-  clear today, since a tunnel link is plain http checked only by environment id, so pinning makes
-  the same exposure lasting rather than new. The machine must be heard with that key; heard with
-  another, nothing is sent.
+  loopback port proves now, which must match `--fingerprint` when one is given. Without it that is
+  pinning on first use: it binds the key to whoever holds that port at the time, not to the machine
+  the link was made with. A local process holding the port while the tunnel is down, announcing the
+  link's environment id, would be pinned, and re-linking the real machine then needs an unlink
+  first. That process can already take the link's token in clear today, since a tunnel link is plain
+  http checked only by environment id, so pinning makes the same exposure lasting rather than new.
+  The machine must be heard with that key; heard with another, nothing is sent.
 - **Verified first.** With the tunnel link untouched, the channel opens to that identity (it ends
   only at that key), the machine answers as itself there, and a thread read with the link's own
   token succeeds within a bound, tried once more if its channel ended under it. Only then does one
   transaction replace the loopback addresses with the mesh origin and store the key and the heard
-  addresses, refused if the link changed, was linked again or keeps another key. Any failure
-  leaves the link as it was and is that machine's outcome; `--all` carries on. A dry run stops
-  before the channel.
+  addresses, refused if the link changed, was linked again or keeps another key. Each machine's
+  failure, an unexpected one or a stored address that does not parse included, is that machine's
+  outcome and `--all` carries on, expired links listed too. A dry run stops before the channel.
 - **Going back.** There is no reverse command: unlink, then link again over the tunnel with a new
   pairing code. Linking at the old loopback address while the mesh link stands is refused as
-  already linked at another address.
+  already linked at another address. A moved link holds only the mesh origin, so a server
+  downgraded to one without the channel cannot reach it until it is unlinked and linked again.
 - **Outside T3.** The ssh tunnel itself is left running for whatever started it to stop.
+- **No agent tool.** Agents link only by asking the user in a card (`t3_environment_link`), never
+  directly, and a move that pins an unapproved key or changes a fleet's links at once is the same
+  kind of decision, so migration is a CLI and RPC action for the person running the fleet, with no
+  MCP tool.
 - **Known limit.** Migration and trust need the machine to be heard, and discovery does not cross
   routed networks, so machines that share only a tailnet keep their links, and `peerOrigin` keeps
   accepting plain http to a tailnet address until they can link through the channel without being
