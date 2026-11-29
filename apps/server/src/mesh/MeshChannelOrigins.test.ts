@@ -182,6 +182,34 @@ describe("admitsMeshOrigin", () => {
     },
     { name: "a non-http scheme", origin: `ftp://${LAN}`, at: fromLan(LAN) },
     { name: "an unparseable origin", origin: "not an origin", at: fromLan(LAN) },
+    { name: "an Origin with a path", origin: `http://${LAN}:3773/x`, at: fromLan(`${LAN}:3773`) },
+    { name: "an Origin with a query", origin: `http://${LAN}:3773?x`, at: fromLan(`${LAN}:3773`) },
+    {
+      name: "an Origin with a fragment",
+      origin: `http://${LAN}:3773#x`,
+      at: fromLan(`${LAN}:3773`),
+    },
+    { name: "an Origin with a user", origin: `http://u@${LAN}:3773`, at: fromLan(`${LAN}:3773`) },
+    {
+      name: "an Origin with a password alone",
+      origin: `http://:pw@${LAN}:3773`,
+      at: fromLan(`${LAN}:3773`),
+    },
+    { name: "a Host with a user", origin: `http://${LAN}:3773`, at: fromLan(`u@${LAN}:3773`) },
+    {
+      name: "a Host with a password alone",
+      origin: `http://${LAN}:3773`,
+      at: fromLan(`:pw@${LAN}:3773`),
+    },
+    { name: "a Host with a path", origin: `http://${LAN}:3773`, at: fromLan(`${LAN}:3773/x`) },
+    { name: "a Host with a query", origin: `http://${LAN}:3773`, at: fromLan(`${LAN}:3773?x`) },
+    { name: "a Host with a fragment", origin: `http://${LAN}:3773`, at: fromLan(`${LAN}:3773#x`) },
+    // A loopback address is judged as loopback, by its peer, even though it is also an own address.
+    {
+      name: "a loopback address arriving on loopback from a peer elsewhere",
+      origin: "http://127.0.0.1:3773",
+      at: arrival("127.0.0.1:3773", "127.0.0.1", "192.168.1.77"),
+    },
     // Rebinding: the attacker's name matches Host and arrives here, but is not a name this machine knows.
     {
       name: "an attacker's name re-pointed here",
@@ -294,6 +322,19 @@ const serverLayer = (options: {
 // Real time an admission may take: it never waits on a read, so this only bounds a broken one.
 const ADMISSION_WITHIN_MS = 2_000;
 
+/** `effect`, failing once `ms` of real time pass: a layer that waits on a read never finishes building. */
+const withinRealTime = <A, E, R>(effect: Effect.Effect<A, E, R>, ms: number) =>
+  Effect.raceFirst(
+    effect,
+    Effect.promise(
+      () =>
+        new Promise<never>((_, reject) =>
+          // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
+          NodeTimers.setTimeout(() => reject(new Error("It waited on a read.")), ms).unref(),
+        ),
+    ),
+  );
+
 /** Whether a page at `origin` that dialled its own host is admitted, arriving on loopback. */
 const admits = (origin: string) =>
   Effect.flatMap(MeshChannelOrigins, (origins) => origins.known).pipe(
@@ -365,6 +406,26 @@ describe("the server's origins", () => {
     ),
   );
 
+  it.effect("read a failing tailnet name once per cache life, however many admissions ask", () =>
+    Effect.gen(function* () {
+      let spawned = 0;
+      const failing = ChildProcessSpawner.make(() =>
+        Effect.suspend(() => {
+          spawned += 1;
+          return Effect.die(new Error("ENOENT: tailscale"));
+        }),
+      );
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust(Duration.millis(1));
+        for (let index = 0; index < 5; index += 1) {
+          yield* admits("http://localhost:3773");
+          yield* TestClock.adjust(Duration.millis(1));
+        }
+        expect(spawned).toBe(1);
+      }).pipe(Effect.provide(serverLayer({ connectHostname: null, spawner: failing })));
+    }),
+  );
+
   it.effect("name no tailnet where Tailscale cannot run", () =>
     Effect.gen(function* () {
       // The first reads run in the background; let them answer.
@@ -384,40 +445,43 @@ describe("the server's origins", () => {
   );
 
   it.effect("never wait on a hung read, and serve the last names while one refreshes", () =>
-    Effect.gen(function* () {
-      const connect = yield* Ref.make<string | null>("old.t3-connect.example");
-      const hung = yield* Ref.make(false);
-      const read = Effect.flatMap(Ref.get(hung), (isHung) =>
-        isHung ? Effect.never : Ref.get(connect),
-      );
-      yield* Effect.gen(function* () {
-        // The first read has not answered yet: admissions go on with the OS's names.
-        expect(yield* admits("http://localhost:3773")).toBe(true);
-        yield* TestClock.adjust(Duration.millis(1));
-        expect(yield* admits("https://old.t3-connect.example")).toBe(true);
-        // Every read from now on hangs: past the cache's life the last names still serve at once.
-        yield* Ref.set(hung, true);
-        yield* Ref.set(connect, "new.t3-connect.example");
-        yield* TestClock.adjust(Duration.minutes(5));
-        expect(yield* admits("https://old.t3-connect.example")).toBe(true);
-        expect(yield* admits("http://localhost:3773")).toBe(true);
-        // Let the refresh just started reach its read, so it hangs before reads answer again.
-        yield* TestClock.adjust(Duration.millis(1));
-        // A read that answers again replaces them.
-        yield* Ref.set(hung, false);
-        yield* TestClock.adjust(Duration.minutes(5));
-        yield* admits("http://localhost:3773");
-        yield* TestClock.adjust(Duration.millis(1));
-        expect(yield* admits("https://new.t3-connect.example")).toBe(true);
-        expect(yield* admits("https://old.t3-connect.example")).toBe(false);
-      }).pipe(
-        Effect.provide(
-          serverLayer({
-            connectHostname: read,
-            spawner: ChildProcessSpawner.make(() => Effect.never),
-          }),
-        ),
-      );
-    }),
+    withinRealTime(
+      Effect.gen(function* () {
+        const connect = yield* Ref.make<string | null>("old.t3-connect.example");
+        const hung = yield* Ref.make(false);
+        const read = Effect.flatMap(Ref.get(hung), (isHung) =>
+          isHung ? Effect.never : Ref.get(connect),
+        );
+        yield* Effect.gen(function* () {
+          // The first read has not answered yet: admissions go on with the OS's names.
+          expect(yield* admits("http://localhost:3773")).toBe(true);
+          yield* TestClock.adjust(Duration.millis(1));
+          expect(yield* admits("https://old.t3-connect.example")).toBe(true);
+          // Every read from now on hangs: past the cache's life the last names still serve at once.
+          yield* Ref.set(hung, true);
+          yield* Ref.set(connect, "new.t3-connect.example");
+          yield* TestClock.adjust(Duration.minutes(5));
+          expect(yield* admits("https://old.t3-connect.example")).toBe(true);
+          expect(yield* admits("http://localhost:3773")).toBe(true);
+          // Let the refresh just started reach its read, so it hangs before reads answer again.
+          yield* TestClock.adjust(Duration.millis(1));
+          // A read that answers again replaces them.
+          yield* Ref.set(hung, false);
+          yield* TestClock.adjust(Duration.minutes(5));
+          yield* admits("http://localhost:3773");
+          yield* TestClock.adjust(Duration.millis(1));
+          expect(yield* admits("https://new.t3-connect.example")).toBe(true);
+          expect(yield* admits("https://old.t3-connect.example")).toBe(false);
+        }).pipe(
+          Effect.provide(
+            serverLayer({
+              connectHostname: read,
+              spawner: ChildProcessSpawner.make(() => Effect.never),
+            }),
+          ),
+        );
+      }),
+      ADMISSION_WITHIN_MS * 5,
+    ),
   );
 });

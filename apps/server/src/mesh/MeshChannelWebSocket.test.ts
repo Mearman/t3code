@@ -440,10 +440,16 @@ describe("origins", () => {
   const pageAt = (
     b: Machine,
     origin: string,
-    options: { readonly via: string; readonly host?: string; readonly headers?: string },
+    options: {
+      readonly via: string;
+      readonly host?: string;
+      readonly headers?: string;
+      readonly from?: string;
+    },
   ) =>
     rawChannel(`http://${options.via}:${b.port}`, b.identity, box.environmentId, {
       transport: "websocket",
+      ...(options.from === undefined ? {} : { bindAddress: options.from }),
       host: options.host ?? `${options.via}:${b.port}`,
       headers: `Origin: ${origin}\r\n${options.headers ?? ""}`,
     });
@@ -585,6 +591,49 @@ describe("origins", () => {
       ),
   );
 
+  it.effect("judges where a page arrived by the local address, not the peer's", () =>
+    live(
+      Effect.gen(function* () {
+        const b = yield* machine({ limits: ROOMY, listenOnEveryAddress: true });
+        const lan = `${lanAddress()}:${b.port}`;
+        // From loopback to the LAN address: the peer is 127.0.0.1, the connection arrived on the LAN address.
+        const admitted = yield* pageAt(b, `http://${lan}`, {
+          via: lanAddress(),
+          from: "127.0.0.1",
+        });
+        expect(admitted.channel).toBeDefined();
+        admitted.socket.destroy();
+      }),
+    ),
+  );
+
+  it.effect(
+    "admits a dev page by host name through the Vite proxy, and refuses it by LAN address",
+    () =>
+      live(
+        Effect.gen(function* () {
+          const b = yield* machine({ limits: ROOMY, listenOnEveryAddress: true });
+          const name = NodeOS.hostname().toLowerCase();
+          // Vite keeps the browser's Host and reaches the server from loopback, adding X-Forwarded-For.
+          const proxied = "X-Forwarded-For: 192.168.1.77\r\n";
+          const byName = yield* pageAt(b, `http://${name}:5173`, {
+            via: "127.0.0.1",
+            host: `${name}:5173`,
+            headers: proxied,
+          });
+          expect(byName.channel).toBeDefined();
+          byName.socket.destroy();
+          // An address Origin must arrive on that address; through the proxy it arrives on loopback.
+          const byAddress = yield* pageAt(b, `http://${lanAddress()}:5173`, {
+            via: "127.0.0.1",
+            host: `${lanAddress()}:5173`,
+            headers: proxied,
+          });
+          expect(statusOf(byAddress)).toBe(403);
+        }),
+      ),
+  );
+
   it.effect(
     "admits the mobile app, whose Origin React Native derives from the address it dials",
     () =>
@@ -619,7 +668,9 @@ describe("origins", () => {
         // Tailscale Serve: a loopback proxy that names the page's host in X-Forwarded-Host.
         const served = yield* pageAt(b, "https://box.example-tailnet.ts.net", {
           via: "127.0.0.1",
-          headers: "X-Forwarded-Host: box.example-tailnet.ts.net\r\n",
+          // Serve names the browser's own address, which the rule never reads as the peer.
+          headers:
+            "X-Forwarded-Host: box.example-tailnet.ts.net\r\nX-Forwarded-For: 100.64.0.9\r\n",
         });
         expect(served.channel).toBeDefined();
         // A page behind that proxy at another machine's localhost names neither the proxy nor its own host.

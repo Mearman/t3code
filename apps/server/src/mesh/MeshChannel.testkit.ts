@@ -376,6 +376,9 @@ export interface RawChannel {
   readonly noticed: (prefix: string) => Promise<void>;
 }
 
+/** What the hand-written initiator holds once the NK handshake has finished. */
+type Established = { readonly transport: NoiseTransport; readonly features: number };
+
 /**
  * A hand-written initiator, as anyone on the network could write one: it upgrades (with `transport`, the custom upgrade by default), checks the certificate against `identity` and finishes the handshake, or stops after the certificate when `handshake` is false. `headers` are added to the upgrade request, and `host` is its `Host`. Over a WebSocket it offers `protocols`, `t3-mesh` by default, and sends each turn's records cut as `meshMessageCuts` describes.
  */
@@ -390,6 +393,8 @@ export const rawChannel = (
     readonly upgrade?: boolean;
     readonly transport?: MeshTransport;
     readonly protocols?: string | undefined;
+    /** The local address the initiator's socket binds to, so its peer can differ from where it arrives. */
+    readonly bindAddress?: string;
     /** How one turn's records become WebSocket messages; `meshMessageCuts` by default. */
     readonly cuts?: (records: ReadonlyArray<Uint8Array>) => ReadonlyArray<Uint8Array>;
   } = {},
@@ -400,7 +405,11 @@ export const rawChannel = (
         new Promise<RawChannel>((resolve) => {
           const target = new URL(url);
           const webSocket = options.transport === "websocket";
-          const socket = NodeNet.connect(Number(target.port), target.hostname);
+          const socket = NodeNet.connect({
+            port: Number(target.port),
+            host: target.hostname,
+            ...(options.bindAddress === undefined ? {} : { localAddress: options.bindAddress }),
+          });
           // A responder that never finishes the handshake ends the attempt, closed.
           // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
           const unanswered = NodeTimers.setTimeout(
@@ -442,6 +451,7 @@ export const rawChannel = (
             queued.push(bytes);
           };
           let head: string | undefined;
+          let settled = false;
           const done = (
             result: Omit<
               RawChannel,
@@ -456,6 +466,7 @@ export const rawChannel = (
               | "head"
             >,
           ) => {
+            settled = true;
             NodeTimers.clearTimeout(unanswered);
             resolve({
               ...result,
@@ -474,14 +485,13 @@ export const rawChannel = (
           let headDone = false;
           const split = createMeshRecordReader();
           const frames = createServerFrameReader();
-          let finish:
-            | ((second: Uint8Array) => { transport: NoiseTransport; features: number })
-            | undefined;
+          let finish: ((second: Uint8Array) => Established) | undefined;
           let channel: MeshChannel | undefined;
           socket.on("error", () => {});
           socket.on("close", () => {
             channel?.close();
-            if (!headDone)
+            // A connection that ends before the channel opened answers as closed, whatever it sent.
+            if (!settled)
               done({
                 status: "closed",
                 channel: undefined,
@@ -500,7 +510,8 @@ export const rawChannel = (
                 environmentId,
                 nowSeconds: Math.floor(nowMillis / 1000),
               });
-              if (!verified.ok) throw new Error(verified.reason);
+              // A certificate the pinned identity did not sign ends the attempt, as a client does.
+              if (!verified.ok) return socket.destroy();
               if (options.handshake === false) {
                 return done({
                   status: undefined,
@@ -522,7 +533,12 @@ export const rawChannel = (
               };
               send(meshRecord(nk.writeFirst()));
             } else {
-              const handshake = finish(record);
+              let handshake: Established;
+              try {
+                handshake = finish(record);
+              } catch {
+                return socket.destroy();
+              }
               const transport = handshake.transport;
               channel = createMeshChannel({
                 transport,
