@@ -1071,6 +1071,9 @@ describe("IPv6 discovery transport", () => {
         noHandlers,
         () =>
           Effect.gen(function* () {
+            // The start-up polls have run, so the next poll is the one that leaves and rebuilds.
+            yield* Effect.yieldNow;
+            yield* Effect.yieldNow;
             host.vanish("udp6", GROUP6, "fe80::2%eth1");
             current = { en0: both.en0 ?? [] };
             yield* TestClock.adjust("10 seconds");
@@ -1096,6 +1099,9 @@ describe("IPv6 discovery transport", () => {
           noHandlers,
           () =>
             Effect.gen(function* () {
+              // The start-up polls have run, so the next poll is the one that leaves and rebuilds.
+              yield* Effect.yieldNow;
+              yield* Effect.yieldNow;
               host.vanish("udp4", "239.255.84.51", "192.168.2.5");
               current = { en0 };
               yield* TestClock.adjust("10 seconds");
@@ -1126,6 +1132,9 @@ describe("IPv6 discovery transport", () => {
         () =>
           Effect.gen(function* () {
             host.failJoin("fe80::1%en0", "ENOBUFS");
+            // The start-up polls have run, so the next poll is the one that leaves and rebuilds.
+            yield* Effect.yieldNow;
+            yield* Effect.yieldNow;
             host.vanish("udp6", GROUP6, "fe80::2%eth1");
             current = { en0: both.en0 ?? [] };
             yield* TestClock.adjust("10 seconds");
@@ -1140,20 +1149,51 @@ describe("IPv6 discovery transport", () => {
     }),
   );
 
+  it.effect("leaves a healthy interface's membership alone while another stays tentative", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost(
+        "linux",
+        {},
+        new Map([
+          ["en0", 14],
+          ["eth1", 15],
+        ]),
+      );
+      host.failSenderBind("fe80::2", ...Array.from({ length: 12 }, () => "EADDRNOTAVAIL"));
+      const both: Interfaces = {
+        en0: [entryOf("fe80::1", "IPv6", SLASH_64, 14)],
+        eth1: [entryOf("fe80::2", "IPv6", SLASH_64, 15)],
+      };
+      yield* withSession(
+        fakeNetwork(host, () => both),
+        noHandlers,
+        () =>
+          Effect.gen(function* () {
+            for (let poll = 0; poll < 5; poll++) yield* TestClock.adjust("10 seconds");
+            const en0 = host.log.filter((line) => line.endsWith("fe80::1%en0"));
+            expect(en0.filter((line) => line.includes(" leave "))).toEqual([]);
+            expect(en0.filter((line) => line.includes(" join "))).toHaveLength(1);
+          }),
+      );
+    }),
+  );
+
   it.effect("counts a join the interface already holds as joined", () =>
     Effect.gen(function* () {
       const host = new FakeHost("darwin");
       host.failJoin("192.168.1.10", "EADDRINUSE");
+      const reached: Array<string> = [];
       yield* withSession(
         fakeNetwork(host, () => ({ en0: [entryOf("192.168.1.10", "IPv4", "255.255.255.0")] })),
         noHandlers,
-        () =>
-          Effect.sync(() =>
-            expect(host.log.filter((line) => line.startsWith("v4 sender via"))).toEqual([
-              "v4 sender via 192.168.1.10",
-            ]),
-          ),
+        (session) =>
+          session.broadcast((via) => {
+            reached.push(via.address);
+            return new Uint8Array([1]);
+          }),
       );
+      // The sender is kept, so announcements go out on it.
+      expect(reached).toEqual(["192.168.1.10"]);
     }),
   );
 

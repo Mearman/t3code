@@ -87,17 +87,23 @@ export const isTailnetHost = (host: string): boolean => {
   return ipv6 !== null && ipv6PrefixMatches(ipv6, [0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0], 48);
 };
 
+/** The eight hextets of an IPv6 address, ignoring any zone, or null. */
+const ipv6Hextets = (host: string): readonly number[] | null => {
+  const [bare] = host.split("%");
+  return bare === undefined ? null : parseIpv6Address(bare);
+};
+
 /** A unique-local IPv6 address (fc00::/7), in any spelling and with or without a zone. */
 export const isUniqueLocalIpv6 = (host: string): boolean => {
-  const parts = parseIpv6Address(host.split("%")[0] ?? "");
-  return parts !== null && (parts[0]! & 0xfe00) === 0xfc00;
+  const first = ipv6Hextets(host)?.[0];
+  return first !== undefined && (first & 0xfe00) === 0xfc00;
 };
 
 /** An IPv6 address as eight lower-case hextets, whatever its spelling, or null. */
-export const canonicalIpv6 = (host: string): string | null => {
-  const parts = parseIpv6Address(host.split("%")[0] ?? "");
-  return parts === null ? null : parts.map((part) => part.toString(16)).join(":");
-};
+export const canonicalIpv6 = (host: string): string | null =>
+  ipv6Hextets(host)
+    ?.map((part) => part.toString(16))
+    .join(":") ?? null;
 
 export const isSharedAddressSpaceHost = (host: string): boolean => {
   const parts = parseIpv4Address(host);

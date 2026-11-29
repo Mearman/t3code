@@ -22,11 +22,13 @@ import * as DirectEndpoints from "./DirectEndpoints.ts";
 import { realInterfaces } from "../mesh/MeshDiscoveryTransport.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 import {
+  NetworkInterfacesSource,
   readIsolatedLinuxBridges,
-  readUnstableIpv6,
+  readLinuxBridges,
   resolveBoundEndpoints,
 } from "./DirectEndpoints.ts";
-import { realInterfaceGroups } from "../startupAccess.ts";
+import { readUnstableIpv6, realInterfaceGroups } from "../startupAccess.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const INTERFACES: ReturnType<typeof NodeOS.networkInterfaces> = {
   lo0: [
@@ -525,6 +527,9 @@ describe("resolveBoundEndpoints tagging and spelling", () => {
           "fd00000100000000000000000000aaaa 02 40 00 01 en0",
           "fd00000100000000000000000000bbbb 02 40 00 21 en0",
           "fd00000100000000000000000000cccc 02 40 00 40 en0",
+          // Deprecated only, and failed duplicate-address detection only.
+          "fd00000100000000000000000000dddd 02 40 00 20 en0",
+          "fd00000100000000000000000000eeee 02 40 00 08 en0",
           "garbage",
         ].join("\n"),
       );
@@ -533,9 +538,51 @@ describe("resolveBoundEndpoints tagging and spelling", () => {
         "fd00:1:0:0:0:0:0:aaaa",
         "fd00:1:0:0:0:0:0:bbbb",
         "fd00:1:0:0:0:0:0:cccc",
+        "fd00:1:0:0:0:0:0:dddd",
+        "fd00:1:0:0:0:0:0:eeee",
       ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it("lists an explicit upper-case tailnet bind as the tailnet route, and keeps it on a cloud VM", () => {
+    const host = "FD7A:115C:A1E0::1";
+    for (const onCloudVm of [false, true]) {
+      expect(
+        resolveBoundEndpoints({
+          platform: "linux",
+          host,
+          port: 3773,
+          interfaces: INTERFACES,
+          onCloudVm,
+        }),
+      ).toEqual([{ kind: "tailnet", httpBaseUrl: "http://[fd7a:115c:a1e0::1]:3773/" }]);
+    }
+  });
+
+  it("lists an explicit IPv4 bind as asked, unlike an IPv6 one that an isolated bridge holds", () => {
+    const interfaces = {
+      mybr0: [
+        {
+          address: "10.9.0.1",
+          netmask: "255.255.255.0",
+          family: "IPv4" as const,
+          mac: "aa:bb:cc:00:00:09",
+          internal: false,
+          cidr: "10.9.0.1/24",
+        },
+      ],
+    };
+    const bridges = { isolated: new Set(["mybr0"]), ports: new Set<string>() };
+    expect(
+      resolveBoundEndpoints({
+        platform: "linux",
+        host: "10.9.0.1",
+        port: 3773,
+        interfaces,
+        bridges,
+      }),
+    ).toEqual([{ kind: "lan", httpBaseUrl: "http://10.9.0.1:3773/" }]);
+  });
 
   it("classifies the names of overlay and container networks as virtual on every platform", () => {
     const names = [
@@ -558,6 +605,109 @@ describe("resolveBoundEndpoints tagging and spelling", () => {
       expect(realInterfaceGroups(interfaces, platform)).toEqual([]);
     }
   });
+});
+
+const sysfsFileSystem = (
+  files: Readonly<Record<string, string>>,
+  directories: Readonly<Record<string, ReadonlyArray<string>>>,
+) =>
+  Layer.succeed(
+    FileSystem.FileSystem,
+    FileSystem.makeNoop({
+      exists: (path) => Effect.succeed(path in files || path in directories),
+      readDirectory: (path) => Effect.succeed([...(directories[path] ?? [])]),
+      readFileString: (path) =>
+        path in files
+          ? Effect.succeed(files[path] ?? "")
+          : Effect.fail(new Error("absent") as never),
+    }),
+  );
+
+describe("DirectEndpoints reads Linux facts for explicit binds too", () => {
+  const ula = (name: string, address: string) => ({
+    [name]: [ipv6Entry(address, "aa:bb:cc:dd:ee:09")],
+  });
+  const resolveOn = (
+    interfaces: ReturnType<typeof NodeOS.networkInterfaces>,
+    host: string,
+    fileSystem: Layer.Layer<FileSystem.FileSystem>,
+  ) =>
+    Effect.flatMap(DirectEndpoints.DirectEndpoints, (service) => service.resolveAvailable()).pipe(
+      Effect.provide(
+        DirectEndpoints.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerServeConfig(host),
+              layerTailscaleUp,
+              layerServeProbe(200),
+              fileSystem,
+              Layer.succeed(HostProcess.Platform, "linux"),
+            ),
+          ),
+        ),
+      ),
+      Effect.provideService(NetworkInterfacesSource, () => interfaces),
+    );
+
+  effectIt.effect("drops an explicit bind that only an isolated bridge holds", () =>
+    Effect.gen(function* () {
+      const fileSystem = sysfsFileSystem(
+        { "/sys/class/net/mybr0/bridge": "" },
+        { "/sys/class/net/mybr0/brif": [] },
+      );
+      expect(yield* resolveOn(ula("mybr0", "fd42:1::1"), "fd42:1::1", fileSystem)).toEqual([]);
+    }),
+  );
+
+  effectIt.effect("drops an explicit bind that only a bridge port holds", () =>
+    Effect.gen(function* () {
+      const fileSystem = sysfsFileSystem({ "/sys/class/net/eno1/brport": "" }, {});
+      expect(yield* resolveOn(ula("eno1", "fd42:2::1"), "fd42:2::1", fileSystem)).toEqual([]);
+      // Without the bridge facts the same bind is listed, so the test discriminates.
+      expect(
+        yield* resolveOn(ula("eno1", "fd42:2::1"), "fd42:2::1", sysfsFileSystem({}, {})),
+      ).toEqual([{ kind: "lan", httpBaseUrl: "http://[fd42:2::1]:3773/" }]);
+    }),
+  );
+
+  effectIt.effect("passes the kernel's address flags into the endpoints", () =>
+    Effect.gen(function* () {
+      const interfaces = {
+        en0: [
+          ipv6Entry("fd00:1::10", "aa:bb:cc:dd:ee:09"),
+          ipv6Entry("fd00:1::aaaa", "aa:bb:cc:dd:ee:09"),
+        ],
+      };
+      const fileSystem = sysfsFileSystem(
+        {
+          "/proc/net/if_inet6": [
+            "fd000001000000000000000000000010 02 40 00 00 en0",
+            "fd00000100000000000000000000aaaa 02 40 00 01 en0",
+          ].join("\n"),
+        },
+        {},
+      );
+      expect(yield* resolveOn(interfaces, "::", fileSystem)).toEqual([
+        { kind: "lan", httpBaseUrl: "http://[fd00:1::10]:3773/" },
+      ]);
+    }),
+  );
+});
+
+describe("readLinuxBridges", () => {
+  effectIt.effect("reads bridge ports from the brport directory of each interface", () =>
+    Effect.gen(function* () {
+      const bridges = yield* readLinuxBridges(["eno1", "br0"], "/sys/class/net").pipe(
+        Effect.provide(
+          sysfsFileSystem(
+            { "/sys/class/net/eno1/brport": "", "/sys/class/net/br0/bridge": "" },
+            { "/sys/class/net/br0/brif": ["eno1"] },
+          ),
+        ),
+      );
+      expect([...bridges.ports]).toEqual(["eno1"]);
+    }),
+  );
 });
 
 describe("interfaces discovery and direct endpoints both skip", () => {
