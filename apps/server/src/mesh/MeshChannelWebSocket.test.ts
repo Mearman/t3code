@@ -589,6 +589,21 @@ describe("origins", () => {
       ),
   );
 
+  it.effect("compares the port the browser dialled, not the one the connection arrived on", () =>
+    live(
+      Effect.gen(function* () {
+        const b = yield* machine({ listenOnEveryAddress: true });
+        // A port mapping or reverse proxy: the page dialled port 80, which reached this listener's port.
+        const mapped = yield* pageAt(b, `http://${lanAddress()}`, {
+          via: lanAddress(),
+          host: `${lanAddress()}:80`,
+        });
+        expect(b.port).not.toBe(80);
+        expect(mapped.channel).toBeDefined();
+      }),
+    ),
+  );
+
   it.effect(
     "admits a dev page by host name through the Vite proxy, and refuses it by LAN address",
     () =>
