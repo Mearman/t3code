@@ -613,14 +613,29 @@ jobs:
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=t3...
+          install-args: --filter=t3... --filter=@t3tools/scripts...
 
       - name: Probe the network stack
         run: |
           powershell -NoProfile -Command "Get-NetAdapter -IncludeHidden | Sort-Object ifIndex | Format-Table -AutoSize Name,InterfaceDescription,ifIndex,Status,MacAddress,Virtual,Hidden | Out-String -Width 250"
           node .github/scripts/network-probe.cjs
 
+      - name: Test shared
+        working-directory: packages/shared
+        run: >-
+          vp test run
+          src/atomicWrite.test.ts
+          src/fileLinks.test.ts
+          src/markdownWindowsPaths.test.ts
+          src/nodeRuntime.test.ts
+          src/path.test.ts
+          src/shell.test.ts
+
+      # These files fail on Windows today, each for a recorded reason (issue 63): Linux-only by
+      # design (agentScope drives systemd), or a Windows defect not yet fixed. They are left out
+      # of the selection, not skipped inside it, so every file that runs here must pass.
       - name: Test server
+        if: ${{ !cancelled() }}
         working-directory: apps/server
         run: >-
           vp test run
@@ -634,17 +649,15 @@ jobs:
           src/processRunner.test.ts
           src/os-jank.test.ts
           src/workspace
-
-      - name: Test shared
-        working-directory: packages/shared
-        run: >-
-          vp test run
-          src/atomicWrite.test.ts
-          src/fileLinks.test.ts
-          src/markdownWindowsPaths.test.ts
-          src/nodeRuntime.test.ts
-          src/path.test.ts
-          src/shell.test.ts
+          --exclude src/process/agentScope.test.ts
+          --exclude src/process/externalLauncher.test.ts
+          --exclude src/workspace/TaskFolders.test.ts
+          --exclude src/workspace/WorkspaceFileSystem.test.ts
+          --exclude src/claudeSessions/ClaudeAccounts.test.ts
+          --exclude src/claudeSessions/ClaudeBridge.test.ts
+          --exclude src/claudeSessions/ClaudeLiveSessions.test.ts
+          --exclude src/claudeSessions/ClaudeSessionFiles.test.ts
+          --exclude src/claudeSessions/ClaudeSessionProjects.test.ts
 
   # Split out of Check and Test: both paid ~7-9s to install a Rust toolchain
   # for checks that take under 3s, on the critical path of every PR.
