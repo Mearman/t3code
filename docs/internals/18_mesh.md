@@ -13,8 +13,8 @@ Each environment has a mesh identity key (Ed25519), separate from its T3 Connect
 rotating or losing one leaves the other. It lives in the server's secret store, and the descriptor
 names its public half as `meshIdentityKey`. Its fingerprint (160 bits of SHA-256, grouped base32) is
 what people compare; `t3 environment discovered` prints the machine's own. Every signed statement
-(presence, identity proof, static key certificate, initiator hello) has its own signing context,
-so a signature for one never verifies as another.
+(presence, identity proof, static key certificate) has its own signing context, so a signature
+for one never verifies as another.
 
 ## Discovery
 
@@ -127,13 +127,14 @@ an already trusted machine opens.
 - A discovered machine is listed (`peerLinks.discovered`, `t3 environment discovered`, and after the
   links in `t3 environment list`) with its fingerprint. It has no access here and this machine
   sends it nothing: no pairing code, no token, no request.
-- **Trust waits for the encrypted channel.** Discovery announces plain-http IPv4 addresses on the
-  local network, and a pairing code never goes over plain http there. So this slice delivers
-  discovery, listing, the identity proof and the stored key; `peerLinks.trustDiscovered` and
-  `t3 environment trust` refuse with `needs_encrypted_channel`, and the listings print no trust
-  command. Trust opens with the Noise channel
-  ([#65](https://github.com/Mearman/t3code/issues/65)). A discovered machine can be linked
-  meanwhile with `t3 environment link` at an https address, as any machine can.
+- **Trust goes through the encrypted channel.** Discovery announces plain-http IPv4 addresses on the
+  local network, and a pairing code never goes over plain http there. `peerLinks.trustDiscovered`
+  and `t3 environment trust` first open the channel (below) to the identity of the approved
+  fingerprint at the announced addresses, then link at the mesh origin that names that identity, so
+  the pairing code, the token and all later link traffic travel only inside it. A machine without
+  the channel (an older or upstream server) is refused with `needs_encrypted_channel` and is sent
+  nothing but the upgrade request. The listings name the trust command but never build one from
+  network-supplied text.
 - **Linking at an approved identity.** A link may carry `expectedFingerprint`, which trust will
   use. Before any pairing code is sent, the answering server must sign a fresh nonce and its
   environment with the private half of the key of that fingerprint
@@ -141,12 +142,11 @@ an already trusted machine opens.
   (`PeerLink.meshIdentityKey`) in the fork's own table, so an upstream rebuild of the link table
   keeps it. A later link that proves a different key is refused with `identity_changed`, naming
   both fingerprints; unlinking and linking again is how the user accepts the new key.
-- **What the proof does and does not stop.** It stops a server that copied the public key or the
-  announcement and has no path to the real machine. It does not stop an active relay: the request
-  names an origin, but the server cannot check it, so a relay forwards the request unchanged to the
-  real machine's public proof route and passes the answer back, and that access is all it needs to
-  redeem a stolen pairing code there. Nor does it stop an https name whose certificate the attacker
-  holds. The encrypted channel must bind the proof to the channel itself.
+- **What the proof does and does not stop.** Over https it stops a server that copied the
+  public key or the announcement, but not an active relay: the server cannot check the origin a
+  request names, so a relay forwards it to the real machine's public proof route and passes the
+  answer back. Inside the channel the proof is still asked for, but the channel itself is the
+  binding: it ends at a static key the pinned identity certified, which a relay does not hold.
 - The other approval path is a client paired with both machines: it already mints a code on one
   for the other through `peerLinks.pairLink`, and the client surfaces will offer discovered
   machines there ([#68](https://github.com/Mearman/t3code/issues/68),
@@ -155,15 +155,69 @@ an already trusted machine opens.
 
 ## Routes
 
-Linking and client connections both travel inside a Noise NK channel to the identity stored on
-the link (the channel, certificate and mux are in `packages/shared/src/mesh`). Under it a router
-chooses the physical path: any announced address, any https origin, or a relay. Each candidate is
-probed with the same handshake that will carry the traffic, scored by smoothed round trip, and the
-best plus one warm standby kept; new streams move when a candidate is clearly better or the active
-path misses keepalives, and the interface watch that drives announcements also drives re-probing.
-Inside the channel the target serves its normal HTTP and WebSocket routes, so every scope and fence
-applies unchanged ([#65](https://github.com/Mearman/t3code/issues/65),
-[#66](https://github.com/Mearman/t3code/issues/66)).
+Linking and link traffic travel inside the channel to the identity stored on the link. Inside it the
+target serves its normal HTTP routes, so every scope and fence applies unchanged. A link through the
+channel keeps the addresses that last reached its machine, refreshed whenever discovery hears it, so
+it works with discovery off, with the machine unheard and after a restart, and unlinking still ends
+its session there. A router choosing among those addresses, https origins and relays, moving streams
+when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
+
+### The channel
+
+[`packages/shared/src/mesh`](../../packages/shared/src/mesh) holds the construction;
+[`apps/server/src/mesh`](../../apps/server/src/mesh) serves it.
+
+- **Construction.** `Noise_NK_25519_ChaChaPoly_SHA256` ([Noise, revision
+  34](https://noiseprotocol.org/noise.html)) on the audited `@noble` primitives, checked against
+  published NK test vectors. NK fits: the initiator knows the responder's key in advance and the
+  responder learns nothing about who connects; who the initiator is gets settled by the pairing code
+  and the bearer token inside, as on any other transport. Each server holds a static X25519 key in
+  memory only, new at every start, and its identity key certifies that key for its environment.
+- **Invariants.** The channel is an upgrade on the server's own listener, so it is reached wherever
+  the server is. The initiator uses only a static key that the identity pinned for the environment
+  it means to reach certified, and sends nothing before the handshake but the upgrade and its first
+  handshake message, which the responder checks for shape before any key agreement. Inside, each
+  stream is one HTTP connection handed to the server's own listener as coming from the outer
+  connection's client; forwarding headers inside are never trusted, since the initiator wrote them,
+  and no inner request counts as from this host.
+- **Mesh origins.** A link through the channel is stored at `http://<fingerprint>.t3-mesh.invalid`.
+  `.invalid` never resolves (RFC 6761), so the HTTP clients' `fetch` sends such a request through
+  the channel to that identity or fails; there is no path to it in clear. `peerOrigin` accepts a
+  mesh origin, and a link at one needs the same fingerprint approved, so a proof answered by a relay
+  cannot pin another key. OAuth binds the token to that origin's `/mcp`.
+- **What it protects.** The pairing code, token and traffic are confidential and authenticated
+  against a passive tap or an active relay; a relay, or a server with a copied key, certificate or
+  announcement, cannot finish the handshake. Each channel has fresh ephemeral keys on both sides, so
+  a recorded session replayed to the responder fails at its first transport message. A changed
+  identity key is refused with `identity_changed` before any code is sent.
+- **Two pools.** A channel is anonymous until a request inside it presents a credential this
+  machine issued (a link's bearer, an MCP client's or a client session); then it moves to an
+  authenticated pool that anonymous channels cannot fill. The anonymous pool is small, with a short
+  idle limit and a short lifetime; the authenticated pool has an idle limit and no lifetime, so a
+  linked thread or a long wait is never cut. Each pool caps channels in total and per source (an
+  IPv6 /64 counting as one). An authenticated channel is handed a single-use ticket that admits the
+  initiator's next channel straight to the authenticated pool, so a machine already linked
+  reconnects past a full anonymous pool; a ticket alone buys only an anonymous channel's life, as a
+  credential must still show inside before that ends. Tickets live in memory, so after a restart a
+  linked machine's first channel is anonymous until its first request.
+- **Lifetime with drain.** At an anonymous channel's lifetime the responder takes no new streams
+  and tells the initiator, which opens a fresh channel for new requests; streams already open get
+  a bounded grace before the channel closes. Turning linking off closes every channel, handshaking
+  ones included, and a channel closes when its initiator is slow to finish the handshake, when
+  nothing has passed either way for its pool's idle limit, or when its initiator stops reading the
+  replies.
+- **What it does not.** It does not hide that two machines talk, when, or how much. A sender with
+  many source addresses can fill the anonymous pool and keep it full by reopening channels as they
+  close, which delays a new, unlinked machine's first contact (trust) and a linked machine's first
+  channel after a restart, until its first request is in; channels already authenticated, and
+  linked machines holding a ticket, are unaffected
+  ([#82](https://github.com/Mearman/t3code/issues/82)). A ticket read off the wire by an on-path
+  observer is spent by whoever uses it first, which can make the real machine's next channel start
+  anonymous. A leaked static key and its certificate stay usable until the certificate expires,
+  which can be up to a day after the leak, even across a restart: the running server certifies the
+  same key afresh twice a day, and the verifier checks only expiry. Only HTTP streams are carried
+  ([#78](https://github.com/Mearman/t3code/issues/78)), and only servers open channels
+  ([#79](https://github.com/Mearman/t3code/issues/79)).
 
 ## Relay
 
