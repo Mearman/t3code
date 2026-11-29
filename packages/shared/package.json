@@ -711,6 +711,14 @@
       "types": "./src/mesh/mux.ts",
       "import": "./src/mesh/mux.ts"
     },
+    "./mesh/channel": {
+      "types": "./src/mesh/channel.ts",
+      "import": "./src/mesh/channel.ts"
+    },
+    "./mesh/origin": {
+      "types": "./src/mesh/origin.ts",
+      "import": "./src/mesh/origin.ts"
+    },
     "./mesh/discovery": {
       "types": "./src/mesh/discovery.ts",
       "import": "./src/mesh/discovery.ts"
