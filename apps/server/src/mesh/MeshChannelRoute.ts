@@ -498,6 +498,42 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
 
 const TICKET_HEADER = "t3-mesh-ticket";
 
+/**
+ * Whether a page's handshake is refused by the Origin rule. It is decided before the handshake can take a slot, spend a ticket or cost a key agreement, from the raw socket's two ends, never the forwarded client address.
+ */
+const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
+  state: RouteState,
+  request: HttpServerRequest.HttpServerRequest,
+  connection: NodeHttp.IncomingMessage["socket"],
+) {
+  const origin = request.headers.origin;
+  if (origin === undefined) return false;
+  const arrival = {
+    host: request.headers.host,
+    forwardedHost: request.headers["x-forwarded-host"],
+    localAddress: connection.localAddress,
+    peerAddress: connection.remoteAddress,
+  };
+  return !admitsMeshOrigin(origin, arrival, yield* state.origins.known);
+});
+
+/**
+ * A slot for an admission. A ticket this attempt claims buys an authenticated slot, unrated, and is returned so the handshake spends it; a ticket that buys none is released, keeping its budget, and the attempt falls back to an anonymous slot, which spends an admission from the source's rate. A full pool spends none.
+ */
+const acquireSlot = (state: RouteState, clientAddress: string, offered: string | undefined) => {
+  const ticket = state.tickets.claim(offered) ? offered : undefined;
+  if (ticket !== undefined) {
+    const authenticated = state.authenticated.acquire(clientAddress);
+    if (authenticated !== undefined) return { release: authenticated, ticket };
+    state.tickets.release(ticket);
+  }
+  const release = state.anonymous.acquire(clientAddress);
+  if (release === undefined) return undefined;
+  if (state.rate.take(clientAddress)) return { release, ticket: undefined };
+  release();
+  return undefined;
+};
+
 const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   // Served only while linking is on, and indistinguishable from no route at all while it is off.
@@ -530,31 +566,16 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   ) {
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
-  // A page's handshake: refused before it can take a slot, a ticket or a key agreement.
-  const origin = request.headers.origin;
-  const arrival = {
-    host: request.headers.host,
-    forwardedHost: request.headers["x-forwarded-host"],
-    localAddress: connection.localAddress,
-    peerAddress: connection.remoteAddress,
-  };
-  if (origin !== undefined && !admitsMeshOrigin(origin, arrival, yield* state.origins.known)) {
+  if (yield* refusesPage(state, request, connection)) {
     return HttpServerResponse.text("Forbidden", { status: 403 });
   }
-  // A ticket this attempt alone has claimed goes to the authenticated pool, or to the anonymous
-  // one if that is full; an offer of a ticket another attempt holds counts as no ticket.
+  // A ticket this attempt alone has claimed goes to the authenticated pool; an offer of a ticket
+  // another attempt holds counts as no ticket.
   const offered = request.headers[TICKET_HEADER];
-  const ticket = state.tickets.claim(offered) ? offered : undefined;
-  const ticketSlot = ticket === undefined ? undefined : state.authenticated.acquire(clientAddress);
-  const ticketed = ticketSlot !== undefined;
-  // A ticket that bought no slot stays for a later offer.
-  if (ticket !== undefined && !ticketed) state.tickets.release(ticket);
-  // An anonymous slot, a ticket's fallback included, spends an admission from the source's rate.
-  let release = ticketSlot ?? state.anonymous.acquire(clientAddress);
-  if (release !== undefined && !ticketed && !state.rate.take(clientAddress)) {
-    release();
-    release = undefined;
-  }
+  const slot = acquireSlot(state, clientAddress, offered);
+  const release = slot?.release;
+  const ticketed = slot?.ticket !== undefined;
+  const ticket = slot?.ticket;
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,
