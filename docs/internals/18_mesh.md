@@ -183,11 +183,14 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   nothing about whether the pinned identity answers there; a completed handshake says exactly that.
   The route under the open channel is checked instead by one small request inside that channel,
   which takes no handshake and no slot at the machine, and which a route gone dark under an open
-  connection fails. That check says only that the route works: its time includes the machine
-  answering, so every route is priced by handshakes alone, and after a network change the open
-  channel's route is measured by a handshake again. The round trip is smoothed as TCP's is, and each
-  kind of route can add a standing cost, which is how a relay route
-  ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
+  connection fails. That check says only that the route works, since its time includes the machine
+  answering, and it counts as failed only when it goes unanswered: a stream the channel refuses,
+  full here or draining there, says nothing about the route. The open channel's route is still
+  priced by a handshake every few intervals, and after a network change, so a path that degrades
+  under a long-lived channel is left. A route's price is the median of its last three handshakes,
+  the oldest standing in for any not yet taken, so one slow or fast sample never moves it, in steady
+  state or after a network change; and each kind of route can add a standing cost, which is how a
+  relay route ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
 - **Busy answers.** A machine that answers that it is full was reached, but anything that holds the
   address can answer that, so only a few busy answers in a row count as reaching it; after that each
   counts as a failure.
@@ -208,8 +211,9 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   a resumption ticket; a measurement never spends one, so measuring cannot move a channel between
   the machine's pools.
 - **Network changes.** When discovery sees the interfaces change, each in-use machine is measured
-  again at once, the switch delay is lifted, and one failed measurement marks a route down. With
-  discovery off, a dead route is found by the periodic measurement, later.
+  again at once, the switch delay is lifted until the next deliberate switch (a failover meanwhile
+  leaves it lifted), and one failed measurement marks a route down. With discovery off, a dead route
+  is found by the periodic measurement, later.
 - **Cost.** A machine is measured only for a while after a request last used it. Measuring an open
   channel is traffic that keeps it from the machine's idle close, so a channel nobody uses stays
   open for at most that while plus the idle limit, then closes. Handshakes run one at a time, so
