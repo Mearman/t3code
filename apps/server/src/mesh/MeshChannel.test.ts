@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - A tap sees what the network sees.
 import * as NodeNet from "node:net";
+import * as NodeTimers from "node:timers";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import {
@@ -991,6 +992,68 @@ it.effect("a request waiting for a stream settles when its channel closes under 
       client.destroy();
       // Both settle: the held ones fail with the channel, the waiting one is never left hanging.
       yield* Effect.promise(() => Promise.all([...held, waiting]));
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/**
+ * Starts `request` with a signal, aborts it once it is waiting, and settles with the error's name,
+ * or "answered": a plain fetch caller's abort, outside any Effect. On a cached channel only
+ * microtasks lie before the wait, so it is waiting once a few macrotasks have run.
+ */
+const abortedWhileWaiting = async (request: (signal: AbortSignal) => Promise<Response>) => {
+  const controller = new AbortController();
+  const settled = request(controller.signal).then(
+    () => "answered",
+    (error: unknown) => (error instanceof Error ? error.name : "rejected"),
+  );
+  for (let turn = 0; turn < 3; turn += 1) {
+    await new Promise<void>((resolve) => NodeTimers.setImmediate(resolve));
+  }
+  controller.abort();
+  return settled;
+};
+
+it.effect("a request waiting for a stream gives up the moment it is aborted", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* drainingMachine;
+      const ids = Array.from({ length: MESH_MAX_STREAMS }, (_, index) => `abort-${index}`);
+      const entered = ids.map((id) => holdEntered(id));
+      for (const id of ids) void m.get(`/test/hold?ms=600000&id=${id}`);
+      yield* Effect.promise(() => Promise.all(entered));
+      // Every stream is taken, so this one waits; aborting it ends it there, with no stream freed.
+      const outcome = yield* Effect.promise(() =>
+        abortedWhileWaiting((signal) =>
+          m.meshFetch(`${m.origin}/.well-known/t3/environment`, { signal }),
+        ),
+      );
+      expect(outcome).toBe("AbortError");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a request waiting for a stream on a channel that drains is sent on a fresh one", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* drainingMachine;
+      // Every stream is held past the lifetime and its grace, so none ends to free a slot.
+      const holdMs = Duration.toMillis(
+        Duration.sum(
+          Duration.sum(m.anonymous.lifetime, m.anonymous.drainGrace),
+          Duration.minutes(1),
+        ),
+      );
+      const ids = Array.from({ length: MESH_MAX_STREAMS }, (_, index) => `drained-${index}`);
+      const entered = ids.map((id) => holdEntered(id));
+      for (const id of ids) void m.get(`/test/hold?ms=${holdMs}&id=${id}`);
+      yield* Effect.promise(() => Promise.all(entered));
+      const waiting = m.get();
+      const notice = m.tap.nextFromResponder();
+      yield* TestClock.adjust(m.anonymous.lifetime);
+      yield* Effect.promise(() => notice);
+      expect(yield* Effect.promise(() => waiting)).toBe(200);
+      expect(m.tap.clients).toHaveLength(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
