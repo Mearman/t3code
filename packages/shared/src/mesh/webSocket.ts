@@ -47,6 +47,8 @@ const MeshWebSocketErrorReason = Schema.Literals([
   "stream_failed",
   /** The random source threw or gave the wrong length, so no frame could be masked. */
   "random_failed",
+  /** The caller aborted the opening handshake; its stream was reset. */
+  "aborted",
 ]);
 export type MeshWebSocketErrorReason = typeof MeshWebSocketErrorReason.Type;
 

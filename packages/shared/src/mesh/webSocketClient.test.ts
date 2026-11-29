@@ -8,6 +8,7 @@ import {
   createHttpRequestParser,
   httpHeaderValues,
   type HttpRequestHead,
+  MeshHttpError,
 } from "./http1.ts";
 import { meshChannelPair, readAll } from "./meshStreams.testkit.ts";
 import { meshOriginFor } from "./origin.ts";
@@ -18,12 +19,14 @@ import {
   type WebSocketEvent,
   webSocketAccept,
 } from "./webSocket.ts";
+import { sendMeshHttpRequest } from "./httpClient.ts";
 import { connectMeshWebSocket } from "./webSocketClient.ts";
 
 const encoder = new TextEncoder();
 const FINGERPRINT = "abcdefghijklmnopqrstuvwxyz234567";
 const URL_ = `${meshOriginFor(FINGERPRINT)}/ws?v=1`;
 const isMeshWebSocketError = Schema.is(MeshWebSocketError);
+const isMeshHttpError = Schema.is(MeshHttpError);
 const isMeshByteStreamError = Schema.is(MeshByteStreamError);
 
 const failureOf = (promise: Promise<unknown>) =>
@@ -305,13 +308,16 @@ describe("a WebSocket client over a byte stream", () => {
     ).toEqual({ reason: "invalid_input", closeCode: undefined });
   });
 
-  it.each([
+  const refusals: ReadonlyArray<readonly [string, () => Uint8Array, "ended" | "reset_by_peer"]> = [
     // A whole refusal ends its stream as any whole response does.
-    [
-      "a status other than 101",
-      () => encoder.encode("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"),
-      "ended",
-    ],
+    ...[403, 404, 503].map(
+      (status) =>
+        [
+          `a ${status} answer`,
+          () => encoder.encode(`HTTP/1.1 ${status} No\r\nContent-Length: 0\r\n\r\n`),
+          "ended",
+        ] as const,
+    ),
     [
       "a wrong accept value",
       () =>
@@ -320,22 +326,28 @@ describe("a WebSocket client over a byte stream", () => {
         ),
       "reset_by_peer",
     ],
-  ])("fails the handshake on %s and releases the stream", async (_name, answer, released) => {
-    const link = meshChannelPair();
-    const { stream } = link.open();
-    const far = link.accepted().then(server);
-    const outcome = far.then(async (end) => {
-      await end.handshake(answer);
-      return end.outcome();
-    });
-    expect(
-      await failureOf(connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random })),
-    ).toEqual({
-      reason: "handshake_failed",
-      closeCode: undefined,
-    });
-    expect(await outcome).toBe(released);
-  });
+  ];
+  it.each(refusals)(
+    "fails the handshake on %s and releases the stream",
+    async (_name, answer, released) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      const far = link.accepted().then(server);
+      const outcome = far.then(async (end) => {
+        await end.handshake(answer);
+        return end.outcome();
+      });
+      expect(
+        await failureOf(
+          connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }),
+        ),
+      ).toEqual({
+        reason: "handshake_failed",
+        closeCode: undefined,
+      });
+      expect(await outcome).toBe(released);
+    },
+  );
 
   it.each([
     ["a sec-websocket-key", [["Sec-WebSocket-Key", "x"]]],
@@ -737,5 +749,105 @@ describe("the WebSocket client's edges", () => {
     });
     await link.drain();
     expect(resets).toEqual(["cancel"]);
+  });
+});
+
+describe("why a connect failed", () => {
+  // A transport tells a machine that is draining or restarting from one it cannot speak to by these reasons, so a stream that went away is never reported as a refused handshake.
+  it("fails a socket and a request alike as stream_failed when the responder refuses the stream", async () => {
+    const link = meshChannelPair({ accept: () => undefined });
+    expect(
+      await failureOf(
+        connectMeshWebSocket(link.open().stream, { url: URL_, random: countingRandom().random }),
+      ),
+    ).toEqual({
+      reason: "stream_failed",
+      closeCode: undefined,
+    });
+    const request = await sendMeshHttpRequest(link.open().stream, {
+      method: "GET",
+      url: URL_,
+    }).then(
+      () => "no error",
+      (error: unknown) => (isMeshHttpError(error) ? error.reason : error),
+    );
+    expect(request).toBe("stream_failed");
+  });
+
+  it("fails as stream_failed when the channel closes while the upgrade waits for its answer", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const connecting = failureOf(
+      connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }),
+    );
+    const far = await link.accepted();
+    await server(far)
+      .handshake(() => {
+        link.initiator.close();
+        return new Uint8Array(0);
+      })
+      .catch(() => {});
+    expect(await connecting).toEqual({ reason: "stream_failed", closeCode: undefined });
+  });
+
+  it("fails as stream_failed when the stream ends before any answer", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link.accepted().then(async (far) => {
+      await server(far).handshake(() => new Uint8Array(0));
+      await far.end();
+    });
+    expect(
+      await failureOf(connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random })),
+    ).toEqual({
+      reason: "stream_failed",
+      closeCode: undefined,
+    });
+  });
+
+  it("fails as aborted on a signal already aborted, and when it aborts while the upgrade waits", async () => {
+    const already = new AbortController();
+    already.abort();
+    const first = meshChannelPair();
+    expect(
+      await failureOf(
+        connectMeshWebSocket(first.open().stream, {
+          url: URL_,
+          random: countingRandom().random,
+          signal: already.signal,
+        }),
+      ),
+    ).toEqual({ reason: "aborted", closeCode: undefined });
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const controller = new AbortController();
+    const connecting = failureOf(
+      connectMeshWebSocket(stream, {
+        url: URL_,
+        random: countingRandom().random,
+        signal: controller.signal,
+      }),
+    );
+    await server(await link.accepted())
+      .handshake(() => {
+        controller.abort();
+        return new Uint8Array(0);
+      })
+      .catch(() => {});
+    expect(await connecting).toEqual({ reason: "aborted", closeCode: undefined });
+  });
+
+  it("fails as handshake_failed on an answer that is not HTTP", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link
+      .accepted()
+      .then((far) => server(far).handshake(() => encoder.encode("SSH-2.0-OpenSSH\r\n\r\n")));
+    expect(
+      await failureOf(connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random })),
+    ).toEqual({
+      reason: "handshake_failed",
+      closeCode: undefined,
+    });
   });
 });
