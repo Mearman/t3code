@@ -727,6 +727,10 @@
       "types": "./src/mesh/initiator.ts",
       "import": "./src/mesh/initiator.ts"
     },
+    "./mesh/streamRoom": {
+      "types": "./src/mesh/streamRoom.ts",
+      "import": "./src/mesh/streamRoom.ts"
+    },
     "./mesh/transport": {
       "types": "./src/mesh/transport.ts",
       "import": "./src/mesh/transport.ts"
