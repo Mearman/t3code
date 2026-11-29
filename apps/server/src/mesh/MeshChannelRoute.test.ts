@@ -1291,3 +1291,38 @@ both(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "a ticket a page offers as a subprotocol is voided by stalled attempts as the header's is",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* machine({
+          // One anonymous slot, held throughout: no idle limit or lifetime frees it between attempts.
+          limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
+        });
+        const bearer = yield* linkBearer(b);
+        const headers = yield* earnedTicket(
+          (target, options) => rawChannel(target.url, target.identity, box.environmentId, options),
+          b,
+          bearer,
+        );
+        const ticket = headers.slice("t3-mesh-ticket: ".length, -2);
+        const page = (handshake: boolean) =>
+          rawChannel(b.url, b.identity, box.environmentId, {
+            transport: "websocket",
+            protocols: `t3-mesh, t3-mesh-ticket.${ticket}`,
+            handshake,
+          });
+        expect((yield* rawChannel(b.url, b.identity, box.environmentId)).channel).toBeDefined();
+        for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS; attempt += 1) {
+          const held = yield* page(false);
+          expect(held.status).toBeUndefined();
+          yield* TestClock.adjust(HANDSHAKE_BOUND);
+          yield* Effect.promise(() => held.closed);
+        }
+        // Void: it buys no authenticated slot, and the anonymous pool is full.
+        expect((yield* page(true)).status).toContain(" 503 ");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
