@@ -251,6 +251,7 @@ export interface MeshChannel {
    * quiet, `onMissed` and a close once too many go unanswered. Does nothing on a responder.
    */
   keepaliveTick(): void;
+  /** Opens a stream; throws `channel_closed` at once, writing nothing, once the channel has closed. */
   open(kind: MeshStreamKind, head: Uint8Array, handlers: MeshChannelStreamHandlers): number;
   /** Sends at most the stream's credit; see `MeshMux.send`. */
   send(streamId: number, data: Uint8Array): void;
@@ -440,6 +441,12 @@ export function createMeshChannel(options: {
       if (!closed) liveness?.tick();
     },
     open(kind, head, streamHandlers) {
+      if (closed) {
+        throw new MeshProtocolError({
+          reason: "channel_closed",
+          detail: "The channel is closed; a new stream needs a fresh channel.",
+        });
+      }
       const streamId = mux.open(kind, head);
       handlers.set(streamId, streamHandlers);
       return streamId;
