@@ -185,11 +185,14 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   the channel to that identity or fails; there is no path to it in clear. `peerOrigin` accepts a
   mesh origin, and a link at one needs the same fingerprint approved, so a proof answered by a relay
   cannot pin another key. OAuth binds the token to that origin's `/mcp`.
+- **No mesh host in clear.** A request that names a `*.t3-mesh.invalid` host without arriving on a mesh stream is refused before authentication. The server builds a DPoP proof's expected URL from `Host`, so a proof signed for a mesh origin is valid only inside a channel.
 - **What it protects.** The pairing code, token and traffic are confidential and authenticated
   against a passive tap or an active relay; a relay, or a server with a copied key, certificate or
   announcement, cannot finish the handshake. Each channel has fresh ephemeral keys on both sides, so
   a recorded session replayed to the responder fails at its first transport message. A changed
   identity key is refused with `identity_changed` before any code is sent.
+- **Over a WebSocket.** Browsers and React Native can send only the standard WebSocket handshake, so the route also accepts one with the subprotocol `t3-mesh`. The bytes of its binary messages, concatenated, are the records the custom upgrade carries, and both upgrades feed one record pipe, so every bound below holds on both. A message is at most one whole record, `permessage-deflate` is never agreed (ciphertext does not compress), and any other subprotocol set is refused. The responder closes a text message with 1003, a message over the bound with 1009, a framing violation with 1002 and a channel violation with 1008. Features are agreed inside the encrypted handshake on both transports, never in the subprotocol.
+- **Origin.** A handshake carrying an `Origin` is admitted only when its host is a name this machine knows for itself (its interface addresses, `localhost` and the loopback addresses, its host name and `<host name>.local`, its T3 Connect address and its tailnet name), or it is a browser origin the cookie policy trusts or the hosted app for this build's channel. The request's own `Host`, `X-Forwarded-Host` and `Sec-Fetch-Site` never admit: a page can re-point a name its author controls at this machine (DNS rebinding), and then all three agree with its `Origin`. `Origin: null` is refused. A refused origin takes no slot, spends no ticket and costs no key agreement, so a page the user visits, which shares the user's source address, cannot hold the anonymous slots the user's own client needs. The rule binds browsers only: anything else can send any `Origin`, and a handshake without one is a network peer. A ticket a page offers as the subprotocol `t3-mesh-ticket.<ticket>` is accepted in the offer and never echoed, but not yet redeemed: how a page presents a ticket follows the ticket's move into the encrypted channel.
 - **Two pools.** A channel is anonymous until a request inside it presents a credential this machine
   issued (a link's bearer, an MCP client's or a client session); then it moves to an authenticated
   pool that anonymous channels cannot fill. The anonymous pool is small, with a short idle limit and
@@ -215,7 +218,7 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   channel with an anonymous channel's life; stalling with it holds one slot a credentialed channel
   takes back, at most three times; either way the real machine's next channel starts anonymous.
   Tickets live in memory, so after a restart a linked machine's first channel is anonymous until its
-  first request.
+  first request. Anonymous admissions from one source are also rate limited, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill; clients behind one NAT share that rate.
 - **Lifetime with drain.** At the anonymous lifetime, a channel that is anonymous or on a ticket
   alone takes no new streams and tells the initiator, which opens a fresh channel for new requests
   and closes the drained one once its last stream ends. A stream opened after the drain began is
@@ -234,7 +237,7 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   a reply without the list is refused, and unknown bits are ignored. A
   feature the responder did not offer is never used: the initiator refuses to send it and the
   responder refuses to receive it. Each new frame type or behaviour gets a bit, so builds of
-  different ages keep a channel up.
+  different ages keep a channel up. `ws` streams are one: a responder that offers them hands each, one connection that upgrades to a WebSocket such as the RPC socket at `/ws`, to its listener as it does an `http` stream. [`streamKinds.ts`](../../packages/shared/src/mesh/streamKinds.ts) is the one definition of the kinds a listener takes.
 - **Keepalives** (a feature). A route that goes dark without closing the connection would hold a
   request until something noticed. Once per interval the initiator checks each channel it holds:
   anything the responder sent since the last check shows the route is alive, however slowly it
