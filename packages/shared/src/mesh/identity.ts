@@ -166,10 +166,8 @@ export function verifyMeshStaticKeyCertificate(
   if (staticPublicKey === undefined || signature === undefined) {
     return { ok: false, reason: "malformed" };
   }
-  if (environmentId !== expected.environmentId) {
-    return { ok: false, reason: "environment_mismatch" };
-  }
-  if (notAfter <= expected.nowSeconds) return { ok: false, reason: "expired" };
+  // The signature first: until it verifies, nothing the certificate says is the identity's, so an
+  // impostor's stale or foreign certificate is an invalid signature, never "expired".
   const valid = ed25519.verify(
     signature,
     certificateMessage(environmentId, staticPublicKey, notAfter),
@@ -177,9 +175,12 @@ export function verifyMeshStaticKeyCertificate(
     // Strict RFC 8032 verification: ZIP-215 would accept non-canonical encodings.
     { zip215: false },
   );
-  return valid
-    ? { ok: true, staticPublicKey, notAfter }
-    : { ok: false, reason: "invalid_signature" };
+  if (!valid) return { ok: false, reason: "invalid_signature" };
+  if (environmentId !== expected.environmentId) {
+    return { ok: false, reason: "environment_mismatch" };
+  }
+  if (notAfter <= expected.nowSeconds) return { ok: false, reason: "expired" };
+  return { ok: true, staticPublicKey, notAfter };
 }
 
 /** Binds a server initiator's identity to one channel by signing its handshake hash. */

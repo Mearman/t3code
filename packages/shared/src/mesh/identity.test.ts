@@ -100,6 +100,32 @@ describe("mesh static key certificate", () => {
     });
   });
 
+  it("checks a certificate's signature before its expiry or environment", () => {
+    const { certificate, expected } = certified();
+    // An impostor's certificate, stale and for another environment: what it says is not the
+    // identity's, so it fails as unsigned, never as a clock or environment problem.
+    const forged = {
+      ...certificate,
+      environmentId: EnvironmentId.make("environment-elsewhere"),
+      signature: signMeshStaticKeyCertificate({
+        identityPrivateKey: generateMeshIdentityKeyPair().privateKey,
+        environmentId,
+        staticPublicKey: generateNoiseKeyPair().publicKey,
+        notAfter,
+      }).signature,
+    };
+    expect(verifyMeshStaticKeyCertificate(forged, { ...expected, nowSeconds: notAfter })).toEqual({
+      ok: false,
+      reason: "invalid_signature",
+    });
+    expect(
+      verifyMeshStaticKeyCertificate(
+        { ...certificate, signature: forged.signature },
+        { ...expected, nowSeconds: notAfter + 1 },
+      ),
+    ).toEqual({ ok: false, reason: "invalid_signature" });
+  });
+
   it("rejects a certificate at and after its expiry", () => {
     const { certificate, expected } = certified();
     expect(
