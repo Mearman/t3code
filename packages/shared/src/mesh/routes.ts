@@ -1,4 +1,4 @@
-// Chooses how to reach one machine among every route known to it. Pure: the caller dials, times each handshake and passes the clock in, so the same router serves a server and a client.
+// Chooses how to reach one machine among every route known to it. Pure: the caller dials, times each measurement and passes a monotonic clock in, so the same router serves a server and a client.
 
 /** How a route reaches the machine. A relay route (#67) joins as another kind with its own cost. */
 export type MeshRouteKind = "direct";
@@ -6,22 +6,27 @@ export type MeshRouteKind = "direct";
 /** A way to reach one machine; `key` names it uniquely among that machine's routes. */
 export interface MeshRouteCandidate {
   readonly key: string;
-  readonly kind: MeshRouteKind;
+  readonly kind: string;
 }
 
-/** What a kind costs on top of its measured round trip, so a cheaper kind wins a near tie. */
-const MESH_ROUTE_KIND_COST_MS: Readonly<Record<MeshRouteKind, number>> = { direct: 0 };
+/** What each kind costs on top of its measured round trip, so a cheaper kind wins a near tie. */
+export const MESH_ROUTE_KIND_COST_MS: Readonly<Record<MeshRouteKind, number>> = { direct: 0 };
 
 /** Routes kept per machine; more are dropped, measured working ones last. */
 export const MESH_ROUTE_MAX_CANDIDATES = 16;
-/** Handshakes a router asks for at once, and how fast it earns another. */
+/** Measurements a router asks for at once, and how fast it earns another. */
 export const MESH_ROUTE_PROBE_BURST = 4;
 export const MESH_ROUTE_PROBE_REFILL_MS = 15_000;
-/** How often one route is measured again, and a route that is down. */
+/** Dials for requests, apart from measuring: one per route at once, then one more each refill. */
+const MESH_ROUTE_DIAL_BURST = MESH_ROUTE_MAX_CANDIDATES;
+export const MESH_ROUTE_DIAL_REFILL_MS = 15_000;
+/** How long after its last measurement a route is measured again, and a route that is down. */
 export const MESH_ROUTE_PROBE_INTERVAL_MS = 30_000;
-const MESH_ROUTE_DOWN_REPROBE_MS = 120_000;
-/** Consecutive failed handshakes that mark a route down. */
+export const MESH_ROUTE_DOWN_REPROBE_MS = 120_000;
+/** Consecutive failed measurements that mark a route down. */
 export const MESH_ROUTE_DOWN_AFTER_FAILURES = 2;
+/** Busy answers in a row that still count as reaching the machine; more count as failures. */
+export const MESH_ROUTE_BUSY_LIMIT = 2;
 /** A working route replaces the active one only when it costs at most this share of it... */
 const MESH_ROUTE_SWITCH_RATIO = 0.7;
 /** ...and at least this much less, and not within this long of the last switch. */
@@ -34,43 +39,77 @@ interface RouteState<C extends MeshRouteCandidate> {
   readonly candidate: C;
   rttMs: number | undefined;
   failures: number;
-  probedAtMs: number | undefined;
+  busy: number;
+  askedAtMs: number | undefined;
   /** Measured before the last network change, so its figures may describe another network. */
   stale: boolean;
+  /** Due at once, as after a network change; cleared when it is asked for. */
+  pending: boolean;
 }
+
+/** A token bucket: `burst` at once, one more each `refillMs`. */
+const makeBucket = (burst: number, refillMs: number) => {
+  let tokens = burst;
+  let refilledAtMs: number | undefined;
+  return {
+    take(nowMs: number) {
+      if (refilledAtMs !== undefined) {
+        tokens = Math.min(burst, tokens + Math.max(0, (nowMs - refilledAtMs) / refillMs));
+      }
+      refilledAtMs = nowMs;
+      if (tokens < 1) return false;
+      tokens -= 1;
+      return true;
+    },
+  };
+};
 
 export interface MeshRouter<C extends MeshRouteCandidate> {
   /** Replaces the known routes, keeping what was measured about the ones that remain. */
   update(candidates: ReadonlyArray<C>, nowMs: number): void;
   /** Every route in the order to dial: active, standby, working by cost, untried, then down. */
   order(): ReadonlyArray<C>;
-  /** The routes to measure now, within the probe budget; each is counted as asked for. */
-  dueProbes(nowMs: number): ReadonlyArray<C>;
-  /** A handshake over `key` completed after `rttMs`. */
+  /**
+   * The routes to measure now, least recently measured first. Those in `free` cost the caller nothing to measure, so they spend no budget; the rest spend the probe budget.
+   */
+  dueProbes(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
+  /**
+   * The routes a request may dial now, in order: down ones only once their wait has passed, and those not in `free` within the dial budget.
+   */
+  dialPlan(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
+  /** A measurement over `key` completed after `rttMs`. */
   succeeded(key: string, rttMs: number, nowMs: number): void;
-  /** A handshake over `key` did not complete. */
+  /** A measurement over `key` did not complete. */
   failed(key: string, nowMs: number): void;
+  /** The machine answered over `key` that it is full: reached, up to a limit in a row. */
+  busy(key: string, nowMs: number): void;
   /** The interfaces changed: every figure is suspect, and the next working one may switch. */
   networkChanged(): void;
-  /** Whether `key` completed its last handshakes, so a channel over it can still carry traffic. */
+  /** Whether `key` is a route whose last measurements reached the machine. */
   isWorking(key: string): boolean;
   readonly active: C | undefined;
   /** The best other working route, taken at once when the active one goes down. */
   readonly standby: C | undefined;
 }
 
-/** A router for one machine's routes. */
-export function createMeshRouter<C extends MeshRouteCandidate>(): MeshRouter<C> {
+/** A router for one machine's routes; `kindCostMs` prices every kind its candidates use. */
+export function createMeshRouter<C extends MeshRouteCandidate>(options: {
+  readonly kindCostMs: Readonly<Record<C["kind"], number>>;
+}): MeshRouter<C> {
   let routes = new Map<string, RouteState<C>>();
   let activeKey: string | undefined;
   let switchedAtMs = Number.NEGATIVE_INFINITY;
-  let tokens = MESH_ROUTE_PROBE_BURST;
-  let refilledAtMs: number | undefined;
+  const probes = makeBucket(MESH_ROUTE_PROBE_BURST, MESH_ROUTE_PROBE_REFILL_MS);
+  const dials = makeBucket(MESH_ROUTE_DIAL_BURST, MESH_ROUTE_DIAL_REFILL_MS);
+  const kindCost = (candidate: C): number => {
+    const kind: C["kind"] = candidate.kind;
+    return options.kindCostMs[kind];
+  };
 
   const isDown = (route: RouteState<C>) => route.failures >= MESH_ROUTE_DOWN_AFTER_FAILURES;
   const isUp = (route: RouteState<C>) => route.rttMs !== undefined && !isDown(route);
   const cost = (route: RouteState<C>) =>
-    (route.rttMs ?? Number.POSITIVE_INFINITY) + MESH_ROUTE_KIND_COST_MS[route.candidate.kind];
+    (route.rttMs ?? Number.POSITIVE_INFINITY) + kindCost(route.candidate);
   const byCost = (a: RouteState<C>, b: RouteState<C>) => cost(a) - cost(b);
   const working = () => [...routes.values()].filter(isUp).sort(byCost);
 
@@ -95,19 +134,12 @@ export function createMeshRouter<C extends MeshRouteCandidate>(): MeshRouter<C> 
     }
   };
 
-  const refill = (nowMs: number) => {
-    if (refilledAtMs !== undefined) {
-      const earned = (nowMs - refilledAtMs) / MESH_ROUTE_PROBE_REFILL_MS;
-      tokens = Math.min(MESH_ROUTE_PROBE_BURST, tokens + Math.max(0, earned));
-    }
-    refilledAtMs = nowMs;
-  };
+  const waited = (route: RouteState<C>, nowMs: number, waitMs: number) =>
+    route.askedAtMs === undefined || nowMs - route.askedAtMs >= waitMs;
 
   const due = (route: RouteState<C>, nowMs: number) =>
-    route.stale ||
-    route.probedAtMs === undefined ||
-    nowMs - route.probedAtMs >=
-      (isDown(route) ? MESH_ROUTE_DOWN_REPROBE_MS : MESH_ROUTE_PROBE_INTERVAL_MS);
+    route.pending ||
+    waited(route, nowMs, isDown(route) ? MESH_ROUTE_DOWN_REPROBE_MS : MESH_ROUTE_PROBE_INTERVAL_MS);
 
   const order = () => {
     const all = [...routes.values()];
@@ -121,6 +153,18 @@ export function createMeshRouter<C extends MeshRouteCandidate>(): MeshRouter<C> 
     );
   };
 
+  const ask = (route: RouteState<C>, nowMs: number) => {
+    route.askedAtMs = nowMs;
+    route.pending = false;
+  };
+
+  const fail = (route: RouteState<C>, nowMs: number) => {
+    // Right after a network change a failed measurement describes the new network: it is down.
+    route.failures = route.stale ? MESH_ROUTE_DOWN_AFTER_FAILURES : route.failures + 1;
+    route.stale = false;
+    choose(nowMs);
+  };
+
   return {
     update(candidates, nowMs) {
       const next = new Map<string, RouteState<C>>();
@@ -130,7 +174,15 @@ export function createMeshRouter<C extends MeshRouteCandidate>(): MeshRouter<C> 
         next.set(
           candidate.key,
           known === undefined
-            ? { candidate, rttMs: undefined, failures: 0, probedAtMs: undefined, stale: false }
+            ? {
+                candidate,
+                rttMs: undefined,
+                failures: 0,
+                busy: 0,
+                askedAtMs: undefined,
+                stale: false,
+                pending: false,
+              }
             : { ...known, candidate },
         );
       }
@@ -147,17 +199,33 @@ export function createMeshRouter<C extends MeshRouteCandidate>(): MeshRouter<C> 
       choose(nowMs);
     },
     order: () => order().map((route) => route.candidate),
-    dueProbes(nowMs) {
-      refill(nowMs);
+    dueProbes(nowMs, free = new Set()) {
+      // Least recently asked first, so every route takes its turn however small the budget.
+      const waiting = [...routes.values()]
+        .filter((route) => due(route, nowMs))
+        .sort(
+          (a, b) =>
+            (a.askedAtMs ?? Number.NEGATIVE_INFINITY) - (b.askedAtMs ?? Number.NEGATIVE_INFINITY),
+        );
       const picked: Array<C> = [];
-      for (const route of order()) {
-        if (tokens < 1) break;
-        if (!due(route, nowMs)) continue;
-        tokens -= 1;
-        route.probedAtMs = nowMs;
+      for (const route of waiting) {
+        if (!free.has(route.candidate.key) && !probes.take(nowMs)) continue;
+        ask(route, nowMs);
         picked.push(route.candidate);
       }
       return picked;
+    },
+    dialPlan(nowMs, free = new Set()) {
+      const planned: Array<C> = [];
+      for (const route of order()) {
+        if (isDown(route) && !waited(route, nowMs, MESH_ROUTE_DOWN_REPROBE_MS)) continue;
+        if (!free.has(route.candidate.key)) {
+          if (!dials.take(nowMs)) break;
+          ask(route, nowMs);
+        }
+        planned.push(route.candidate);
+      }
+      return planned;
     },
     succeeded(key, rttMs, nowMs) {
       const route = routes.get(key);
@@ -168,21 +236,30 @@ export function createMeshRouter<C extends MeshRouteCandidate>(): MeshRouter<C> 
           ? rttMs
           : route.rttMs + RTT_GAIN * (rttMs - route.rttMs);
       route.failures = 0;
+      route.busy = 0;
       route.stale = false;
-      route.probedAtMs = nowMs;
       choose(nowMs);
     },
     failed(key, nowMs) {
       const route = routes.get(key);
+      if (route !== undefined) fail(route, nowMs);
+    },
+    busy(key, nowMs) {
+      const route = routes.get(key);
       if (route === undefined) return;
-      // Right after a network change a failed handshake describes the new network: it is down.
-      route.failures = route.stale ? MESH_ROUTE_DOWN_AFTER_FAILURES : route.failures + 1;
+      route.busy += 1;
+      // Anything can answer busy at an address, so only a few in a row count as reaching it;
+      // only a completed measurement resets the count.
+      if (route.busy > MESH_ROUTE_BUSY_LIMIT) return fail(route, nowMs);
+      route.failures = 0;
       route.stale = false;
-      route.probedAtMs = nowMs;
       choose(nowMs);
     },
     networkChanged() {
-      for (const route of routes.values()) route.stale = true;
+      for (const route of routes.values()) {
+        route.stale = true;
+        route.pending = true;
+      }
       switchedAtMs = Number.NEGATIVE_INFINITY;
     },
     isWorking(key) {
