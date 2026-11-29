@@ -5,7 +5,6 @@ import {
   createNkResponderCore,
   type NoiseKeyPair,
   type NoiseTransport,
-  randomNoisePrivateKey,
 } from "./noiseCore.ts";
 
 export {
@@ -13,6 +12,7 @@ export {
   NOISE_MAX_MESSAGE_BYTES,
   NOISE_MAX_PLAINTEXT_BYTES,
   type NoiseKeyPair,
+  noiseKeyPairFromPrivateKey,
   type NoiseTransport,
 } from "./noiseCore.ts";
 
@@ -54,13 +54,13 @@ export interface NkResponder {
   };
 }
 
-/** The responder half of `createNkInitiatorWith`, with the same contract for `readFirst`. */
-export function createNkResponder(options: { readonly staticKey: NoiseKeyPair }): NkResponder {
-  const core = createNkResponderCore({
-    prologue: MESH_NOISE_PROLOGUE,
-    staticKey: options.staticKey,
-    ephemeralPrivateKey: randomNoisePrivateKey(),
-  });
+/** The responder half of `createNkInitiatorWith`, with the same contract for `readFirst`: its fresh ephemeral private key and its primitives are the caller's too. */
+export function createNkResponderWith(options: {
+  readonly staticKey: NoiseKeyPair;
+  readonly ephemeralPrivateKey: Uint8Array;
+  readonly primitives?: MeshPrimitives;
+}): NkResponder {
+  const core = createNkResponderCore({ prologue: MESH_NOISE_PROLOGUE, ...options });
   let rejected = false;
   return {
     readFirst(message) {

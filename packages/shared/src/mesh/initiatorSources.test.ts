@@ -66,6 +66,16 @@ const violations = (source: string, checks: ReadonlyArray<readonly [string, RegE
 
 const GRAPH = importGraph(ENTRY_MODULES);
 
+/** The top-level function a line falls in, or "module scope". */
+const enclosingFunction = (lines: ReadonlyArray<string>, index: number) => {
+  for (const line of lines.slice(0, index + 1).toReversed()) {
+    const name = /^(?:export )?function (\w+)/u.exec(line)?.[1];
+    if (name !== undefined) return name;
+    if (line === "}") break;
+  }
+  return "module scope";
+};
+
 describe("the mesh initiator's import graph", () => {
   it("reaches the channel, the handshake and the primitives under them", () => {
     expect(GRAPH).toEqual(
@@ -79,6 +89,20 @@ describe("the mesh initiator's import graph", () => {
 
   it.each(ENTRY_MODULES)("%s draws no randomness itself", (file) => {
     expect(violations(read(file), [OWN_RANDOMNESS]).forbidden).toEqual([]);
+  });
+
+  it("draws noble's own randomness only in the test conveniences that make keys", () => {
+    // Every key the channel draws on either side comes from the platform's function; the two generators are for tests, and the server's own check keeps production code off them.
+    const drawers = GRAPH.flatMap((file) => {
+      const code = withoutStrings(withoutComments(read(file))).split("\n");
+      return code.flatMap((line, index) =>
+        OWN_RANDOMNESS[1].test(line) ? [`${file}: ${enclosingFunction(code, index)}`] : [],
+      );
+    });
+    expect(drawers.toSorted()).toEqual([
+      "identity.ts: generateMeshIdentityKeyPair",
+      "noiseCore.ts: generateNoiseKeyPair",
+    ]);
   });
 
   it("follows relative imports through every module, once each", () => {

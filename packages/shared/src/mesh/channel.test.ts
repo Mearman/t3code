@@ -13,6 +13,7 @@ import {
   type MeshChannelStreamHandlers,
   meshRecord,
 } from "./channel.ts";
+import { nobleMeshCrypto } from "./crypto.ts";
 import { reasonOf } from "./errors.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { encodeMeshFrame } from "./mux.ts";
@@ -78,8 +79,11 @@ describe("records", () => {
 });
 
 describe("handshake", () => {
-  it("refuses a first message of the wrong size before any key agreement", () => {
+  it("refuses a first message of the wrong size before any key agreement or random draw", () => {
     const staticKey = generateNoiseKeyPair();
+    const noDraw = nobleMeshCrypto(() => {
+      throw new Error("drew a key for a message of the wrong size");
+    });
     for (const size of [0, 47, 49]) {
       expect(
         reasonOf(() =>
@@ -87,6 +91,7 @@ describe("handshake", () => {
             staticKey,
             first: new Uint8Array(size),
             features: MESH_SUPPORTED_FEATURES,
+            crypto: noDraw,
           }),
         ),
       ).toBe(size < 48 ? "message_too_short" : "unexpected_payload");

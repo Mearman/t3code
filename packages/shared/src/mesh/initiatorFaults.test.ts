@@ -23,7 +23,7 @@ import {
   serveResponder,
 } from "./initiator.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
-import { createNkResponder } from "./noise.ts";
+import { createNkResponderWith, generateNoiseKeyPair } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 const encoder = new TextEncoder();
@@ -488,7 +488,10 @@ describe("what the responder sends", () => {
         const chunk = await b.transport.read();
         const [first] = createMeshRecordReader().push(chunk ?? EMPTY);
         if (first === undefined) return;
-        const responder = createNkResponder({ staticKey: pinned.staticKey });
+        const responder = createNkResponderWith({
+          staticKey: pinned.staticKey,
+          ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+        });
         responder.readFirst(first);
         void b.transport.write(
           meshRecord(responder.writeSecond(new Uint8Array(length).fill(0xff)).message),

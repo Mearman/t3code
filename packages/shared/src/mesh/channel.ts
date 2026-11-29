@@ -1,3 +1,4 @@
+import type { MeshCrypto } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
 import { createMeshKeepalive } from "./keepalive.ts";
 import type { MeshStaticKeyCertificate } from "./identity.ts";
@@ -9,7 +10,7 @@ import {
   type MeshStreamKind,
 } from "./mux.ts";
 import {
-  createNkResponder,
+  createNkResponderWith,
   NOISE_MAX_MESSAGE_BYTES,
   type NoiseKeyPair,
   type NoiseTransport,
@@ -140,9 +141,32 @@ function parseCertificate(record: Uint8Array): unknown {
   }
 }
 
+const EPHEMERAL_KEY_BYTES = 32;
+
+// A source that fails, or gives other than the bytes asked for, is this side's fault: the handshake is refused without touching the initiator's bytes.
+function drawResponderKey(crypto: MeshCrypto): Uint8Array {
+  let bytes: Uint8Array;
+  try {
+    bytes = crypto.randomBytes(EPHEMERAL_KEY_BYTES);
+  } catch (cause) {
+    throw new MeshProtocolError({
+      reason: "invalid_input",
+      detail: `The random-bytes function threw: ${cause instanceof Error ? cause.message : String(cause)}`,
+    });
+  }
+  // The type promises bytes, but a JavaScript caller can hand back anything.
+  if (!(bytes instanceof Uint8Array) || bytes.length !== EPHEMERAL_KEY_BYTES) {
+    throw new MeshProtocolError({
+      reason: "invalid_input",
+      detail: `The random-bytes function gave other than ${EPHEMERAL_KEY_BYTES} bytes.`,
+    });
+  }
+  return bytes;
+}
+
 /**
  * Answers an initiator's first handshake message. Its size is checked before any key agreement, so
- * a message of the wrong shape costs nothing. Throws `MeshProtocolError` on a bad message.
+ * a message of the wrong shape costs nothing, and only then is the responder's ephemeral key drawn. Throws `MeshProtocolError`: a peer violation on a bad message, `invalid_input` when the random-bytes function fails or gives other than a key's bytes.
  */
 export function acceptMeshInitiator(input: {
   /** The responder's static key pair, derived once when the key was made. */
@@ -150,6 +174,8 @@ export function acceptMeshInitiator(input: {
   readonly first: Uint8Array;
   /** What this responder offers; the reply carries it. */
   readonly features: number;
+  /** Every primitive and the random bytes the responder's ephemeral key is drawn from. */
+  readonly crypto: MeshCrypto;
 }): { readonly reply: Uint8Array; readonly transport: NoiseTransport; readonly features: number } {
   if (input.first.length !== MESH_HANDSHAKE_MESSAGE_BYTES) {
     throw new MeshProtocolError({
@@ -160,7 +186,11 @@ export function acceptMeshInitiator(input: {
       detail: "The first NK message is an ephemeral key and an empty payload.",
     });
   }
-  const responder = createNkResponder({ staticKey: input.staticKey });
+  const responder = createNkResponderWith({
+    staticKey: input.staticKey,
+    ephemeralPrivateKey: drawResponderKey(input.crypto),
+    primitives: input.crypto,
+  });
   responder.readFirst(input.first);
   const features = input.features & MESH_SUPPORTED_FEATURES;
   const { message, transport } = responder.writeSecond(encodeFeatures(features));

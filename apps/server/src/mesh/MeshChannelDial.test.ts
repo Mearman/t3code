@@ -14,7 +14,7 @@ import {
   meshCertificateRecord,
   meshRecord,
 } from "@t3tools/shared/mesh/channel";
-import { createNkResponder, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
+import { createNkResponderWith, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -219,7 +219,10 @@ it.effect(
           const records = createMeshRecordReader();
           socket.on("data", (chunk: Buffer) => {
             for (const record of records.push(chunk)) {
-              const responder = createNkResponder({ staticKey });
+              const responder = createNkResponderWith({
+                staticKey,
+                ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
+              });
               responder.readFirst(record);
               socket.write(meshRecord(responder.writeSecond().message));
             }
