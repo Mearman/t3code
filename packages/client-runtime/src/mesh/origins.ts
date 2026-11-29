@@ -40,7 +40,7 @@ function inMeshDomain(host: string): boolean {
 }
 
 // Characters IDNA maps to nothing, and controls: invisible in a host, so read as absent.
-const INVISIBLE = /[\u0000-\u001F\u007F\u00AD\u200B-\u200D\u2060\uFE00-\uFE0F\uFEFF]/gu;
+const INVISIBLE = /[\u0000-\u001F\u007F\u00AD\u200B-\u200D\u2060\uFEFF]|\p{Variation_Selector}/gu;
 
 /** Each run of valid escapes decoded as UTF-8, a run that is not UTF-8 left as written. */
 function decodedEscapes(text: string): string {
@@ -54,7 +54,7 @@ function decodedEscapes(text: string): string {
 }
 
 /**
- * The end of an authority as written, in a canonical form that reads it the most permissive way a parser might: escapes decoded, malformed escapes and invisible characters dropped, IDNA dots as full stops, lower case, without brackets, port or trailing dots. Reading too much as mesh only keeps a URL inside, where it fails as invalid; only the suffix is compared, which userinfo never reaches.
+ * The end of an authority as written, in a canonical form that reads it the most permissive way a parser might: escapes decoded, malformed escapes and invisible characters dropped, IDNA dots as full stops, lower case, without brackets or port. Reading too much as mesh only keeps a URL inside, where it fails as invalid; only the suffix is compared, which userinfo never reaches.
  */
 function writtenHost(authority: string): string {
   const host = decodedEscapes(authority)
@@ -62,12 +62,8 @@ function writtenHost(authority: string): string {
     .replace(INVISIBLE, "")
     .replace(IDNA_DOTS, ".")
     .toLowerCase();
-  // Trailing dots may stand on either side of a port.
-  return host
-    .replace(/[[\]]/gu, "")
-    .replace(/\.+$/u, "")
-    .replace(/:[0-9]*$/u, "")
-    .replace(/\.+$/u, "");
+  // A port may be followed by trailing dots; those before it are the host's, which `inMeshDomain` strips.
+  return host.replace(/[[\]]/gu, "").replace(/:[0-9]*\.*$/u, "");
 }
 
 // The URL standard drops leading and trailing C0 controls and spaces, and every tab and newline, before it parses.

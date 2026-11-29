@@ -108,6 +108,7 @@ const MESH_SPELLINGS: ReadonlyArray<string> = [
   `\\/${F}.t3-mesh.invalid/`,
   `//${F}.t3-mesh.invalid:80/`,
   ` //${F}.t3-mesh.invalid/`,
+  `//${F}.\uFF54\uFF13-mesh.invalid../`,
   // A WHATWG parser refuses these, so only the written authority reads them, as a parser like React Native's may not refuse them.
   `http://[${F}。t3-mesh。invalid]/`,
   `http://[${F}.T3-MESH.INVALID]/`,
@@ -116,6 +117,10 @@ const MESH_SPELLINGS: ReadonlyArray<string> = [
   `http://[${F}.t3-mesh%2Einvalid]/`,
   `http://user@[${F}.t3-mesh.invalid]/`,
   `//[${F}.t3-mesh.invalid]/`,
+  ` http://[${F}.t3-mesh.invalid]/`,
+  `\thttp://[${F}.t3-mesh.inv\talid]/`,
+  `http://[${F}.t3-mesh.invalid..]:80/`,
+  `http://[${F}.t3-mesh.invalid]:80../`,
 ];
 
 // Look-alikes whose host is not in the mesh domain: these reach the platform.
