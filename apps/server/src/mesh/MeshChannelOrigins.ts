@@ -78,7 +78,7 @@ export const machineNames = (
   };
 };
 
-/** Whether `url` names a scheme, host and port and nothing else, as an origin and a `Host` do. */
+/** Whether parsing left `url` with no user, password, path, query or fragment. URL parsing collapses extra slashes, so `http:///host` passes; a browser never sends one, and a non-browser may send any `Origin`. */
 const isBareAuthority = (url: URL) =>
   url.username === "" &&
   url.password === "" &&
