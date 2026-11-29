@@ -36,6 +36,7 @@ import {
   concatenated,
   entryFor,
   exitWithin,
+  holdEntered,
   serveMachine,
   settlesWithin,
   type Tap,
@@ -50,45 +51,52 @@ const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
 const other = descriptorOf("environment-other", "Other");
 
-/** Real time a measurement over an open channel waits here, so a dark route fails quickly. */
-const PROBE_TIMEOUT_MS = 500;
+/**
+ * Real time a measurement over an open channel waits in tests where that route goes dark, so it
+ * fails quickly. Every other test keeps the production limit: under load a request inside a working
+ * channel can take longer than this, which would count a working route down.
+ */
+const QUICK_PROBE_TIMEOUT = Duration.millis(500);
 /** Real time a fiber or connection is given to settle once nothing should hold it. */
 const SETTLE_MS = 5_000;
 
-/** The machine that reaches others, measuring open channels with a short timeout. */
-const linking = Layer.build(
-  Layer.fresh(
-    layerLinkingEnvironment(laptop).pipe(
-      Layer.provide(
-        Layer.succeed(MeshChannels.MeshChannelTimings, {
-          probeTimeout: Duration.millis(PROBE_TIMEOUT_MS),
-        }),
+/** The machine that reaches others, measuring open channels within `probeTimeout`. */
+const linkingWith = (probeTimeout: Duration.Duration) =>
+  Layer.build(
+    Layer.fresh(
+      layerLinkingEnvironment(laptop).pipe(
+        Layer.provide(Layer.succeed(MeshChannels.MeshChannelTimings, { probeTimeout })),
       ),
     ),
-  ),
-).pipe(
-  // The HTTP client the linking machine's services use, for calls a test makes as they would.
-  Effect.flatMap((context) =>
-    Layer.build(
-      MeshChannels.layerHttpClient.pipe(Layer.provide(Layer.succeedContext(context))),
-    ).pipe(Effect.map((client) => Context.merge(context, client))),
-  ),
-  Effect.map((context) => ({
-    context,
-    links: Context.get(context, PeerLinks.PeerLinks),
-    channels: Context.get(context, MeshChannels.MeshChannels),
-  })),
-);
-type Linking = Effect.Success<typeof linking>;
+  ).pipe(
+    // The HTTP client the linking machine's services use, for calls a test makes as they would.
+    Effect.flatMap((context) =>
+      Layer.build(
+        MeshChannels.layerHttpClient.pipe(Layer.provide(Layer.succeedContext(context))),
+      ).pipe(Effect.map((client) => Context.merge(context, client))),
+    ),
+    Effect.map((context) => ({
+      context,
+      links: Context.get(context, PeerLinks.PeerLinks),
+      channels: Context.get(context, MeshChannels.MeshChannels),
+    })),
+  );
+type Linking = Effect.Success<ReturnType<typeof linkingWith>>;
 
 const ANONYMOUS = MeshChannelRoute.MeshChannelLimits.defaultValue().anonymous;
-/** Limits under which one channel outlives a test, for properties that are not about its end. */
+/**
+ * Limits under which one channel outlives a test, so only this machine can end it: for properties
+ * about what this machine closes, and those not about a channel's end at all.
+ */
 const LONG_LIVED = {
   anonymous: { ...ANONYMOUS, lifetime: Duration.hours(1), idleLimit: Duration.minutes(30) },
 };
 
 /** A machine with the channel, and the machine that reaches it. */
-const routedMachine = (limits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>) =>
+const routedMachine = (
+  limits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>,
+  options: { readonly quickProbe?: boolean } = {},
+) =>
   Effect.gen(function* () {
     const identity = generateMeshIdentityKeyPair();
     const b = yield* serveMachine({
@@ -97,7 +105,11 @@ const routedMachine = (limits?: Partial<typeof MeshChannelRoute.MeshChannelLimit
       channel: certified(identity, box.environmentId),
       ...(limits === undefined ? {} : { limits }),
     });
-    return { identity, b, a: yield* linking };
+    const probeTimeout =
+      options.quickProbe === true
+        ? QUICK_PROBE_TIMEOUT
+        : MeshChannels.MeshChannelTimings.defaultValue().probeTimeout;
+    return { identity, b, a: yield* linkingWith(probeTimeout) };
   });
 
 /** One request to `identity`'s mesh origin, as link traffic makes it. */
@@ -120,6 +132,20 @@ const askThrough = (a: Linking, identity: MeshIdentityKeyPair) =>
  */
 const askAfterClose = (a: Linking, identity: MeshIdentityKeyPair) =>
   askThrough(a, identity).pipe(Effect.retry({ times: 1 }));
+
+/** A request the machine answers only after `ms` on the test clock, so its stream stays open. */
+const holdThrough = (a: Linking, identity: MeshIdentityKeyPair, ms: number, id: string) =>
+  HttpClient.HttpClient.pipe(
+    Effect.flatMap((client) =>
+      client.execute(
+        HttpClientRequest.get(
+          `${meshOriginFor(meshIdentityFingerprint(identity.publicKey))}/test/hold?ms=${ms}&id=${id}`,
+        ),
+      ),
+    ),
+    Effect.map((response) => response.status),
+    Effect.provide(a.context),
+  );
 
 const bytesSent = (tap: { readonly sent: ReadonlyArray<Buffer> }) =>
   tap.sent.reduce((total, chunk) => total + chunk.length, 0);
@@ -232,10 +258,29 @@ it.effect("spends the handshake budget on the other routes, not on the open chan
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("does not count a slow but working open channel down", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // Each chunk over this route takes longer than a quick probe allows, as under load.
+      const slowMs = Duration.toMillis(QUICK_PROBE_TIMEOUT) + 200;
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const slow = yield* tapTo(b.url, { delayMs: slowMs });
+      const entry = yield* entryFor(box, identity, slow.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      for (let round = 0; round < 2 * MESH_ROUTE_DOWN_AFTER_FAILURES; round++) {
+        yield* nextRound(a);
+      }
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(slow.connections()).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("moves new requests off a route that stops carrying anything", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine();
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED, { quickProbe: true });
       const first = yield* tapTo(b.url);
       const second = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, first.url, second.url);
@@ -263,7 +308,7 @@ it.effect("moves new requests off a route that stops carrying anything", () =>
 it.effect("fails a request stuck on the only route once that route is found down", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine();
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED, { quickProbe: true });
       const only = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, only.url);
       yield* a.channels.setRoutes(() => [entry]);
@@ -353,7 +398,7 @@ it.effect("never opens a channel for a machine with none open: only a request do
 it.effect("keeps a standby that answered busy a few times, and fails over to it", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine();
+      const { identity, b, a } = yield* routedMachine(undefined, { quickProbe: true });
       const first = yield* tapTo(b.url);
       const standby = yield* tapTo(b.url);
       standby.answerBusy(MESH_ROUTE_BUSY_LIMIT);
@@ -400,7 +445,7 @@ it.effect("leaves an address a host took over that answers busy, within a bounde
 it.effect("fails over when the active address goes dark and answers new connections busy", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine();
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED, { quickProbe: true });
       const taken = yield* tapTo(b.url);
       const second = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, taken.url, second.url);
@@ -466,7 +511,7 @@ it.effect("counts an address that proves another identity as down", () =>
 it.effect("moves to a route a network change brought, without waiting out the old one", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine();
+      const { identity, b, a } = yield* routedMachine(undefined, { quickProbe: true });
       const wifi = yield* tapTo(b.url);
       const ethernet = yield* tapTo(b.url);
       let entries = [yield* entryFor(box, identity, wifi.url)];
@@ -487,7 +532,7 @@ it.effect("moves to a route a network change brought, without waiting out the ol
 it.effect("re-routing sends no pairing code or token outside the channel", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine();
+      const { identity, b, a } = yield* routedMachine(undefined, { quickProbe: true });
       const first = yield* tapTo(b.url);
       const second = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, first.url, second.url);
@@ -580,7 +625,7 @@ it.effect("forgets a machine with its link, and dials nothing for it after", () 
 it.effect("keeps routing state for a bounded number of machines, dropping idle ones first", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* linking;
+      const a = yield* linkingWith(MeshChannels.MeshChannelTimings.defaultValue().probeTimeout);
       const dark = yield* tapTo("http://127.0.0.1:9/");
       dark.goDark();
       const remember = (identity: MeshIdentityKeyPair) =>
@@ -743,6 +788,97 @@ it.effect("keeps measuring when the wall clock steps back", () =>
       yield* TestClock.setTime((yield* Clock.currentTimeMillis) - Duration.toMillis("1 hour"));
       yield* nextRound(a);
       expect(second.connections()).toBeGreaterThan(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a request in flight when its channel drains finishes there, and the route stays", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const limits = { anonymous: { ...ANONYMOUS, idleLimit: Duration.minutes(30) } };
+      const { identity, b, a } = yield* routedMachine(limits);
+      // The standby is slower, so a drain read as a dead route would move requests to it.
+      const best = yield* tapTo(b.url);
+      const standby = yield* tapTo(b.url, { delayMs: 40 });
+      const entry = yield* entryFor(box, identity, best.url, standby.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+
+      // Answered after the lifetime but within its grace, so it is open when the drain comes.
+      const answerAt = Duration.toMillis(Duration.sum(ANONYMOUS.lifetime, Duration.seconds(10)));
+      const entered = holdEntered("drain");
+      const held = yield* Effect.forkChild(holdThrough(a, identity, answerAt, "drain"));
+      yield* Effect.promise(() => entered);
+      yield* TestClock.adjust(Duration.millis(answerAt));
+      const ended = yield* exitWithin(held, SETTLE_MS);
+      expect(Option.isSome(ended) && Exit.isSuccess(ended.value) && ended.value.value).toBe(200);
+
+      // Rounds run one at a time, so this one waits out those the clock jump started.
+      yield* a.channels.probe;
+      // The next request opens a new channel at the same route, not at the standby.
+      const opened = best.connections();
+      const standbyOpened = standby.connections();
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(best.connections()).toBe(opened + 1);
+      expect(standby.connections()).toBe(standbyOpened);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("only a request's dial spends a resumption ticket, never a measurement", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const first = yield* tapTo(b.url);
+      const second = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, first.url, second.url);
+      yield* trust(a, entry, b);
+      // A request with the link's credential moves its channel to the authenticated pool, which
+      // hands this machine a ticket for its next channel.
+      const resolved = yield* a.links.resolve(box.environmentId).pipe(Effect.provide(a.context));
+      const client = yield* HttpClient.HttpClient.pipe(Effect.provide(a.context));
+      const authenticated = yield* client.execute(
+        HttpClientRequest.get(`${resolved.url}/test/authenticated`).pipe(
+          HttpClientRequest.bearerToken(resolved.token),
+        ),
+      );
+      expect(authenticated.status).toBe(200);
+      for (let round = 0; round < 3; round++) yield* nextRound(a);
+      expect(concatenated(second.sent)).not.toContain("t3-mesh-ticket");
+
+      // The channel ends; the request that reopens it presents the ticket the measurements left.
+      const sent = first.sent.length;
+      yield* endChannel(first);
+      expect(yield* askAfterClose(a, identity)).toBe(200);
+      expect(concatenated(first.sent.slice(sent))).toContain("t3-mesh-ticket");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a ticket survives a dial that fails, and goes with the next one that completes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const first = yield* tapTo(b.url);
+      const second = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, first.url, second.url);
+      yield* trust(a, entry, b);
+      // Promoted by the link's credential, the channel hands this machine its ticket.
+      const resolved = yield* a.links.resolve(box.environmentId).pipe(Effect.provide(a.context));
+      const client = yield* HttpClient.HttpClient.pipe(Effect.provide(a.context));
+      const authenticated = yield* client.execute(
+        HttpClientRequest.get(`${resolved.url}/test/authenticated`).pipe(
+          HttpClientRequest.bearerToken(resolved.token),
+        ),
+      );
+      expect(authenticated.status).toBe(200);
+      // The channel ends and its address stops answering: the reopening request dials it first,
+      // with the ticket, and fails; the ticket is still held, and goes with its next dial.
+      const sentSecond = second.sent.length;
+      yield* endChannel(first);
+      first.goDark();
+      expect(yield* askAfterClose(a, identity)).toBe(200);
+      expect(concatenated(second.sent.slice(sentSecond))).toContain("t3-mesh-ticket");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
