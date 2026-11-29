@@ -39,28 +39,53 @@ function inMeshDomain(host: string): boolean {
   return bare === MESH_DOMAIN || bare.endsWith(`.${MESH_DOMAIN}`);
 }
 
-/** The end of an authority as written, in the canonical form: decoded, IDNA dots as full stops, lower case, without brackets, port or trailing dots. Only its suffix is compared, which userinfo never reaches. */
-function writtenHost(authority: string): string {
-  let decoded = authority;
-  try {
-    decoded = decodeURIComponent(authority);
-  } catch {
-    // A malformed escape is compared as written.
-  }
-  const host = decoded.replace(IDNA_DOTS, ".").toLowerCase();
-  return host
-    .replace(/[[\]]/gu, "")
-    .replace(/\.+$/u, "")
-    .replace(/:[0-9]*$/u, "");
+// Characters IDNA maps to nothing, and controls: invisible in a host, so read as absent.
+const INVISIBLE = /[\u0000-\u001F\u007F\u00AD\u200B-\u200D\u2060\uFE00-\uFE0F\uFEFF]/gu;
+
+/** Each run of valid escapes decoded as UTF-8, a run that is not UTF-8 left as written. */
+function decodedEscapes(text: string): string {
+  return text.replace(/(?:%[0-9A-Fa-f]{2})+/gu, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
 }
 
 /**
- * Whether `url` names a host in the mesh domain, well formed or not: after the URL parser's canonical form (decoded, lower case, IDN as punycode) with every trailing dot stripped, or in the authority as written, for a platform whose parser reads it differently or a URL the parser refuses. Such a URL never resolves, so it may go only through a channel: never to the platform's `fetch` or WebSocket, where a lookup would send the fingerprint to a resolver and a resolver that answered would get the request in clear.
+ * The end of an authority as written, in a canonical form that reads it the most permissive way a parser might: escapes decoded, malformed escapes and invisible characters dropped, IDNA dots as full stops, lower case, without brackets, port or trailing dots. Reading too much as mesh only keeps a URL inside, where it fails as invalid; only the suffix is compared, which userinfo never reaches.
+ */
+function writtenHost(authority: string): string {
+  const host = decodedEscapes(authority)
+    .replace(/%[^%]{0,2}/gu, "")
+    .replace(INVISIBLE, "")
+    .replace(IDNA_DOTS, ".")
+    .toLowerCase();
+  // Trailing dots may stand on either side of a port.
+  return host
+    .replace(/[[\]]/gu, "")
+    .replace(/\.+$/u, "")
+    .replace(/:[0-9]*$/u, "")
+    .replace(/\.+$/u, "");
+}
+
+// The URL standard drops leading and trailing C0 controls and spaces, and every tab and newline, before it parses.
+const cleaned = (url: string) =>
+  url.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/gu, "").replace(/[\t\n\r]/gu, "");
+// An authority as written: after a scheme and any run of slashes or backslashes, or with no scheme after two or more of them, which a page resolves against itself keeping the host.
+const WRITTEN_AUTHORITY = /^(?:[A-Za-z][A-Za-z0-9+.-]*:[\\/]*|[\\/]{2,})([^/?#\\]*)/u;
+// A base no request reaches, so a string without a scheme resolves as a page would resolve it.
+const RELATIVE_BASE = "http://relative.invalid/";
+
+/**
+ * Whether `url` names a host in the mesh domain, well formed or not: after the URL parser's canonical form (decoded, lower case, IDN as punycode) with every trailing dot stripped, or in the authority as written, for a platform whose parser reads it differently or a URL the parser refuses. A string with no scheme counts by the host it would have resolved against a page (`//host/`, or any run of slashes and backslashes), since the platform resolves it against the page and keeps that host. Such a URL never resolves, so it may go only through a channel: never to the platform's `fetch` or WebSocket, where a lookup would send the fingerprint to a resolver and a resolver that answered would get the request in clear.
  */
 export function isMeshUrl(url: string): boolean {
-  const parsed = URL.parse(url);
+  const text = cleaned(url);
+  const parsed = URL.parse(text) ?? URL.parse(text, RELATIVE_BASE);
   if (parsed !== null && inMeshDomain(parsed.hostname)) return true;
-  const written = AUTHORITY.exec(url)?.[1];
+  const written = WRITTEN_AUTHORITY.exec(text)?.[1];
   return written !== undefined && inMeshDomain(writtenHost(written));
 }
 

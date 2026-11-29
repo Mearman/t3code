@@ -48,35 +48,101 @@ function meshWorld(answer?: Parameters<typeof fakeMeshNetwork>[1]) {
   return { machine, network, transport };
 }
 
+const F = FINGERPRINT;
+// Spellings of a mesh host, as a WHATWG parser, React Native's or a written authority may read them; each must stay inside the runtime.
+const MESH_SPELLINGS: ReadonlyArray<string> = [
+  `http://${F}.t3-mesh.invalid/`,
+  `http://${F}.t3-mesh.invalid./`,
+  `http://${F}.t3-mesh.invalid../`,
+  `http://${F}.t3-mesh.invalid...../`,
+  `http://${F}.t3-mesh.invalid%2E/`,
+  `http://${F}.t3-mesh.invalid%2e%2e/`,
+  `http://${F}%2Et3-mesh%2Einvalid/`,
+  `http://${F}.t3-mesh%2einvalid./`,
+  `http://${F.toUpperCase()}.T3-MESH.INVALID/`,
+  `HTTP://${F}.T3-Mesh.Invalid../`,
+  `http://${F}.t3-mesh。invalid/`,
+  `http://${F}．t3-mesh．invalid/`,
+  `http://${F}.t3-mesh.invalid｡/`,
+  `http://${F}.ｔ３-mesh.invalid/`,
+  `http://user:pass@${F}.t3-mesh.invalid/`,
+  `http://user@${F}.t3-mesh.invalid../`,
+  `http://evil.example@${F}.t3-mesh.invalid/`,
+  `http://[${F}.t3-mesh.invalid]/`,
+  `http://${F}.t3-mesh.invalid:80/`,
+  `http://${F}.t3-mesh.invalid:3773/`,
+  `http://${F}.t3-mesh.invalid.:80/`,
+  `http://${F}.t3-mesh.invalid:80./`,
+  `http://${F}.t3-mesh.invalid:/`,
+  `http://${F}.t3-mesh.invalid:99999/`,
+  `http://${F}.t3-mesh.inv\talid/`,
+  `http://${F}.t3-mesh.inv\nalid/`,
+  `http://${F}.t3-mesh.inv\ralid/`,
+  ` http://${F}.t3-mesh.invalid/`,
+  `http://${F}.t3-mesh.invalid/ `,
+  `\thttp://${F}.t3-mesh.invalid/`,
+  `http:\\\\${F}.t3-mesh.invalid\\x`,
+  `http:/${F}.t3-mesh.invalid/`,
+  `http:${F}.t3-mesh.invalid/`,
+  `http:///${F}.t3-mesh.invalid/`,
+  `http://${F}.t3-mesh.invalid%/`,
+  `http://${F}.t3-mesh.inv%zzalid/`,
+  `http://${F}.t3-mesh.invalid#@evil.example/`,
+  `http://${F}.t3-mesh.inv­alid/`,
+  `http://${F}.t3-mesh.invalid​/`,
+  `http://${F}.T3-MESH.INVALID%2E./`,
+  `http://${F}.t3-mesh.invalid%00/`,
+  `http://${F}.t3-mesh.invalid.%2E:80%2E/`,
+  `http://${F}.t3-mesh.invalid️/`,
+  `http://t3-mesh.invalid/`,
+  `ws://${F}.t3-mesh.invalid/ws`,
+  `wss://${F}.t3-mesh.invalid./ws`,
+  `ws://${F}.t3-mesh.invalid:/ws`,
+  `ws://${F}.t3-mesh.invalid../ws`,
+  `https://${F}.T3-MESH.invalid./`,
+  // Without a scheme a page resolves these against itself, keeping the host: Chrome's fetch and WebSocket do.
+  `//${F}.t3-mesh.invalid/`,
+  `///${F}.t3-mesh.invalid/`,
+  `\\\\${F}.t3-mesh.invalid\\`,
+  `/\\${F}.t3-mesh.invalid/`,
+  `\\/${F}.t3-mesh.invalid/`,
+  `//${F}.t3-mesh.invalid:80/`,
+  ` //${F}.t3-mesh.invalid/`,
+  // A WHATWG parser refuses these, so only the written authority reads them, as a parser like React Native's may not refuse them.
+  `http://[${F}。t3-mesh。invalid]/`,
+  `http://[${F}.T3-MESH.INVALID]/`,
+  `http://[${F}.t3-mesh.invalid]:80/`,
+  `http://[${F}.t3-mesh.invalid.]:80/`,
+  `http://[${F}.t3-mesh%2Einvalid]/`,
+  `http://user@[${F}.t3-mesh.invalid]/`,
+  `//[${F}.t3-mesh.invalid]/`,
+];
+
+// Look-alikes whose host is not in the mesh domain: these reach the platform.
+const LOOK_ALIKES: ReadonlyArray<string> = [
+  "http://evilt3-mesh.invalid/",
+  "http://x.t3-mesh.invalid.example.com/",
+  "http://t3-mesh.invalid.evil.example/",
+  "http://evil.example/t3-mesh.invalid",
+  `http://${F}.t3-mesh.invalid@evil.example/`,
+  "http://evil.example/?h=.t3-mesh.invalid",
+  "http://evil.example#.t3-mesh.invalid",
+  "http://evil.example\\.t3-mesh.invalid",
+  `http://${F}.t3-mesh.invalid:80@evil.example/`,
+  `http://evil.example/${F}.t3-mesh.invalid`,
+  "http://t3-mesh.invalidx/",
+  `http://${F}.t3-mesh.invalid.:80@evil.example./`,
+  `/${F}.t3-mesh.invalid/`,
+  "//evil.example/t3-mesh.invalid",
+];
+
 describe("isMeshUrl", () => {
-  it.each([
-    `http://${FINGERPRINT}.t3-mesh.invalid/`,
-    `ws://${FINGERPRINT}.t3-mesh.invalid/ws`,
-    `http://${FINGERPRINT.toUpperCase()}.T3-MESH.INVALID/`,
-    `http://${FINGERPRINT}.t3-mesh.invalid./`,
-    `http://${FINGERPRINT}.t3-mesh.invalid../`,
-    `http://${FINGERPRINT}.t3-mesh.invalid.../`,
-    `http://${FINGERPRINT}.t3-mesh.invalid%2E%2E/`,
-    `http://${FINGERPRINT}.t3-mesh%2Einvalid/`,
-    `http://${FINGERPRINT}.T3-Mesh.Invalid../`,
-    `http://user:pass@${FINGERPRINT}.t3-mesh.invalid../`,
-    `http://${FINGERPRINT}.t3-mesh\uFF0Einvalid/`,
-    `http://${FINGERPRINT}.t3-mesh.invalid:80../`,
-    `http://[${FINGERPRINT}.t3-mesh.invalid]/`,
-    // Each needs one reading: fullwidth letters only the parser maps, a refused URL only the written authority reads.
-    `http://${FINGERPRINT}.\uFF54\uFF13-mesh.invalid../`,
-    `http://[${FINGERPRINT}.t3-mesh%2Einvalid]/`,
-    `http://user@[${FINGERPRINT}.t3-mesh.invalid]/`,
-    `ws://${FINGERPRINT}.t3-mesh.invalid../ws`,
-    "http://t3-mesh.invalid/",
-    "http://not-a-fingerprint.t3-mesh.invalid:80/",
-    `https://${FINGERPRINT}.t3-mesh.invalid/`,
-  ])("keeps %s inside the runtime", (url) => {
+  it.each(MESH_SPELLINGS)("keeps %j inside the runtime", (url) => {
     expect(isMeshUrl(url)).toBe(true);
   });
 
-  it.each(["http://192.0.2.10:3773/", "http://t3-mesh.invalid.example.com/", "not a url"])(
-    "leaves %s to the platform",
+  it.each([...LOOK_ALIKES, "http://192.0.2.10:3773/", "not a url", "/api/x"])(
+    "leaves %j to the platform",
     (url) => {
       expect(isMeshUrl(url)).toBe(false);
     },
@@ -112,20 +178,30 @@ describe("routeMeshFetch", () => {
     expect(platform).not.toHaveBeenCalled();
   });
 
-  it.each([
-    `http://${FINGERPRINT}.t3-mesh.invalid./`,
-    `http://${FINGERPRINT}.t3-mesh.invalid../`,
-    `http://${FINGERPRINT}.t3-mesh.invalid%2E%2E/`,
-    `http://${FINGERPRINT}.T3-MESH.INVALID../`,
-    `http://user:pass@${FINGERPRINT}.t3-mesh.invalid../`,
-    `http://[${FINGERPRINT}.t3-mesh.invalid]/`,
-  ])("keeps the malformed mesh URL %s from the platform too", async (url) => {
-    const platform = vi.fn<typeof globalThis.fetch>();
+  it.each(MESH_SPELLINGS)("never hands %j to the platform's fetch", async (url) => {
+    const platform = vi.fn<typeof globalThis.fetch>(async () => new Response("platform"));
     const routed = routeMeshFetch(platform, async () => meshWorld().transport);
-    const outcome = await routed(url).catch((error: unknown) => error);
-    expect(isMeshTransportError(outcome) && outcome.failure).toBe("invalid_request");
+    const inputs: Array<string | URL | Request> = [url];
+    const parsed = URL.parse(url);
+    if (parsed !== null) {
+      inputs.push(parsed);
+      // A Request refuses a URL with credentials; the string and URL forms still go through.
+      if (parsed.username === "" && parsed.password === "") inputs.push(new Request(parsed));
+    }
+    for (const input of inputs) await routed(input).catch(() => undefined);
     expect(platform).not.toHaveBeenCalled();
   });
+
+  it.each(LOOK_ALIKES.filter((url) => URL.parse(url) !== null))(
+    "hands the look-alike %j to the platform's fetch",
+    async (url) => {
+      const platform = vi.fn<typeof globalThis.fetch>(async () => new Response("platform"));
+      const routed = routeMeshFetch(platform, async () => {
+        throw new Error("the mesh code was loaded");
+      });
+      expect(await (await routed(url)).text()).toBe("platform");
+    },
+  );
 
   // Effect's followRedirects strips authorization and cookie across origins but not dpop, so a Location out of the channel would carry the proof to the platform.
   it.effect("gives Effect's redirect follower no Location out of the channel", () => {
@@ -169,6 +245,15 @@ describe("routeMeshFetch", () => {
 });
 
 describe("routeMeshWebSockets", () => {
+  it.each(MESH_SPELLINGS)("never hands %j to the platform's WebSocket", async (url) => {
+    const platform = vi.fn(() => {
+      throw new Error("the platform saw a mesh URL");
+    });
+    const socket = routeMeshWebSockets(platform, async () => meshWorld().transport)(url);
+    await new Promise<void>((resolve) => socket.addEventListener("close", () => resolve()));
+    expect(platform).not.toHaveBeenCalled();
+  });
+
   it("leaves other URLs to the platform and never loads the mesh code for them", () => {
     const made: Array<string> = [];
     const platform = (url: string) => {
