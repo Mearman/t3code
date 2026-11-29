@@ -221,8 +221,10 @@ when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/66).
   and closes the drained one once its last stream ends. A stream opened after the drain began is
   refused before anything on it is read, however many there are: these refusals do not count toward
   the bound on refused streams, as the initiator may have sent them before it heard. The initiator
-  never opens more streams than the cap both sides share, waiting for one to end instead, so a
-  refusal is always such a crossing, and it sends the request once more on the fresh channel. A
+  never opens more streams than the cap both sides share, a protocol constant, waiting for one to
+  end instead (a request that waits gives up when its caller aborts it, and moves to a fresh
+  channel if its channel drains or closes meanwhile), so a refusal is always such a crossing, and it
+  sends the request once more on the fresh channel. A
   stream reset any other way is never sent again, as the responder may have acted on it. The streams
   already open get a bounded grace. Turning linking off closes every channel, handshaking ones
   included, and a channel closes when its initiator is slow to finish the handshake, when nothing
