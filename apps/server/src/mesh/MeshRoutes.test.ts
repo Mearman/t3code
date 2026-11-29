@@ -6,40 +6,86 @@ import {
 } from "@t3tools/shared/mesh/identity";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import {
+  MESH_ROUTE_BUSY_LIMIT,
   MESH_ROUTE_DOWN_AFTER_FAILURES,
+  MESH_ROUTE_DOWN_REPROBE_MS,
   MESH_ROUTE_MAX_CANDIDATES,
   MESH_ROUTE_PROBE_BURST,
   MESH_ROUTE_PROBE_INTERVAL_MS,
+  MESH_ROUTE_PROBE_REFILL_MS,
+  MESH_ROUTE_SWITCH_DWELL_MS,
 } from "@t3tools/shared/mesh/routes";
 import { expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as TestClock from "effect/testing/TestClock";
 
-import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import { descriptorOf, layerLinkingEnvironment } from "../peer/PeerLinks.testkit.ts";
 import {
   certified,
   concatenated,
   entryFor,
-  type Linking,
-  linking,
+  exitWithin,
   serveMachine,
+  settlesWithin,
+  type Tap,
   tapTo,
   trust,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
+import * as MeshChannels from "./MeshChannels.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
+const other = descriptorOf("environment-other", "Other");
+
+/** Real time a measurement over an open channel waits here, so a dark route fails quickly. */
+const PROBE_TIMEOUT_MS = 500;
+/** Real time a fiber or connection is given to settle once nothing should hold it. */
+const SETTLE_MS = 5_000;
+
+/** The machine that reaches others, measuring open channels with a short timeout. */
+const linking = Layer.build(
+  Layer.fresh(
+    layerLinkingEnvironment(laptop).pipe(
+      Layer.provide(
+        Layer.succeed(MeshChannels.MeshChannelTimings, {
+          probeTimeout: Duration.millis(PROBE_TIMEOUT_MS),
+        }),
+      ),
+    ),
+  ),
+).pipe(
+  // The HTTP client the linking machine's services use, for calls a test makes as they would.
+  Effect.flatMap((context) =>
+    Layer.build(
+      MeshChannels.layerHttpClient.pipe(Layer.provide(Layer.succeedContext(context))),
+    ).pipe(Effect.map((client) => Context.merge(context, client))),
+  ),
+  Effect.map((context) => ({
+    context,
+    links: Context.get(context, PeerLinks.PeerLinks),
+    channels: Context.get(context, MeshChannels.MeshChannels),
+  })),
+);
+type Linking = Effect.Success<typeof linking>;
 
 const ANONYMOUS = MeshChannelRoute.MeshChannelLimits.defaultValue().anonymous;
+/** Limits under which one channel outlives a test, for properties that are not about its end. */
+const LONG_LIVED = {
+  anonymous: { ...ANONYMOUS, lifetime: Duration.hours(1), idleLimit: Duration.minutes(30) },
+};
 
 /** A machine with the channel, and the machine that reaches it. */
 const routedMachine = (limits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>) =>
@@ -51,7 +97,7 @@ const routedMachine = (limits?: Partial<typeof MeshChannelRoute.MeshChannelLimit
       channel: certified(identity, box.environmentId),
       ...(limits === undefined ? {} : { limits }),
     });
-    return { identity, b, a: yield* linking(laptop) };
+    return { identity, b, a: yield* linking };
   });
 
 /** One request to `identity`'s mesh origin, as link traffic makes it. */
@@ -68,8 +114,29 @@ const askThrough = (a: Linking, identity: MeshIdentityKeyPair) =>
     Effect.provide(a.context),
   );
 
+/**
+ * A request right after a channel ends may still pick it and fail with it, as a request riding a
+ * closing connection does; the next one opens a new channel.
+ */
+const askAfterClose = (a: Linking, identity: MeshIdentityKeyPair) =>
+  askThrough(a, identity).pipe(Effect.retry({ times: 1 }));
+
 const bytesSent = (tap: { readonly sent: ReadonlyArray<Buffer> }) =>
   tap.sent.reduce((total, chunk) => total + chunk.length, 0);
+
+/** Moves the clock one measuring interval on, then measures. */
+const nextRound = (a: Linking) =>
+  TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS)).pipe(
+    Effect.andThen(a.channels.probe),
+  );
+
+/** Closes every connection through `tap`, as when the machine ends its channel. */
+const endChannel = (tap: Tap) =>
+  Effect.gen(function* () {
+    const closed = tap.nextClose();
+    for (const socket of tap.sockets) socket.destroy();
+    yield* settlesWithin(closed, SETTLE_MS);
+  });
 
 it.effect("reopens a channel at the route that worked, not at one that failed", () =>
   Effect.scoped(
@@ -83,10 +150,8 @@ it.effect("reopens a channel at the route that worked, not at one that failed", 
       expect(yield* askThrough(a, identity)).toBe(200);
       expect(dead.connections()).toBe(1);
 
-      // The channel ends, as when its machine restarts; the request riding it may fail with it.
-      for (const socket of live.sockets) socket.destroy();
-      yield* Effect.exit(askThrough(a, identity));
-      expect(yield* askThrough(a, identity)).toBe(200);
+      yield* endChannel(live);
+      expect(yield* askAfterClose(a, identity)).toBe(200);
       expect(dead.connections()).toBe(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -108,7 +173,8 @@ it.effect("reopens at the best route once the machine ends a channel at its life
       expect(yield* askThrough(a, identity)).toBe(200);
       const opened = live.connections();
 
-      // However busy, the machine closes the channel at its lifetime; measuring goes on, and the next request opens a new channel at the route that works, not the one announced first.
+      // At its lifetime the machine drains the channel and, with no stream open, closes it; the
+      // next request opens a new channel at the route that works, not the one announced first.
       const closed = live.nextClose();
       yield* TestClock.adjust(lifetime);
       yield* Effect.promise(() => closed);
@@ -117,6 +183,51 @@ it.effect("reopens at the best route once the machine ends a channel at its life
       expect(yield* askThrough(a, identity)).toBe(200);
       expect(live.connections()).toBeGreaterThan(opened);
       expect(dead.connections()).toBe(deadBefore);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("measures the active route over its open channel, without another handshake", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const live = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      const sent = bytesSent(live);
+      for (let round = 0; round < 3; round++) yield* nextRound(a);
+      expect(live.connections()).toBe(1);
+      expect(bytesSent(live)).toBeGreaterThan(sent);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("spends the handshake budget on the other routes, not on the open channel's", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const live = yield* tapTo(b.url);
+      // More other routes than the budget can measure, so every handshake it allows is used.
+      const others = yield* Effect.forEach(Array.from({ length: 2 * MESH_ROUTE_PROBE_BURST }), () =>
+        tapTo(b.url),
+      );
+      const entry = yield* entryFor(box, identity, live.url, ...others.map((tap) => tap.url));
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      const rounds = 20;
+      for (let round = 0; round < rounds; round++) {
+        yield* nextRound(a);
+        // A request each round keeps the machine in use.
+        expect(yield* askThrough(a, identity)).toBe(200);
+      }
+      const handshakes = others.reduce((total, tap) => total + tap.connections(), 0);
+      const earned =
+        MESH_ROUTE_PROBE_BURST +
+        Math.floor((rounds * MESH_ROUTE_PROBE_INTERVAL_MS) / MESH_ROUTE_PROBE_REFILL_MS);
+      // Charging the open channel's measurements would leave the others about half of this.
+      expect(handshakes).toBeGreaterThanOrEqual(earned - 2);
+      expect(live.connections()).toBe(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -132,17 +243,16 @@ it.effect("moves new requests off a route that stops carrying anything", () =>
       expect(yield* askThrough(a, identity)).toBe(200);
       expect(bytesSent(first)).toBeGreaterThan(0);
 
-      // Its network went away: the open connection stays up but nothing crosses it, and a request already riding it would wait for ever.
+      // Its network went away: the open connection stays up but nothing crosses it, and a request
+      // already riding it would wait for ever.
       first.goDark();
       const swallowed = first.swallowed();
       const stuck = yield* Effect.forkChild(askThrough(a, identity));
       yield* Effect.promise(() => swallowed);
-      for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) {
-        yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
-        yield* a.channels.probe;
-      }
+      for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
       // Found down, its channel closes: the stuck request fails, and new ones take the other route.
-      expect(Exit.isFailure(yield* Fiber.await(stuck))).toBe(true);
+      const ended = yield* exitWithin(stuck, SETTLE_MS);
+      expect(Option.isSome(ended) && Exit.isFailure(ended.value)).toBe(true);
       const before = bytesSent(second);
       expect(yield* askThrough(a, identity)).toBe(200);
       expect(bytesSent(second)).toBeGreaterThan(before);
@@ -150,25 +260,205 @@ it.effect("moves new requests off a route that stops carrying anything", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a machine too busy for a probe keeps its route and the channel open over it", () =>
+it.effect("fails a request stuck on the only route once that route is found down", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      // The open channel holds the one slot the machine gives this source, so probes are refused.
-      const { identity, b, a } = yield* routedMachine({
-        anonymous: { ...ANONYMOUS, maxPerSource: 1, idleLimit: Duration.minutes(10) },
-      });
-      const tap = yield* tapTo(b.url);
-      const entry = yield* entryFor(box, identity, tap.url);
+      const { identity, b, a } = yield* routedMachine();
+      const only = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, only.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
-      for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) {
-        yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
-        yield* a.channels.probe;
-      }
-      // The refused probes did not count the route down, so the request rides the same channel.
-      const connections = tap.connections();
+
+      only.goDark();
+      const swallowed = only.swallowed();
+      const stuck = yield* Effect.forkChild(askThrough(a, identity));
+      yield* Effect.promise(() => swallowed);
+      for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
+      // Nothing replaced it, so its own channel is the one closed.
+      const ended = yield* exitWithin(stuck, SETTLE_MS);
+      expect(Option.isSome(ended) && Exit.isFailure(ended.value)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("lets a request in flight finish on the old route when a cheaper one takes over", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      // Each chunk takes this long each way over the slow route, so the fast one is clearly
+      // cheaper.
+      const slow = yield* tapTo(b.url, { delayMs: 40 });
+      const fast = yield* tapTo(b.url);
+      let entries = [yield* entryFor(box, identity, slow.url)];
+      yield* a.channels.setRoutes(() => entries);
       expect(yield* askThrough(a, identity)).toBe(200);
-      expect(tap.connections()).toBe(connections);
+
+      entries = [yield* entryFor(box, identity, slow.url, fast.url)];
+      slow.hold();
+      const held = slow.held();
+      const inFlight = yield* Effect.forkChild(askThrough(a, identity));
+      yield* Effect.promise(() => held);
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_SWITCH_DWELL_MS));
+      yield* a.channels.probe;
+      const before = bytesSent(fast);
+      slow.release();
+      const ended = yield* exitWithin(inFlight, SETTLE_MS);
+      expect(Option.isSome(ended) && Exit.isSuccess(ended.value) && ended.value.value).toBe(200);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(bytesSent(fast)).toBeGreaterThan(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("measures nothing for a machine no request has used lately", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // A responder offering no keepalive, so the only traffic an idle channel carries is measuring.
+      const { identity, b, a } = yield* routedMachine({ features: 0 });
+      const live = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+
+      yield* TestClock.adjust(MeshChannels.MESH_IN_USE_WINDOW);
+      const connections = live.connections();
+      const sent = bytesSent(live);
+      yield* nextRound(a);
+      expect(live.connections()).toBe(connections);
+      expect(bytesSent(live)).toBe(sent);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("never opens a channel for a machine with none open: only a request does", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const live = yield* tapTo(b.url);
+      // The first dial is answered busy, so the request fails and no channel is open.
+      live.answerBusy(1);
+      const entry = yield* entryFor(box, identity, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(Exit.isFailure(yield* Effect.exit(askThrough(a, identity)))).toBe(true);
+
+      // The route is measured with a handshake, and that channel is closed again at once.
+      const closed = live.nextClose();
+      yield* nextRound(a);
+      expect(live.connections()).toBe(2);
+      expect(yield* settlesWithin(closed, SETTLE_MS)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps a standby that answered busy a few times, and fails over to it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const first = yield* tapTo(b.url);
+      const standby = yield* tapTo(b.url);
+      standby.answerBusy(MESH_ROUTE_BUSY_LIMIT);
+      const entry = yield* entryFor(box, identity, first.url, standby.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // Busy, busy, then a completed handshake: the standby works.
+      for (let round = 0; round <= MESH_ROUTE_BUSY_LIMIT; round++) yield* nextRound(a);
+      expect(standby.busyAnswers()).toBe(MESH_ROUTE_BUSY_LIMIT);
+
+      first.goDark();
+      for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
+      const before = bytesSent(standby);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(bytesSent(standby)).toBeGreaterThan(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("leaves an address a host took over that answers busy, within a bounded count", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const taken = yield* tapTo(b.url);
+      const second = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, taken.url, second.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+
+      // Another host now holds the address: connections drop and every new one is answered busy.
+      taken.answerBusy();
+      yield* endChannel(taken);
+      const requests = 4 * (MESH_ROUTE_BUSY_LIMIT + MESH_ROUTE_DOWN_AFTER_FAILURES);
+      for (let request = 0; request < requests; request++) {
+        expect(yield* askAfterClose(a, identity)).toBe(200);
+      }
+      expect(taken.busyAnswers()).toBeLessThanOrEqual(
+        MESH_ROUTE_BUSY_LIMIT + MESH_ROUTE_DOWN_AFTER_FAILURES,
+      );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("fails over when the active address goes dark and answers new connections busy", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const taken = yield* tapTo(b.url);
+      const second = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, taken.url, second.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+
+      taken.goDark();
+      taken.answerBusy();
+      const swallowed = taken.swallowed();
+      const stuck = yield* Effect.forkChild(askThrough(a, identity));
+      yield* Effect.promise(() => swallowed);
+      for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
+      const ended = yield* exitWithin(stuck, SETTLE_MS);
+      expect(Option.isSome(ended)).toBe(true);
+      expect(yield* askThrough(a, identity)).toBe(200);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("dials a route that is down again only once its wait has passed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const dark = yield* tapTo(b.url);
+      dark.goDark();
+      const entry = yield* entryFor(box, identity, dark.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      for (let request = 0; request < 5 * MESH_ROUTE_DOWN_AFTER_FAILURES; request++) {
+        expect(Exit.isFailure(yield* Effect.exit(askThrough(a, identity)))).toBe(true);
+      }
+      expect(dark.connections()).toBe(MESH_ROUTE_DOWN_AFTER_FAILURES);
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_DOWN_REPROBE_MS));
+      yield* Effect.exit(askThrough(a, identity));
+      expect(dark.connections()).toBe(MESH_ROUTE_DOWN_AFTER_FAILURES + 1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("counts an address that proves another identity as down", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const wrong = generateMeshIdentityKeyPair();
+      const c = yield* serveMachine({
+        descriptor: withIdentity(other, wrong),
+        proof: wrong,
+        channel: certified(wrong, other.environmentId),
+      });
+      const impostor = yield* tapTo(c.url);
+      const live = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, impostor.url, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // Measured until it is down, then left for its wait, which these rounds do not reach.
+      const rounds = Math.floor(MESH_ROUTE_DOWN_REPROBE_MS / MESH_ROUTE_PROBE_INTERVAL_MS) - 1;
+      for (let round = 0; round < rounds; round++) yield* nextRound(a);
+      expect(impostor.connections()).toBe(MESH_ROUTE_DOWN_AFTER_FAILURES);
+      expect(concatenated(impostor.sent)).not.toContain("/.well-known/t3/environment");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -267,6 +557,58 @@ it.effect("reaches a machine at an address its link keeps, with nothing announce
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("forgets a machine with its link, and dials nothing for it after", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const tap = yield* tapTo(b.url);
+      const identityKey = Base64Url.encode(identity.publicKey);
+      yield* a.channels.remember({
+        environmentId: box.environmentId,
+        identityKey,
+        urls: [tap.url],
+      });
+      expect(yield* askThrough(a, identity)).toBe(200);
+      yield* a.channels.forget(identityKey);
+      const connections = tap.connections();
+      expect(Exit.isFailure(yield* Effect.exit(askThrough(a, identity)))).toBe(true);
+      expect(tap.connections()).toBe(connections);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps routing state for a bounded number of machines, dropping idle ones first", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const dark = yield* tapTo("http://127.0.0.1:9/");
+      dark.goDark();
+      const remember = (identity: MeshIdentityKeyPair) =>
+        a.channels.remember({
+          environmentId: box.environmentId,
+          identityKey: Base64Url.encode(identity.publicKey),
+          urls: [dark.url],
+        });
+      // A machine dialled until its only route is down is not dialled again while it waits.
+      const first = generateMeshIdentityKeyPair();
+      yield* remember(first);
+      for (let request = 0; request <= MESH_ROUTE_DOWN_AFTER_FAILURES; request++) {
+        yield* Effect.exit(askThrough(a, first));
+      }
+      expect(dark.connections()).toBe(MESH_ROUTE_DOWN_AFTER_FAILURES);
+      // As many other machines again as are kept: the first, idle and least recently used, goes.
+      for (let machine = 0; machine < MeshChannels.MESH_MAX_MACHINES; machine++) {
+        const identity = generateMeshIdentityKeyPair();
+        yield* remember(identity);
+        yield* Effect.exit(askThrough(a, identity));
+      }
+      const before = dark.connections();
+      yield* Effect.exit(askThrough(a, first));
+      expect(dark.connections()).toBe(before + 1);
+    }),
+  ),
+);
+
 it.effect("keeps reaching a machine at an address that worked after its announcement lapses", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -278,9 +620,129 @@ it.effect("keeps reaching a machine at an address that worked after its announce
 
       // Discovery forgets it, and its channel ends; the address that worked is still a route.
       entries = [];
-      for (const socket of tap.sockets) socket.destroy();
+      yield* endChannel(tap);
+      expect(yield* askAfterClose(a, identity)).toBe(200);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps only the latest addresses that worked once their announcements lapse", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const taps = yield* Effect.forEach(
+        Array.from({ length: MeshChannels.MESH_REMEMBERED_ADDRESSES + 1 }),
+        () => tapTo(b.url),
+      );
+      let entries: ReadonlyArray<Effect.Success<ReturnType<typeof entryFor>>> = [];
+      yield* a.channels.setRoutes(() => entries);
+      // Each address in turn is the only one announced and works; the one before it goes dark.
+      for (const [index, tap] of taps.entries()) {
+        entries = [yield* entryFor(box, identity, tap.url)];
+        expect(yield* askAfterClose(a, identity)).toBe(200);
+        const previous = taps[index - 1];
+        if (previous !== undefined) previous.goDark();
+        yield* endChannel(tap);
+        tap.goDark();
+      }
+      entries = [];
+      const oldest = taps[0];
+      if (oldest === undefined) return yield* Effect.die("no taps");
+      const before = oldest.connections();
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_DOWN_REPROBE_MS));
       yield* Effect.exit(askThrough(a, identity));
+      expect(oldest.connections()).toBe(before);
+      expect(taps.slice(1).some((tap) => tap.connections() > 1)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps a working channel open when its address lapses and newer ones work", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const first = yield* tapTo(b.url);
+      const newer = yield* Effect.forEach(
+        Array.from({ length: MeshChannels.MESH_REMEMBERED_ADDRESSES }),
+        () => tapTo(b.url),
+      );
+      let entries = [yield* entryFor(box, identity, first.url)];
+      yield* a.channels.setRoutes(() => entries);
       expect(yield* askThrough(a, identity)).toBe(200);
+
+      // The first address is no longer announced, and as many newer ones complete handshakes as are
+      // remembered, so only the open channel still names it.
+      entries = [yield* entryFor(box, identity, ...newer.map((tap) => tap.url))];
+      for (let round = 0; round < 2; round++) yield* nextRound(a);
+      const before = bytesSent(first);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(bytesSent(first)).toBeGreaterThan(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("reuses the open channel when the chosen route fails, instead of opening another", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const slow = yield* tapTo(b.url, { delayMs: 40 });
+      const fast = yield* tapTo(b.url);
+      let entries = [yield* entryFor(box, identity, slow.url)];
+      yield* a.channels.setRoutes(() => entries);
+      expect(yield* askThrough(a, identity)).toBe(200);
+
+      // The fast route is measured within the dwell, so it does not take over yet, and goes dark.
+      entries = [yield* entryFor(box, identity, slow.url, fast.url)];
+      yield* TestClock.adjust("10 seconds");
+      yield* a.channels.probe;
+      fast.goDark();
+      // Past the dwell the slow route is measured again and the fast one is chosen, though dark.
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_SWITCH_DWELL_MS));
+      yield* a.channels.probe;
+      const opened = slow.connections();
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(slow.connections()).toBe(opened);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps measuring after a route source throws", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const first = yield* tapTo(b.url);
+      const second = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, first.url, second.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+
+      yield* a.channels.setRoutes(() => {
+        throw new Error("The route source failed.");
+      });
+      yield* nextRound(a);
+      yield* a.channels.setRoutes(() => [entry]);
+      const before = second.connections();
+      yield* nextRound(a);
+      expect(second.connections()).toBeGreaterThan(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps measuring when the wall clock steps back", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const first = yield* tapTo(b.url);
+      const second = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, first.url, second.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      yield* nextRound(a);
+      const before = second.connections();
+
+      yield* TestClock.setTime((yield* Clock.currentTimeMillis) - Duration.toMillis("1 hour"));
+      yield* nextRound(a);
+      expect(second.connections()).toBeGreaterThan(before);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

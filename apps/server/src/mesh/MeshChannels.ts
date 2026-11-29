@@ -22,9 +22,10 @@ import {
   meshIdentityFingerprint,
   meshIdentityFingerprintMatches,
 } from "@t3tools/shared/mesh/identity";
-import { meshHostFingerprint } from "@t3tools/shared/mesh/origin";
+import { meshHostFingerprint, meshOriginFor } from "@t3tools/shared/mesh/origin";
 import {
   createMeshRouter,
+  MESH_ROUTE_KIND_COST_MS,
   type MeshRouteCandidate,
   type MeshRouter,
 } from "@t3tools/shared/mesh/routes";
@@ -107,10 +108,18 @@ const EMPTY = new Uint8Array(0);
 
 /** How often due routes are measured; the router decides which, within its budget. */
 const MESH_PROBE_TICK = Duration.seconds(10);
-/** A machine is measured only while a channel to it is open or it was used this recently. */
-const MESH_IN_USE_WINDOW = Duration.minutes(10);
+/**
+ * A machine is measured only this long after a request last used it. Measuring an open channel
+ * resets the machine's idle close, so an unused channel stays open for at most this window plus
+ * that limit; a link used every few minutes, as by an agent between turns, keeps a measured route.
+ */
+export const MESH_IN_USE_WINDOW = Duration.minutes(10);
+/** Machines with routing state kept at once; the least recently used idle one makes room. */
+export const MESH_MAX_MACHINES = 256;
+/** What a measurement over an open channel asks for: the public descriptor, small and unscoped. */
+const MESH_PROBE_PATH = "/.well-known/t3/environment";
 /** Addresses that completed a handshake, kept as routes after their announcement lapses. */
-const MESH_REMEMBERED_ADDRESSES = 4;
+export const MESH_REMEMBERED_ADDRESSES = 4;
 
 interface LiveChannel {
   readonly channel: MeshChannel;
@@ -313,6 +322,12 @@ interface Machine {
 const normalisedFingerprint = (fingerprint: string) =>
   fingerprint.replace(/[\s-]/gu, "").toUpperCase();
 
+/** What a failed dial says about its route: a busy machine was reached, anything else was not. */
+const recordFailure = (machine: Machine, key: string, error: unknown, nowMs: number) => {
+  if (isMeshChannelError(error) && error.failure === "busy") machine.router.busy(key, nowMs);
+  else machine.router.failed(key, nowMs);
+};
+
 /**
  * Channels this machine opened, one per identity, over the route its router chose, and a `fetch`
  * that sends mesh origins through them and everything else to the global `fetch`. A mesh origin
@@ -327,8 +342,10 @@ const makeMeshChannels = (options: {
   /** Runs `run` once after `ms` on the layer's clock unless the returned cancel runs first. */
   readonly after: (ms: number, run: () => void) => () => void;
   readonly onRouteFailed: (failure: MeshRouteFailure) => void;
-  /** Milliseconds, for when routes are due to be measured. */
+  /** Monotonic milliseconds, for when routes are due; a wall clock step must not stall them. */
   readonly nowMillis: () => number;
+  /** How long a measurement over an open channel may take before it counts as failed. */
+  readonly probeTimeoutMs: number;
 }) => {
   const machines = new Map<string, Machine>();
   const live = new Set<MeshChannel>();
@@ -351,14 +368,27 @@ const makeMeshChannels = (options: {
     return { environmentId: first.entry.environmentId, identityPublicKey: first.key, urls };
   };
 
+  const closeMachine = (machine: Machine) => {
+    machine.current?.channel.close();
+    for (const channel of machine.retiring.keys()) channel.close();
+    machines.delete(machine.fingerprint);
+  };
+
   const machineFor = (fingerprint: string, route: MeshRoute | undefined) => {
     const known = machines.get(fingerprint);
     if (known !== undefined || route === undefined) return known;
+    if (machines.size >= MESH_MAX_MACHINES) {
+      // The least recently used machine with no open channel makes room.
+      const idle = [...machines.values()]
+        .filter((machine) => machine.current === undefined)
+        .sort((a, b) => a.usedAtMillis - b.usedAtMillis)[0];
+      if (idle !== undefined) closeMachine(idle);
+    }
     const machine: Machine = {
       fingerprint,
       environmentId: route.environmentId,
       identityPublicKey: route.identityPublicKey,
-      router: createMeshRouter<DirectRoute>(),
+      router: createMeshRouter<DirectRoute>({ kindCostMs: MESH_ROUTE_KIND_COST_MS }),
       worked: [],
       current: undefined,
       retiring: new Map(),
@@ -376,7 +406,9 @@ const makeMeshChannels = (options: {
       machine.environmentId = heard.environmentId;
       machine.identityPublicKey = heard.identityPublicKey;
     }
-    const urls = new Set([...machine.worked, ...(heard?.urls ?? [])]);
+    // The route under the open channel stays a candidate however its address was learnt.
+    const current = machine.current === undefined ? [] : [machine.current.key];
+    const urls = new Set([...current, ...machine.worked, ...(heard?.urls ?? [])]);
     machine.router.update(
       [...urls].map((url): DirectRoute => ({ key: url, kind: "direct", url })),
       options.nowMillis(),
@@ -474,16 +506,45 @@ const makeMeshChannels = (options: {
       );
       return opened.channel;
     } catch (error) {
-      // A full machine answered, so the route reaches it: that says nothing about the route.
-      const busy = isMeshChannelError(error) && error.failure === "busy";
-      if (!busy) machine.router.failed(route.key, options.nowMillis());
+      recordFailure(machine, route.key, error, options.nowMillis());
       throw error;
     }
   };
 
+  /**
+   * Measures the open channel's route with one ordinary request inside it, costing no handshake and
+   * no slot at the machine. A channel whose route went dark answers nothing, which counts as
+   * failed.
+   */
+  const measureOpen = async (machine: Machine, current: NonNullable<Machine["current"]>) => {
+    const origin = meshOriginFor(machine.fingerprint);
+    const startedAt = performance.now();
+    try {
+      const response = await send(
+        current.channel,
+        new Request(`${origin}${MESH_PROBE_PATH}`, {
+          signal: AbortSignal.timeout(options.probeTimeoutMs),
+        }),
+        undefined,
+        () => {},
+      );
+      await response.arrayBuffer();
+      machine.router.succeeded(current.key, performance.now() - startedAt, options.nowMillis());
+    } catch {
+      machine.router.failed(current.key, options.nowMillis());
+    }
+  };
+
+
   const establish = async (machine: Machine) => {
     const failures: Array<MeshChannelFailure> = [];
-    for (const route of machine.router.order()) {
+    const current = machine.current;
+    const free = new Set(current === undefined ? [] : [current.key]);
+    for (const route of machine.router.dialPlan(options.nowMillis(), free)) {
+      // The open channel's route is already connected: a second channel there buys nothing.
+      if (current !== undefined && route.key === current.key && !current.channel.closed) {
+        return { channel: current.channel };
+      }
       try {
         const channel = await measure(machine, route, true);
         adopt(machine, channel, route.key);
@@ -521,36 +582,50 @@ const makeMeshChannels = (options: {
     return opening;
   };
 
-  /** Measures each machine's routes that are due, adopting a probe that opened the chosen one. */
+  /** Measures one machine's routes that are due, moving to a probe that opened the chosen one. */
   const probeMachine = async (machine: Machine) => {
-    const inUse =
-      machine.current !== undefined ||
-      options.nowMillis() - machine.usedAtMillis < Duration.toMillis(MESH_IN_USE_WINDOW);
-    if (!inUse) return;
-    refresh(machine);
-    // One handshake at a time, so probing a machine holds at most one of its per-source slots.
-    for (const route of machine.router.dueProbes(options.nowMillis())) {
-      const channel = await measure(machine, route, false).catch(() => undefined);
-      if (channel === undefined) continue;
-      // Only a channel in use is moved; one the machine closed, at its lifetime or idle limit,
-      // is reopened by the next request at the best route, so an idle machine is not kept open.
-      const current = machine.current;
-      const replaces =
-        current !== undefined &&
-        current.key !== route.key &&
-        machine.router.active?.key === route.key;
-      if (replaces) adopt(machine, channel, route.key);
-      else channel.close();
+    // Measuring an open channel is traffic that keeps it from the machine's idle close, so only a
+    // machine a request used lately is measured, and an unused channel still reaches that close.
+    if (options.nowMillis() - machine.usedAtMillis >= Duration.toMillis(MESH_IN_USE_WINDOW)) {
+      if (machine.current === undefined && resolveRoute(machine.fingerprint) === undefined) {
+        closeMachine(machine);
+      }
+      return;
     }
+    refresh(machine);
+    const current = machine.current;
+    const free = new Set(current === undefined ? [] : [current.key]);
+    const due = machine.router.dueProbes(options.nowMillis(), free);
+    const open =
+      current !== undefined && free.has(current.key) && due.some((r) => r.key === current.key);
+    // One handshake at a time, so probing a machine holds at most one of its per-source slots; the
+    // open channel is measured alongside, since that takes no slot.
+    const handshakes = (async () => {
+      for (const route of due) {
+        if (route.key === current?.key) continue;
+        const channel = await measure(machine, route, false).catch(() => undefined);
+        if (channel === undefined) continue;
+        // Only a channel in use is moved; one the machine closed, at its lifetime or idle limit,
+        // is reopened by the next request at the best route, so an idle machine is not kept open.
+        const now = machine.current;
+        const replaces =
+          now !== undefined && now.key !== route.key && machine.router.active?.key === route.key;
+        if (replaces) adopt(machine, channel, route.key);
+        else channel.close();
+      }
+    })();
+    await Promise.all([handshakes, open ? measureOpen(machine, current) : undefined]);
     closeDead(machine);
   };
 
-  // Rounds run one at a time, so a caller awaiting one sees every earlier one finished.
-  let rounds: Promise<void> = Promise.resolve();
+  // Rounds run one at a time, so a caller awaiting one sees every earlier one finished. A machine
+  // whose round throws is reported, and neither it nor any later round stops measuring.
+  let rounds: Promise<ReadonlyArray<unknown>> = Promise.resolve([]);
   const probe = () => {
-    rounds = rounds.then(() =>
-      Promise.all([...machines.values()].map(probeMachine)).then(() => undefined),
-    );
+    rounds = rounds.then(async () => {
+      const settled = await Promise.allSettled([...machines.values()].map(probeMachine));
+      return settled.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+    });
     return rounds;
   };
 
@@ -625,6 +700,16 @@ const makeMeshChannels = (options: {
   /** The addresses known for the identity of `fingerprint`, heard or remembered. */
   const addressesOf = (fingerprint: string) => resolveRoute(fingerprint)?.urls ?? [];
 
+  /** Drops what was kept for an identity key, and the machine with it, channels and all. */
+  const forget = (identityKey: string) => {
+    remembered.delete(identityKey);
+    const key = decodeMeshIdentityKey(identityKey);
+    if (key === undefined) return;
+    for (const machine of machines.values()) {
+      if (meshIdentityFingerprintMatches(key, machine.fingerprint)) closeMachine(machine);
+    }
+  };
+
   /** Closes every channel, as when the process or a test ends. */
   const closeAll = () => {
     for (const channel of live) channel.close();
@@ -641,7 +726,7 @@ const makeMeshChannels = (options: {
     closeAll,
     addressesOf,
     remember: (entry: MeshRouteEntry) => remembered.set(entry.identityKey, entry),
-    forget: (identityKey: string) => remembered.delete(identityKey),
+    forget,
   };
 };
 
@@ -675,6 +760,11 @@ const openFailure = (failure: MeshChannelFailure, label: string) => {
       });
   }
 };
+
+/** How long measuring an open channel waits for its answer before counting the route failed. */
+export const MeshChannelTimings = Context.Reference("t3/mesh/MeshChannels/Timings", {
+  defaultValue: () => ({ probeTimeout: Duration.seconds(10) }),
+});
 
 export class MeshChannels extends Context.Service<
   MeshChannels,
@@ -734,6 +824,7 @@ export const layer = Layer.unwrap(
     // Dial deadlines run as fibers on this layer's clock, so tests drive them with TestClock.
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     let routes: () => ReadonlyArray<MeshRouteEntry> = () => [];
+    const timings = yield* MeshChannelTimings;
     const channels = makeMeshChannels({
       routes: () => routes(),
       nowSeconds: () => Math.floor(clock.currentTimeMillisUnsafe() / 1000),
@@ -749,10 +840,19 @@ export const layer = Layer.unwrap(
       onRouteFailed: (failure) => {
         PubSub.publishUnsafe(failures, failure);
       },
-      nowMillis: () => clock.currentTimeMillisUnsafe(),
+      nowMillis: () => Number(clock.monotonicTimeNanosUnsafe() / 1_000_000n),
+      probeTimeoutMs: Duration.toMillis(timings.probeTimeout),
     });
     yield* Effect.addFinalizer(() => Effect.sync(channels.closeAll));
-    const probe = Effect.promise(channels.probe);
+    const report = (failures: ReadonlyArray<unknown>) =>
+      Effect.forEach(
+        failures,
+        (cause) => Effect.logWarning("Mesh route measurement failed", cause),
+        {
+          discard: true,
+        },
+      );
+    const probe = Effect.promise(channels.probe).pipe(Effect.flatMap(report));
     yield* probe.pipe(Effect.delay(MESH_PROBE_TICK), Effect.forever, Effect.forkScoped);
     return Layer.mergeAll(
       Layer.succeed(
@@ -776,6 +876,7 @@ export const layer = Layer.unwrap(
           routeFailures: Stream.fromPubSub(failures),
           probe: probe.pipe(Effect.withSpan("MeshChannels.probe")),
           networkChanged: Effect.promise(channels.networkChanged).pipe(
+            Effect.flatMap(report),
             Effect.withSpan("MeshChannels.networkChanged"),
           ),
           open: Effect.fn("MeshChannels.open")(function* (fingerprint, label) {

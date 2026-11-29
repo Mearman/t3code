@@ -41,6 +41,9 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import type * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import * as Layer from "effect/Layer";
@@ -316,44 +319,80 @@ export const linking = (
   );
 export type Linking = Effect.Success<ReturnType<typeof linking>>;
 
+export interface Tap {
+  readonly url: string;
+  readonly sent: Array<Buffer>;
+  readonly received: Array<Buffer>;
+  readonly server: NodeNet.Server;
+  readonly sockets: Set<NodeNet.Socket>;
+  /** Connections made through the tap, and those still open. */
+  readonly connections: () => number;
+  readonly open: () => number;
+  readonly goDark: () => void;
+  /** New connections are answered 503 by the tap itself, the next `count` or every one. */
+  readonly answerBusy: (count?: number) => void;
+  /** Connections the tap answered busy. */
+  readonly busyAnswers: () => number;
+  /** Replies from the machine are held until `release`, so a request stays in flight. */
+  readonly hold: () => void;
+  readonly release: () => void;
+  /** Resolves when the dark tap next swallows bytes the initiator sent. */
+  readonly swallowed: () => Promise<void>;
+  /** Resolves when a held reply next arrives from the machine. */
+  readonly held: () => Promise<void>;
+  /** Resolves when a connection through the tap next closes, from either end. */
+  readonly nextClose: () => Promise<void>;
+}
+
+const BUSY_REPLY =
+  "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
 /**
  * Every byte between two machines, each way, as anyone on the network could record it. A tap can
- * go dark as a route does when its network goes away: open connections stay open but carry
- * nothing, and new ones are cut at once.
+ * go dark as a route does when its network goes away (open connections carry nothing, new ones are
+ * cut), answer busy as a full machine or a host that took the address over does, or delay each
+ * chunk by `delayMs` of real time, as a slower path does.
  */
-export const tapTo = (url: string) =>
+export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) =>
   Effect.acquireRelease(
     Effect.promise(
       () =>
-        new Promise<{
-          readonly url: string;
-          readonly sent: Array<Buffer>;
-          readonly received: Array<Buffer>;
-          readonly server: NodeNet.Server;
-          readonly sockets: Set<NodeNet.Socket>;
-          readonly connections: () => number;
-          readonly goDark: () => void;
-          /** Resolves when the dark tap next swallows bytes the initiator sent. */
-          readonly swallowed: () => Promise<void>;
-          /** Resolves when a connection through the tap next closes, from either end. */
-          readonly nextClose: () => Promise<void>;
-        }>((resolve) => {
+        new Promise<Tap>((resolve) => {
           const target = new URL(url);
           const sent: Array<Buffer> = [];
           const received: Array<Buffer> = [];
           const sockets = new Set<NodeNet.Socket>();
           let connections = 0;
+          let busy = 0;
+          let busyAnswers = 0;
           let dark = false;
+          let holding = false;
+          const heldReplies: Array<() => void> = [];
           const waiting: Array<() => void> = [];
+          const holdWaiting: Array<() => void> = [];
           const closing: Array<() => void> = [];
+          const later = (act: () => void) => {
+            if (options.delayMs === undefined) return act();
+            // @effect-diagnostics-next-line globalTimers:off - a slower path takes real time.
+            NodeTimers.setTimeout(act, options.delayMs);
+          };
           const server = NodeNet.createServer((client) => {
             connections += 1;
+            if (busy > 0) {
+              busy -= 1;
+              busyAnswers += 1;
+              sockets.add(client);
+              client.on("error", () => {});
+              client.once("data", () => client.end(BUSY_REPLY));
+              return;
+            }
             if (dark) return client.destroy();
             const upstream = NodeNet.connect(Number(target.port), target.hostname);
             for (const socket of [client, upstream]) {
               sockets.add(socket);
               socket.on("error", () => {});
               socket.on("close", () => {
+                sockets.delete(socket);
                 client.destroy();
                 upstream.destroy();
                 for (const wake of closing.splice(0)) wake();
@@ -362,12 +401,15 @@ export const tapTo = (url: string) =>
             client.on("data", (chunk: Buffer) => {
               if (dark) return void waiting.splice(0).forEach((wake) => wake());
               sent.push(chunk);
-              upstream.write(chunk);
+              later(() => upstream.write(chunk));
             });
             upstream.on("data", (chunk: Buffer) => {
               if (dark) return;
               received.push(chunk);
-              client.write(chunk);
+              const deliver = () => later(() => client.write(chunk));
+              if (!holding) return deliver();
+              heldReplies.push(deliver);
+              for (const wake of holdWaiting.splice(0)) wake();
             });
           });
           server.listen(0, "127.0.0.1", () => {
@@ -380,10 +422,24 @@ export const tapTo = (url: string) =>
               server,
               sockets,
               connections: () => connections,
+              // Each connection through the tap is two sockets, one each side.
+              open: () => Math.floor(sockets.size / 2),
               goDark: () => {
                 dark = true;
               },
+              answerBusy: (count = Number.POSITIVE_INFINITY) => {
+                busy = count;
+              },
+              busyAnswers: () => busyAnswers,
+              hold: () => {
+                holding = true;
+              },
+              release: () => {
+                holding = false;
+                for (const deliver of heldReplies.splice(0)) deliver();
+              },
               swallowed: () => new Promise((wake) => waiting.push(wake)),
+              held: () => new Promise((wake) => holdWaiting.push(wake)),
               nextClose: () => new Promise((wake) => closing.push(wake)),
             });
           });
@@ -395,6 +451,32 @@ export const tapTo = (url: string) =>
         tap.server.close();
       }),
   );
+
+/** Resolves after `ms` of real time, whatever the test clock says. */
+const realDelay = (ms: number) =>
+  Effect.promise(
+    () =>
+      new Promise<void>((wake) => {
+        // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
+        NodeTimers.setTimeout(wake, ms).unref();
+      }),
+  );
+
+/** The fiber's exit if it ends within `ms` of real time, or none if it is still running. */
+export const exitWithin = <A, E>(fiber: Fiber.Fiber<A, E>, ms: number) =>
+  Fiber.await(fiber).pipe(
+    Effect.asSome,
+    Effect.raceFirst(realDelay(ms).pipe(Effect.as(Option.none<Exit.Exit<A, E>>()))),
+  );
+
+/** Whether `promise` settles within `ms` of real time. */
+export const settlesWithin = (promise: Promise<unknown>, ms: number) =>
+  Effect.promise(() =>
+    promise.then(
+      () => true,
+      () => true,
+    ),
+  ).pipe(Effect.raceFirst(realDelay(ms).pipe(Effect.as(false))));
 
 /** Everything a tap recorded, as text, to search for what must not appear in clear. */
 export const concatenated = (chunks: ReadonlyArray<Buffer>) =>
