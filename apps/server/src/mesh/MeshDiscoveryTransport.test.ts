@@ -431,8 +431,21 @@ class FakeHost {
    * stops resolving. `stale` keeps the membership, as macOS does for an address that changed.
    */
   vanish(type: "udp4" | "udp6", group: string, address: string, stale = false) {
+    if (!stale) this.joined.delete(this.memberKey(type, group, address));
     this.unresolvable.add(address);
-    if (!stale) this.joined.delete(`${type} ${group} ${address}`);
+  }
+  /** The interfaces as the transport last read them, for the kernel's per-interface keys. */
+  readInterfaces: (() => Interfaces) | undefined;
+  /**
+   * The kernel keys a membership by (group, interface): an IPv4 address of a second subnet on the
+   * same interface names the same membership, and an IPv6 scoped address names its zone.
+   */
+  memberKey(type: "udp4" | "udp6", group: string, address: string) {
+    if (type === "udp6") return `${type} ${group} ${address}`;
+    for (const [name, entries = []] of Object.entries(this.readInterfaces?.() ?? {})) {
+      if (entries.some((entry) => entry.address === address)) return `${type} ${group} ${name}`;
+    }
+    return `${type} ${group} ${address}`;
   }
   /**
    * A leave by an address that no longer resolves. Linux IPv6 reads the zone as scope zero and
@@ -512,7 +525,7 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
     if (this.host.unresolvable.has(address)) throw fakeSocketError("EADDRNOTAVAIL");
     const failure = this.host.joinFailures.get(address)?.shift();
     if (failure !== undefined) throw fakeSocketError(failure);
-    const key = `${this.options.type} ${group} ${address}`;
+    const key = this.host.memberKey(this.options.type === "udp6" ? "udp6" : "udp4", group, address);
     if (this.host.joined.has(key)) throw fakeSocketError("EADDRINUSE");
     this.host.joined.add(key);
   }
@@ -520,7 +533,7 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
     this.host.log.push(`${this.role} leave ${group} ${address}`);
     const type = this.options.type === "udp6" ? "udp6" : "udp4";
     if (this.host.unresolvable.has(address)) return this.host.leaveUnresolvable(type, group);
-    if (!this.host.joined.delete(`${type} ${group} ${address}`)) {
+    if (!this.host.joined.delete(this.host.memberKey(type, group, address))) {
       throw fakeSocketError("EADDRNOTAVAIL");
     }
   }
@@ -564,8 +577,9 @@ const fakeNetwork = (
     readonly receiveBuffer?: number;
     readonly readBridges?: (names: ReadonlyArray<string>) => Effect.Effect<LinuxBridges>;
   } = {},
-) =>
-  udpLayer({
+) => {
+  host.readInterfaces = interfaces;
+  return udpLayer({
     port: 41763,
     pollInterval: "10 seconds",
     networkInterfaces: interfaces,
@@ -577,6 +591,7 @@ const fakeNetwork = (
       return socket;
     },
   }).pipe(Layer.provide(Layer.succeed(HostProcess.Platform, host.platform)));
+};
 
 const noHandlers = { onDatagram: () => Effect.void, onNetworkChange: Effect.void };
 
@@ -1105,7 +1120,7 @@ describe("IPv6 discovery transport", () => {
               host.vanish("udp4", "239.255.84.51", "192.168.2.5");
               current = { en0 };
               yield* TestClock.adjust("10 seconds");
-              expect([...host.joined]).toEqual(["udp4 239.255.84.51 192.168.1.10"]);
+              expect([...host.joined]).toEqual(["udp4 239.255.84.51 en0"]);
             }),
         );
       }),
@@ -1176,6 +1191,36 @@ describe("IPv6 discovery transport", () => {
           }),
       );
     }),
+  );
+
+  it.effect(
+    "keeps a subnet's membership when a sibling subnet of its interface fails to open",
+    () =>
+      Effect.gen(function* () {
+        const host = new FakeHost("linux");
+        host.failSenderBind("10.0.0.5", "EPERM");
+        const reached: Array<string> = [];
+        yield* withSession(
+          fakeNetwork(host, () => ({
+            en0: [
+              entryOf("192.168.1.10", "IPv4", "255.255.255.0"),
+              entryOf("10.0.0.5", "IPv4", "255.255.255.0"),
+            ],
+          })),
+          noHandlers,
+          (session) =>
+            Effect.gen(function* () {
+              // The second subnet's join was refused as already held, and its sender then failed.
+              expect([...host.joined]).toEqual(["udp4 239.255.84.51 en0"]);
+              yield* session.broadcast((via) => {
+                reached.push(via.address);
+                return new Uint8Array([1]);
+              });
+            }),
+        );
+        expect(reached).toEqual(["192.168.1.10"]);
+        expect(host.log.filter((line) => line.startsWith("v4 receiver leave"))).toEqual([]);
+      }),
   );
 
   it.effect("counts a join the interface already holds as joined", () =>

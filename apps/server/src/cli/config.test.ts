@@ -35,6 +35,7 @@ import {
 import { deriveServerPaths } from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
+import { Ipv6FlagsPath } from "../startupAccess.ts";
 import { resolveServerConfig } from "./config.ts";
 
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
@@ -1030,6 +1031,49 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       }),
   );
 
+  it.effect("binds :: only for a stable unique-local address, by the kernel's address flags", () =>
+    Effect.gen(function* () {
+      const { join } = yield* Path.Path;
+      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-service-flags");
+      const ula = {
+        address: "fd00:1::10",
+        netmask: "ffff:ffff:ffff:ffff::",
+        family: "IPv6" as const,
+        mac: "aa:bb:cc:dd:ee:ff",
+        internal: false,
+        cidr: "fd00:1::10/64",
+        scopeid: 0,
+      };
+      const flagsFile = NodePath.join(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-flags-")),
+        "if_inet6",
+      );
+      const hostWithFlags = (flags: string) =>
+        Effect.sync(() =>
+          NodeFS.writeFileSync(flagsFile, `fd000001000000000000000000000010 02 40 00 ${flags} en0`),
+        ).pipe(
+          Effect.andThen(
+            resolveServerConfig(minimalWebFlags(baseDir), Option.none()).pipe(
+              Effect.map(({ host }) => host),
+              Effect.provide(
+                Layer.mergeAll(
+                  ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_LAN: "true" } })),
+                  NetService.layer,
+                ),
+              ),
+              Effect.provideService(HostProcess.Platform, "linux"),
+              Effect.provideService(HostProcess.NetworkInterfaces, () => ({ en0: [ula] })),
+              Effect.provideService(Ipv6FlagsPath, flagsFile),
+            ),
+          ),
+        );
+      expect(yield* hostWithFlags("00")).toBe("::");
+      // Temporary and deprecated addresses are not stable.
+      expect(yield* hostWithFlags("01")).toBe("0.0.0.0");
+      expect(yield* hostWithFlags("20")).toBe("0.0.0.0");
+    }),
+  );
+
   it.effect("listens on private networks per T3CODE_LAN, else under the service launcher", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
@@ -1047,7 +1091,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
               NetService.layer,
             ),
           ),
-          Effect.provideService(HostProcess.NetworkInterfaces, {
+          Effect.provideService(HostProcess.NetworkInterfaces, () => ({
             en0: [
               {
                 address: "192.168.1.10",
@@ -1071,7 +1115,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
                   ]
                 : []),
             ],
-          }),
+          })),
           Effect.provideService(HostProcess.Environment, {
             [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
               protocol: SERVICE_LAUNCHER_PROTOCOL,

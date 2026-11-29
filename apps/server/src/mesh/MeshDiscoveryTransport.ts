@@ -23,11 +23,11 @@ import * as NodeOS from "node:os";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { isUniqueLocalIpv6 } from "@t3tools/shared/hostClassification";
-import { readLinuxBridges } from "../environment/DirectEndpoints.ts";
 import {
   isPrivateNetworkAddress,
   type LinuxBridges,
   NO_LINUX_BRIDGES,
+  readLinuxBridges,
   realInterfaceGroups,
 } from "../startupAccess.ts";
 
@@ -221,6 +221,8 @@ type Family = "udp4" | "udp6";
 
 interface Target {
   readonly key: string;
+  /** The interface: a group membership is held per interface, whichever of its subnets joined. */
+  readonly name: string;
   readonly family: Family;
   readonly via: MeshInterface;
 }
@@ -257,6 +259,7 @@ const targetsOf = (entries: ReadonlyArray<InterfaceAddress>) => {
       const held = subnet.slice(1).map((entry) => entry.address);
       targets.push({
         key: `${name}/${primary4.address}/${primary4.netmask}/${held.toSorted().join()}`,
+        name,
         family: "udp4",
         via: { address: primary4.address, netmask: primary4.netmask, held },
       });
@@ -268,6 +271,7 @@ const targetsOf = (entries: ReadonlyArray<InterfaceAddress>) => {
         .map((entry) => entry.address);
       targets.push({
         key: `${name}/${sender.address}/${held.toSorted().join()}`,
+        name,
         family: "udp6",
         via: {
           address: sender.address,
@@ -449,44 +453,48 @@ export const layerUdp = (options: UdpOptions = {}) =>
         // when the interfaces change and not on every poll. A tentative IPv6 address is the
         // exception: it settles without any interface change, so it is retried at each poll.
         const attempted = yield* Ref.make("");
-        // The memberships believed held, by family and scoped address. A leave by an address that
-        // no longer resolves can take another interface's membership (the kernel falls back to
-        // scope zero for IPv6 on Linux and to a null interface for IPv4 on macOS), so after any
-        // leave every membership still wanted is rebuilt from this ledger.
+        // Memberships by family and interface: the kernel keys a group by (group, interface), so a
+        // sibling subnet's join answers EADDRINUSE and a leave by either address drops both.
+        // A leave happens only when no retained target of the interface needs it, and every
+        // membership still wanted is rebuilt after any leave.
         const ledger = new Map<string, { readonly family: Family; readonly address: string }>();
-        const joinKey = (family: Family, address: string) => `${family} ${address}`;
+        const joinKey = (target: Pick<Target, "family" | "name">) =>
+          `${target.family} ${target.name}`;
         /** Joins unless the interface already holds the membership; undefined on success. */
-        const tryJoin = (family: Family, address: string) => {
+        const tryJoin = (target: Target) => {
+          if (ledger.has(joinKey(target))) return undefined;
+          const address = scoped(target.via);
           try {
-            receivers[family]?.addMembership(groups[family], address);
+            receivers[target.family]?.addMembership(groups[target.family], address);
           } catch (cause) {
             if (errorCode(cause) !== "EADDRINUSE") return cause;
           }
-          ledger.set(joinKey(family, address), { family, address });
+          ledger.set(joinKey(target), { family: target.family, address });
           return undefined;
         };
-        /** Leaves one membership; an address that resolves leaves only its own. */
-        const leave = (family: Family, address: string) => {
-          ledger.delete(joinKey(family, address));
+        const drop = (family: Family, address: string) => {
           try {
             receivers[family]?.dropMembership(groups[family], address);
           } catch {
             // Not held, or gone with its interface.
           }
         };
+        /** Leaves `target`'s membership unless a retained target of its interface needs it. */
+        const leave = (target: Target, retained: ReadonlyArray<Target>) => {
+          if (retained.some((kept) => joinKey(kept) === joinKey(target))) return;
+          const held = ledger.get(joinKey(target));
+          ledger.delete(joinKey(target));
+          drop(target.family, held?.address ?? scoped(target.via));
+        };
         /** Leaves every membership of `family`, then rejoins those of `retained`. */
         const rebuild = (family: Family, retained: ReadonlyArray<Target>) => {
           for (const [key, held] of ledger) {
             if (held.family !== family) continue;
             ledger.delete(key);
-            try {
-              receivers[family]?.dropMembership(groups[family], held.address);
-            } catch {
-              // Not held, or gone with its interface.
-            }
+            drop(family, held.address);
           }
           return retained.flatMap((target) => {
-            const cause = tryJoin(family, scoped(target.via));
+            const cause = tryJoin(target);
             return cause === undefined ? [] : [{ target, cause }];
           });
         };
@@ -502,9 +510,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
           const wanted = targetsOf(all).filter((target) => receivers[target.family] !== undefined);
           // A retained sender whose membership is missing from the ledger is joined again.
           for (const { target } of (yield* Ref.get(senders)).values()) {
-            if (!ledger.has(joinKey(target.family, scoped(target.via)))) {
-              tryJoin(target.family, scoped(target.via));
-            }
+            tryJoin(target);
           }
           const signature = wanted
             .map((target) => target.key)
@@ -534,7 +540,7 @@ export const layerUdp = (options: UdpOptions = {}) =>
           for (const key of reported) if (!wantedKeys.has(key)) reported.delete(key);
           let tentative = false;
           for (const target of wanted.filter((candidate) => !current.has(candidate.key))) {
-            const joinCause = tryJoin(target.family, scoped(target.via));
+            const joinCause = tryJoin(target);
             const sender = yield* openSender(target.family, target.via).pipe(Effect.result);
             if (joinCause !== undefined || Result.isFailure(sender)) {
               if (!reported.has(target.key)) {
@@ -550,9 +556,13 @@ export const layerUdp = (options: UdpOptions = {}) =>
                 tentative = true;
               }
               if (Result.isSuccess(sender)) yield* closeQuietly(sender.success);
-              // Only this target's own membership is undone: its address resolved, so the leave
-              // cannot take another interface's, and the others are left as they are.
-              if (joinCause === undefined) leave(target.family, scoped(target.via));
+              // Undo this target's join unless another subnet of its interface still needs it.
+              if (joinCause === undefined) {
+                leave(
+                  target,
+                  [...next.values()].map((kept) => kept.target),
+                );
+              }
               continue;
             }
             next.set(target.key, { socket: sender.success, target });
