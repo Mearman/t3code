@@ -263,9 +263,10 @@ streams when a path degrades, is [#66](https://github.com/Mearman/t3code/issues/
 ## Relay
 
 When none of a pinned machine's addresses opens a channel, this machine asks another machine it
-pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/mesh/MeshRelay.ts)
-and [`MeshRelayRoute.ts`](../../apps/server/src/mesh/MeshRelayRoute.ts); the route kind and limits
-are in [`relay.ts`](../../packages/shared/src/mesh/relay.ts).
+pinned (the relay) to carry one. Code: [`MeshRelay.ts`](../../apps/server/src/mesh/MeshRelay.ts),
+[`MeshRelayRoute.ts`](../../apps/server/src/mesh/MeshRelayRoute.ts) and
+[`MeshStanding.ts`](../../apps/server/src/mesh/MeshStanding.ts); the route kind and limits are in
+[`relay.ts`](../../packages/shared/src/mesh/relay.ts).
 
 - **Two channels, one end to end.** The caller A opens its own channel to the relay B and, inside
   it, sends an upgrade to `/.well-known/t3/mesh-relay` naming the target C's fingerprint, with A's
@@ -276,23 +277,32 @@ are in [`relay.ts`](../../packages/shared/src/mesh/relay.ts).
   or the requests, a changed byte fails C's or A's authentication and ends the channel, and B
   cannot finish the handshake as C because it holds no static key C's identity certified.
 - **No open proxy.** B never dials an address or host from the request. The only target it goes
-  to is an identity it pinned on a link of its own, reached through that link's channel, and it
-  asks only for a linked machine's own session (not a browser, guest or tool). An identity B has
-  only heard is refused before anything is sent to it. Nothing from A is read before C has
-  answered B's upgrade.
+  to is an identity it pinned on a link of its own, reached through that link's channel, direct
+  or kept, never through another relay. It answers the relay route only inside a mesh channel it
+  serves, and only for a linked machine's own session (not a browser, guest or tool). An identity
+  B has only heard is refused before anything is sent to it, and nothing from A is read before C
+  has answered B's upgrade.
 - **Loops and depth.** A relayed channel passes through one relay. The hop count travels with the
   request and B refuses one that has already passed a relay; a machine also refuses to relay from
   inside a channel that was itself relayed, so relays cannot be chained however the header is
   set. A dialler never uses a machine as a relay while that machine's own channel is opening.
   Paths through two relays, which [#67](https://github.com/Mearman/t3code/issues/67) allows,
   need a source route and are not built.
+- **Deadline.** A relay has a fixed time to hand over its stream; past it the attempt fails,
+  leaves the channel cache and the next pinned machine is tried, so one that stalls holds nothing.
 - **Limits.** B caps relayed channels in total and per source session, and meters each source's
   bytes both ways with an allowance that refills slowly and that reopening a channel does not
-  reset. A target counts the relayed channel against the same source.
-- **Control.** Relaying is off until the owner turns on relayed connections
-  (`meshRelayEnabled`). Being reached through a relay needs no setting, except on a
-  private-network-only listener: a relayed caller may be on no private network, so such a machine
-  takes relayed channels only with the same setting on.
+  reset. On its onward request B names its caller by an opaque value derived from the caller's
+  session there; the target counts each caller behind B as its own source, and all of B's callers
+  together within a share per relay, so one caller cannot take the target's slots from the rest.
+- **Control.** Relaying is off until the owner turns on relayed connections (`meshRelayEnabled`),
+  and a machine says in its descriptor (`meshRelay`) whether it relays now. Turning it off ends
+  the channels it carries and the kept channels it took; so does the caller's unlink, for the
+  channels carried for that caller. Being reached through a relay needs no setting, except on a
+  private-network-only listener: such a machine takes relayed and kept channels only with the
+  same setting on, and only over its private network, since their streams report the connection
+  they came on (the relay's, or the kept channel's) and the listener's gate applies to them as to
+  any other.
 - **What a relay can still do.** Refuse, drop or delay the channels it carries, so denial of
   service through it is always possible; see who talks to whom, when and how much (sizes and
   timing); and spend the caller's and target's limits. It sees the caller's and target's
@@ -301,25 +311,27 @@ are in [`relay.ts`](../../packages/shared/src/mesh/relay.ts).
   the router of [#66](https://github.com/Mearman/t3code/issues/66) can rank it beside direct
   addresses, with a cost of its own so a direct route wins a near tie. Until then a relay is tried
   only after every direct address failed, each pinned machine in turn.
-- **Kept channels.** A machine B cannot dial (behind NAT, or on a network B is not on) keeps
-  one outbound channel to each machine it pinned, up to a few, so they can reach it. Once the
+- **Kept channels.** A machine B cannot dial (behind NAT, or on a network B is not on) keeps one
+  outbound channel to each machine it pinned that says it relays, up to a few, so they can reach
+  it; links that do not relay are never offered one and never count towards that cap. Once the
   handshake is done it opens a `control` stream whose head is an initiator hello: its
-  environment, signed by its identity key over the channel's handshake hash, so the hello
-  cannot be replayed into another channel. B takes the channel only while relayed connections
-  are on there and only when the hello verifies against an identity B itself pinned; it answers
-  one byte and END, or refuses with RESET, and the keeper waits a long while before asking a
-  machine that refused. B then uses the kept channel as its route to that machine, opening
-  streams in it (responder-opened streams take the even stream ids, as the frame layer already
-  splits them), so its own link traffic and the relays it carries reach the machine with every
-  check above unchanged: the streams arrive at the machine's own routes, from no address, and
-  need B's link token there. A channel the machine opened for any other reason refuses streams
-  from the far end. Kept channels close like any other (idle, lifetime, linking off); the
-  keeper opens another after a backoff that doubles on each failure, and it sends nothing to
-  keep one open. A private-network-only machine keeps none unless its owner turns relayed
-  connections on.
-- **Wire format.** Nothing new is framed: the hello rides the existing `control` stream kind, and
-  streams in both directions use the parity rule the frame layer has always had (the
-  initiator's ids are odd, the responder's even).
+  environment, signed by its identity key over the channel's handshake hash, so the hello cannot
+  be replayed into another channel. B takes the channel only while relayed connections are on
+  there and only when the hello verifies against an identity B itself pinned; then the channel
+  moves to B's authenticated pool, as one that showed a credential would, so machines behind one
+  address do not fill that address's anonymous share, and B answers one taken byte and END, or
+  refuses with RESET, which the keeper remembers for a long while. B then uses the kept channel
+  as its route to that machine, opening streams in it, so its own link traffic and the relays it
+  carries reach the machine with every check above unchanged: the streams arrive at the machine's
+  own routes and need B's link token there. A channel the machine opened for any other reason
+  refuses streams from the far end. Kept channels close like any other (idle, linking off); the
+  keeper opens another as soon as one closes, after a backoff that doubles on each failure, and it
+  sends nothing to keep one open.
+- **Wire format.** Nothing new is framed: the hello rides the existing `control` stream kind from
+  the opener, and streams in both directions use the parity rule the frame layer has always had
+  (the opener's ids are odd, the answering side's even). The answering side's own `control`
+  streams carry its notices (`drain`, `ticket ...`) and the opener refuses them once read, so they
+  never meet the hello, which only the opener sends.
 
 ## Migration from tunnel links
 
