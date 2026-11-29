@@ -71,7 +71,10 @@ export interface MeshInitiatorOptions {
    * For a channel kept for the responder to open streams in: each HTTP stream it opens, which is
    * refused when this returns nothing. Absent, every stream the responder opens is refused.
    */
-  readonly accept?: (streamId: number, channel: MeshChannel) => MeshChannelStreamHandlers | undefined;
+  readonly accept?: (
+    streamId: number,
+    channel: MeshChannel,
+  ) => MeshChannelStreamHandlers | undefined;
   /**
    * A statement naming this side, sent once the channel is open as the head of a `control` stream,
    * bound to the channel by its handshake hash. `answered` hears whether the responder took it:

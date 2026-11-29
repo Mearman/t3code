@@ -40,11 +40,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
-import {
-  type MeshStreamAddresses,
-  MeshStreamReset,
-  MeshStreamSocket,
-} from "./MeshStreamSocket.ts";
+import { type MeshStreamAddresses, MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
 
@@ -63,11 +59,9 @@ export interface MeshRouteEntry {
 }
 
 /**
- * Opens a channel to the identity of `fingerprint` other than at its own addresses, as through a
- * relay; `heard` is its announcement, if any. The channel keeps alive on `clock.every`, bounds its
- * handshake on `clock.after`, and a route that stops answering is reported through
- * `clock.onMissed`, its `url` the route's key.
- * Fails with `MeshChannelError`.
+ * Opens a channel to `fingerprint` other than at its own addresses, as through a relay; `heard` is
+ * its announcement, if any. It keeps alive on `clock.every`, bounds its handshake on `clock.after`
+ * and reports a silent route to `clock.onMissed`. Fails with `MeshChannelError`.
  */
 export type MeshRelayDialer = (
   fingerprint: string,
