@@ -79,6 +79,8 @@ const fakeAppImage = (mount: keyof typeof MOUNT = "ready", app = REPORTER) => {
 // signal and the launcher's forwarded one can both arrive; a re-run trap would read stdin's EOF.
 const SLOW_SERVER = [
   "#!/bin/sh",
+  // Traps late, so a test that signals without first awaiting `ready` fails reliably.
+  "sleep 0.1",
   'trap \'trap "" TERM HUP; echo stopping >&3; read go; echo "stopped $go" >&3; exit 7\' TERM HUP',
   "echo ready",
   "while :; do sleep 0.05; done",
@@ -409,8 +411,10 @@ describe("renderCliShim", () => {
           .replace("#!/bin/sh", `#!/usr/bin/env ${shell}`)
           .replace(/^wait "\$cli" \|\| status=\$\?$/m, (wait) => `echo waiting >&3\n${wait}`),
       );
-      await withLauncher(fake, async ({ child, events, closed }) => {
+      await withLauncher(fake, async ({ child, stdout, events, closed }) => {
         await events.until((line) => line === "waiting");
+        // The launcher can reach `wait` before the server has installed its trap.
+        await stdout.until((line) => line === "ready");
         const status = NodeFS.readFileSync(`/proc/${child.pid}/status`, "utf8");
         // INT is signal 2, the second bit of the mask.
         expect(BigInt(`0x${/^SigIgn:\s*(\w+)$/m.exec(status)![1]}`) & 2n).toBe(2n);
