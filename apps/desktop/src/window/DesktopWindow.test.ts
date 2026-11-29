@@ -1549,6 +1549,7 @@ describe("DesktopWindow", () => {
           Effect.andThen(Deferred.succeed(flushCompleted, undefined)),
           Effect.forkChild({ startImmediately: true }),
         );
+        yield* Effect.yieldNow;
         assert.isFalse(yield* Deferred.isDone(flushCompleted));
 
         yield* Deferred.succeed(allowWrite, undefined);
