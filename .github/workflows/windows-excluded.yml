@@ -1,0 +1,54 @@
+# Manual only: runs the files the Windows job in ci.yml leaves out, with no retries, so their
+# current failures are read from a log (issue 92). Not part of the Check gate.
+name: Windows excluded tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  excluded:
+    name: Excluded files
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Enable long paths
+        shell: pwsh
+        run: git config --system core.longpaths true
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/scripts...
+
+      - name: Test shared
+        working-directory: packages/shared
+        run: vp test run --config ../../vite.config.ts --dir . --reporter=verbose --retry=0 src/atomicWrite.test.ts
+
+      - name: Test server
+        if: ${{ !cancelled() }}
+        working-directory: apps/server
+        run: >-
+          vp test run --reporter=verbose --retry=0
+          src/process/externalLauncher.test.ts
+          src/workspace/TaskFolders.test.ts
+          src/workspace/WorkspaceFileSystem.test.ts
+          src/claudeSessions/ClaudeAccounts.test.ts
+          src/claudeSessions/ClaudeBridge.test.ts
+          src/claudeSessions/ClaudeLiveSessions.test.ts
+          src/claudeSessions/ClaudeSessionFiles.test.ts
+          src/claudeSessions/ClaudeSessionProjects.test.ts
