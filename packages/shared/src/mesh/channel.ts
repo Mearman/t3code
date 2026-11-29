@@ -100,7 +100,7 @@ export function createMeshRecordReader() {
 /**
  * Features the responder offers, as bits in its handshake reply's payload. That payload is
  * encrypted and in the handshake hash, so a party in between can neither read nor strip it.
- * An empty payload, as an earlier build sends, offers nothing; unknown bits are ignored.
+ * A reply without the four bytes is refused; unknown bits are ignored.
  */
 export const MESH_FEATURE_KEEPALIVE = 1;
 /** Every feature this build can use: add each new feature's bit here. */
@@ -114,7 +114,12 @@ function encodeFeatures(features: number): Uint8Array {
 }
 
 function decodeFeatures(payload: Uint8Array): number {
-  if (payload.length < FEATURE_BYTES) return 0;
+  if (payload.length < FEATURE_BYTES) {
+    throw new MeshProtocolError({
+      reason: "unexpected_payload",
+      detail: "The handshake reply carries no feature list.",
+    });
+  }
   return new DataView(payload.buffer, payload.byteOffset).getUint32(0) & MESH_SUPPORTED_FEATURES;
 }
 
@@ -218,6 +223,12 @@ export interface MeshChannelStreamHandlers {
   credit(): void;
 }
 
+/**
+ * Streams a peer may open that this side refuses, over the channel's life, before the channel
+ * closes. The responder's notices (a drain, a ticket) are refused once read and are a handful.
+ */
+export const MESH_MAX_REFUSED_STREAMS = 16;
+
 /** What a record or a write was: a keepalive, or anything a stream carried. */
 export type MeshRecordKind = "keepalive" | "traffic";
 
@@ -275,6 +286,7 @@ export function createMeshChannel(options: {
   const handlers = new Map<number, MeshChannelStreamHandlers>();
   let closed = false;
   const keepalives = (options.features & MESH_FEATURE_KEEPALIVE) !== 0;
+  let refused = 0;
   // Only an initiator checks its route, and only when the responder offered keepalives.
   const liveness =
     options.role === "initiator" && keepalives
@@ -318,6 +330,11 @@ export function createMeshChannel(options: {
   };
   const dispatch = (record: Uint8Array): MeshRecordKind => {
     const event = mux.receive(transport.decrypt(record));
+    // Every record that authenticated and is not a keepalive shows the route is alive, however
+    // slow, even one the mux drops, such as late data for a stream this side already reset.
+    if (event === undefined || (event.type !== "ping" && event.type !== "pong")) {
+      liveness?.traffic();
+    }
     if (event === undefined) return "traffic";
     if (event.type === "ping") {
       // Only an initiator pings, and only when the responder offered keepalives.
@@ -340,16 +357,25 @@ export function createMeshChannel(options: {
       liveness.pong(event.data);
       return "keepalive";
     }
-    // Anything else the peer sends shows the route is alive, however slow it is.
-    liveness?.traffic();
     dispatchStream(event);
     return "traffic";
   };
   const dispatchStream = (event: Exclude<MeshMuxEvent, { type: "ping" | "pong" }>) => {
     if (event.type === "open") {
       const accepted = options.accept?.(event.streamId, event.kind, event.head);
-      if (accepted === undefined) mux.reset(event.streamId, "refused");
-      else handlers.set(event.streamId, accepted);
+      if (accepted !== undefined) {
+        handlers.set(event.streamId, accepted);
+        return;
+      }
+      // Each refusal is a reply this side must write, so a peer cannot have it write without end.
+      refused += 1;
+      if (refused > MESH_MAX_REFUSED_STREAMS) {
+        throw new MeshProtocolError({
+          reason: "stream_state",
+          detail: "The peer opened too many streams this side refused.",
+        });
+      }
+      mux.reset(event.streamId, "refused");
       return;
     }
     const stream = handlers.get(event.streamId);

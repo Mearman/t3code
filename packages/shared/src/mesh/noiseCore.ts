@@ -251,6 +251,9 @@ export function createNkResponderCore(
 ) {
   const localStatic = options.staticKey;
   checkLocalPublicKey(localStatic.publicKey);
+  if (localStatic.privateKey.length !== KEY_BYTES) {
+    throw invalidInput("An X25519 private key is 32 bytes.");
+  }
   const e = localKeyPair(options.ephemeralPrivateKey);
   const state = new SymmetricState(options.prologue);
   state.mixHash(localStatic.publicKey);
