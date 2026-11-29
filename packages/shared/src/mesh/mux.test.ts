@@ -5,23 +5,24 @@ import {
   createMeshMux,
   encodeMeshFrame,
   MESH_MAX_DATA_BYTES,
+  MESH_MAX_STREAMS,
   MESH_STREAM_WINDOW_BYTES,
   type MeshMux,
 } from "./mux.ts";
 import { NOISE_MAX_PLAINTEXT_BYTES } from "./noise.ts";
 
 const WINDOW = MESH_STREAM_WINDOW_BYTES;
+// The cap a deployment relies on, stated apart from the constant so a looser one fails.
+const STATED_MAX_STREAMS = 32;
 
-function pair(options: { readonly maxStreams?: number } = {}) {
+function pair() {
   const toResponder: Array<Uint8Array> = [];
   const toInitiator: Array<Uint8Array> = [];
   const initiator = createMeshMux({
-    ...options,
     role: "initiator",
     write: (f) => toResponder.push(f),
   });
   const responder = createMeshMux({
-    ...options,
     role: "responder",
     write: (f) => toInitiator.push(f),
   });
@@ -238,38 +239,38 @@ describe("mesh stream mux", () => {
     ).toBe("flow_control");
   });
 
-  it("limits concurrent streams on each side", () => {
-    const link = pair({ maxStreams: 2 });
-    const first = link.initiator.open("http", head);
-    link.initiator.open("http", head);
+  it("states the stream cap both ends share", () => {
+    expect(MESH_MAX_STREAMS).toBe(STATED_MAX_STREAMS);
+  });
+
+  it("limits concurrent streams on each side to the shared cap", () => {
+    const link = pair();
+    const ids = Array.from({ length: MESH_MAX_STREAMS }, () => link.initiator.open("http", head));
     expect(failureOf(() => link.initiator.open("http", head))).toEqual({
       reason: "stream_limit",
       fatal: false,
     });
+    const [first] = ids;
+    if (first === undefined) throw new Error("no stream");
     link.initiator.reset(first, "cancel");
-    expect(link.initiator.open("http", head)).toBe(5);
+    expect(link.initiator.open("http", head)).toBe(2 * MESH_MAX_STREAMS + 1);
   });
 
-  it("refuses a peer's extra stream and drops its later frames", () => {
-    const flood = pair({ maxStreams: 1 });
-    expect(flood.responder.receive(openFrame(1))).toMatchObject({ type: "open" });
-    expect(flood.responder.receive(openFrame(3))).toBeUndefined();
+  it("refuses a peer's stream past the shared cap and drops its later frames", () => {
+    const flood = pair();
+    for (let index = 0; index < MESH_MAX_STREAMS; index += 1) {
+      expect(flood.responder.receive(openFrame(2 * index + 1))).toMatchObject({ type: "open" });
+    }
+    const extra = 2 * MESH_MAX_STREAMS + 1;
+    expect(flood.responder.receive(openFrame(extra))).toBeUndefined();
     expect(flood.toInitiator).toEqual([
-      encodeMeshFrame({ type: "reset", streamId: 3, code: "refused" }),
+      encodeMeshFrame({ type: "reset", streamId: extra, code: "refused" }),
     ]);
-    expect([flood.responder.receive(frame(2, 3, 1)), flood.responder.receive(frame(3, 3))]).toEqual(
-      [undefined, undefined],
-    );
+    expect([
+      flood.responder.receive(frame(2, extra, 1)),
+      flood.responder.receive(frame(3, extra)),
+    ]).toEqual([undefined, undefined]);
   });
-
-  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
-    "refuses a stream limit of %s",
-    (maxStreams) => {
-      expect(
-        failureOf(() => createMeshMux({ role: "initiator", write: () => undefined, maxStreams })),
-      ).toEqual({ reason: "invalid_input", fatal: false });
-    },
-  );
 
   it("carries a keepalive on stream 0 with its 8-byte payload, and refuses any other shape", () => {
     const link = pair();

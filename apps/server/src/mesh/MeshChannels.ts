@@ -13,11 +13,11 @@ import {
   createMeshChannel,
   createMeshRecordReader,
   MESH_FEATURE_KEEPALIVE,
-  MESH_MAX_STREAMS,
   type MeshChannel,
   type MeshHandshake,
   startMeshInitiator,
 } from "@t3tools/shared/mesh/channel";
+import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/mux";
 import { MESH_KEEPALIVE_INTERVAL_MS } from "@t3tools/shared/mesh/keepalive";
 import {
   decodeMeshIdentityKey,

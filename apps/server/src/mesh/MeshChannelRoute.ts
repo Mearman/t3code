@@ -9,11 +9,10 @@ import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
-  MESH_MAX_STREAMS,
   MESH_SUPPORTED_FEATURES,
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
-import { MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
+import { MESH_MAX_STREAMS, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -381,7 +380,6 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     transport: handshake.transport,
     features: handshake.features,
     role: "responder",
-    maxStreams: MESH_MAX_STREAMS,
     write: (record, kind) => {
       // A pong is a keepalive's answer, never activity: keepalives alone let an idle channel close.
       if (kind === "traffic") lastActivity = now();
