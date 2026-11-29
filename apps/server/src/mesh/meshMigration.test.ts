@@ -16,12 +16,15 @@ import {
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { Tool, Toolkit } from "effect/ai";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -35,12 +38,13 @@ import {
   entryFor,
   type Linking,
   linking as linking_,
+  persistentState,
   tapTo,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
-import { migrateToMesh } from "./meshMigration.ts";
+import { formatMigrations, MESH_MIGRATION_CHECK_TIMEOUT, migrateToMesh } from "./meshMigration.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
@@ -68,6 +72,10 @@ const tunnelLinked = Effect.fn(function* (
   // What the link looks like each time the machine answers a thread read, and whether it refuses.
   const seenDuringCheck = yield* Ref.make<ReadonlyArray<ReadonlyArray<string>>>([]);
   const refuseThreads = yield* Ref.make(false);
+  const refusal = yield* Ref.make("Threads could not be read.");
+  // Runs before each answer, with the count of reads so far; it may hold or cut the read.
+  const beforeAnswer = yield* Ref.make<(reads: number) => Effect.Effect<void>>(() => Effect.void);
+  const entered = yield* Deferred.make<void>();
   const handlers = McpToolAccess.toLayer(threadToolkit, {
     t3_thread_list: McpToolAccess.reads(() =>
       Effect.gen(function* () {
@@ -75,10 +83,12 @@ const tunnelLinked = Effect.fn(function* (
         if (Option.isSome(link)) {
           yield* Ref.update(seenDuringCheck, (seen) => [...seen, link.value.urls]);
         }
+        yield* Deferred.succeed(entered, undefined);
+        yield* (yield* Ref.get(beforeAnswer))((yield* Ref.get(seenDuringCheck)).length);
         if (yield* Ref.get(refuseThreads)) {
           return yield* new OrchestratorMcpFailure({
             code: "orchestration_error",
-            message: "Threads could not be read.",
+            message: yield* Ref.get(refusal),
           });
         }
         return { projectId: null, currentThreadId: null, threads: [], nextCursor: null, total: 0 };
@@ -112,7 +122,19 @@ const tunnelLinked = Effect.fn(function* (
   // Discovery hears it at its own address, which the channel then rides.
   const tap = yield* tapTo(machine.url);
   const entry = yield* entryFor(descriptor, options.heardAs ?? identity, tap.url);
-  return { machine, identity, tunnel, tunnelUrl, tap, entry, seenDuringCheck, refuseThreads };
+  return {
+    machine,
+    identity,
+    tunnel,
+    tunnelUrl,
+    tap,
+    entry,
+    seenDuringCheck,
+    refuseThreads,
+    refusal,
+    beforeAnswer,
+    entered,
+  };
 });
 
 const migrate = (
@@ -128,6 +150,15 @@ const migrate = (
       mcp: Context.get(a.context, PeerMcpClient.PeerMcpClient),
     });
   }).pipe(Effect.provide(a.context));
+
+const PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
+
+const threadRead = {
+  tool: "t3_thread_list",
+  arguments: { allProjects: true, limit: 1 },
+  limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+  success: OrchestratorMcpThreadListResult,
+} as const;
 
 const one = (descriptor: ExecutionEnvironmentDescriptor, dryRun = false) =>
   ({ scope: { _tag: "one", environmentId: descriptor.environmentId }, dryRun }) as const;
@@ -289,8 +320,10 @@ it.effect("keeps the tunnel link whole when the move fails halfway through its w
         CREATE TRIGGER crash_on_identity BEFORE INSERT ON fork_peer_link_mesh_identity
         BEGIN SELECT RAISE(ABORT, 'crash'); END
       `;
-      const failed = yield* migrate(a, [b.entry], one(box)).pipe(Effect.flip);
-      expect(failed).toMatchObject({ _tag: "PeerLinkError", reason: "storage" });
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(results).toEqual([
+        expect.objectContaining({ outcome: "write_failed", droppedUrls: [] }),
+      ]);
       expect(yield* snapshot(a, box)).toEqual(before);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -356,6 +389,213 @@ it.effect("moves only the machine named, and every linked one with --all", () =>
         yield* a.links.get(tower.environmentId).pipe(Effect.provide(a.context)),
       );
       expect(towerLink.urls).toEqual([meshOriginFor(fingerprintOf(t.identity))]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const sqlOf = (a: Linking) => Context.get(a.context, SqlClient.SqlClient);
+const urlsOf = (a: Linking, descriptor: ExecutionEnvironmentDescriptor) =>
+  a.links.get(descriptor.environmentId).pipe(
+    Effect.map((link) => Option.getOrThrow(link).urls),
+    Effect.provide(a.context),
+  );
+
+it.effect("with --all, one machine's failed write is its own outcome and the rest still move", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      const t = yield* tunnelLinked(a, tower);
+      const towerBefore = yield* snapshot(a, tower);
+      yield* sqlOf(a)`
+        CREATE TRIGGER crash_tower BEFORE UPDATE OF urls_json ON peer_environment_links
+        WHEN NEW.environment_id = 'environment-tower'
+        BEGIN SELECT RAISE(ABORT, 'crash'); END
+      `;
+      const { results } = yield* migrate(a, [b.entry, t.entry], {
+        scope: { _tag: "all" },
+        dryRun: false,
+      });
+      expect(
+        Object.fromEntries(results.map((result) => [result.environmentId, result.outcome])),
+      ).toEqual({ [box.environmentId]: "migrated", [tower.environmentId]: "write_failed" });
+      expect(yield* urlsOf(a, box)).toEqual([meshOriginFor(fingerprintOf(b.identity))]);
+      expect(yield* snapshot(a, tower)).toEqual(towerBefore);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { name: "a second later", later: true },
+  { name: "within the same instant", later: false },
+])("refuses to move a link that was linked again after its check: $name", ({ later }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      const key = Base64Url.encode(b.identity.publicKey);
+      yield* a.channels.setRoutes(() => [b.entry]);
+      yield* a.channels.open(fingerprintOf(b.identity), "Box");
+      const resolved = yield* a.links
+        .resolveAtMesh(box.environmentId, key)
+        .pipe(Effect.provide(a.context));
+      if (later) yield* TestClock.adjust("1 second");
+      yield* linkTo(a.links, { ...b.machine, url: b.tunnelUrl }).pipe(Effect.provide(a.context));
+      const relinked = yield* snapshot(a, box);
+      expect(relinked.token).not.toBe(resolved.token);
+      const refused = yield* a.links
+        .adoptMeshRoute(resolved)
+        .pipe(Effect.provide(a.context), Effect.flip);
+      expect(refused).toMatchObject({ reason: "unknown_link" });
+      expect(yield* snapshot(a, box)).toEqual(relinked);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("never moves a link onto a key other than the one it already keeps", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      yield* migrate(a, [b.entry], one(box));
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET urls_json = ${JSON.stringify([b.tunnelUrl])}
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const resolved = yield* a.links
+        .resolveAtMesh(box.environmentId, Base64Url.encode(b.identity.publicKey))
+        .pipe(Effect.provide(a.context));
+      const other = Base64Url.encode(generateMeshIdentityKeyPair().publicKey);
+      const refused = yield* a.links
+        .adoptMeshRoute({ ...resolved, identityKey: other })
+        .pipe(Effect.provide(a.context), Effect.flip);
+      expect(refused).toMatchObject({ reason: "unknown_link" });
+      expect(yield* urlsOf(a, box)).toEqual([b.tunnelUrl]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a moved link still reaches its machine after a restart with nothing heard", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const state = yield* persistentState;
+      const a = yield* linking_(laptop, state);
+      const b = yield* tunnelLinked(a, box);
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(results.map((result) => result.outcome)).toEqual(["migrated"]);
+      const restarted = yield* linking_(laptop, state);
+      yield* restarted.channels.setRoutes(() => []);
+      const listed = yield* Context.get(restarted.context, PeerMcpClient.PeerMcpClient)
+        .call({ environmentId: box.environmentId, ...threadRead })
+        .pipe(Effect.provide(restarted.context));
+      expect(listed.total).toBe(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a link that names its mesh origin beside a tunnel still has the tunnel dropped", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      yield* migrate(a, [b.entry], one(box));
+      const meshOrigin = meshOriginFor(fingerprintOf(b.identity));
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET urls_json = ${JSON.stringify([b.tunnelUrl, meshOrigin])}
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(results.map((result) => result.outcome)).toEqual(["migrated"]);
+      expect(yield* urlsOf(a, box)).toEqual([meshOrigin]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("compares the key a link keeps, asking the tunnel for no new proof", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      yield* migrate(a, [b.entry], one(box));
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET urls_json = ${JSON.stringify([b.tunnelUrl])}
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const other = yield* entryFor(box, generateMeshIdentityKeyPair(), b.tap.url);
+      const mismatch = yield* migrate(a, [other], one(box));
+      expect(mismatch.results.map((result) => result.outcome)).toEqual(["identity_mismatch"]);
+      const tunnelBefore = b.tunnel.sent.length;
+      const again = yield* migrate(a, [b.entry], one(box));
+      expect(again.results.map((result) => result.outcome)).toEqual(["migrated"]);
+      expect(concatenated(b.tunnel.sent.slice(tunnelBefore))).not.toContain(PROOF_ROUTE);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("asks the tunnel once for a signed proof before pinning a key on first use", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      const tunnelBefore = b.tunnel.sent.length;
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(results.map((result) => result.outcome)).toEqual(["migrated"]);
+      const overTunnel = concatenated(b.tunnel.sent.slice(tunnelBefore));
+      expect(overTunnel.split(PROOF_ROUTE).length - 1).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("prints a refusal from the machine without anything a terminal acts on", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      yield* Ref.set(b.refuseThreads, true);
+      yield* Ref.set(b.refusal, "bad \u001b]0;owned\u0007 \u001b[2J text");
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(results.map((result) => result.outcome)).toEqual(["verification_failed"]);
+      const unsafe = /[\u0000-\u001f\u007f-\u009f]/u;
+      expect(results[0]?.message).not.toMatch(unsafe);
+      expect(formatMigrations(results)).not.toMatch(unsafe);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("gives up on a thread read that never answers, keeping the tunnel link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      const before = yield* snapshot(a, box);
+      yield* Ref.set(b.beforeAnswer, () => Effect.never);
+      const running = yield* migrate(a, [b.entry], one(box)).pipe(Effect.forkScoped);
+      yield* Deferred.await(b.entered);
+      yield* TestClock.adjust(MESH_MIGRATION_CHECK_TIMEOUT);
+      const { results } = yield* Fiber.join(running);
+      expect(results).toEqual([expect.objectContaining({ outcome: "verification_failed" })]);
+      expect(results[0]?.message).toContain("in time");
+      expect(yield* snapshot(a, box)).toEqual(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("tries the thread read once more when the channel under it ends", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      // The first read loses its channel, as one drained at its lifetime does.
+      yield* Ref.set(b.beforeAnswer, (reads) =>
+        reads === 1
+          ? Effect.sync(() => b.tap.sockets.forEach((socket) => socket.destroy())).pipe(
+              Effect.andThen(Effect.never),
+            )
+          : Effect.void,
+      );
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(results.map((result) => result.outcome)).toEqual(["migrated"]);
+      expect((yield* Ref.get(b.seenDuringCheck)).length).toBe(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
