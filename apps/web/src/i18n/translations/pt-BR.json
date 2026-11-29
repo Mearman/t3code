@@ -1,4 +1,5 @@
 {
+  "c70e460142bc2acf": "O servidor T3 ao qual este app está conectado não respondeu a tempo. Reinicie esse servidor (o serviço em segundo plano ou `t3 serve`) e tente novamente.",
   "b5f0ee99764fefa8": "O servidor local não ficou pronto a tempo. Tente novamente ou reinicie o app se isso continuar acontecendo.",
   "6c6e16b9488f8b91": "Role para ler tudo.",
   "035aab5e99159bd8": "{count, plural, one {… {hidden} caractere do meio não é exibido.} other {… {hidden} caracteres do meio não são exibidos.}} O texto termina com:",

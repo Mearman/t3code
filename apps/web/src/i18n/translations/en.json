@@ -1,4 +1,5 @@
 {
+  "c70e460142bc2acf": "The T3 server this app is attached to did not answer in time. Restart that server (the background service or `t3 serve`), then try again.",
   "b5f0ee99764fefa8": "The local server did not become ready in time. Try again, or restart the app if this keeps happening.",
   "6c6e16b9488f8b91": "Scroll to read all of it.",
   "035aab5e99159bd8": "{count, plural, one {… {hidden} character in the middle is not shown.} other {… {hidden} characters in the middle are not shown.}} The text ends with:",
