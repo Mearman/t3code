@@ -52,7 +52,10 @@ describe("makeAdmissionRate", () => {
 describe("a full table of sources", () => {
   const drainedTable = () => {
     let t = 0;
-    const rate = makeAdmissionRate({ admissionBurst: 1, admissionRefill: Duration.seconds(2) }, () => t);
+    const rate = makeAdmissionRate(
+      { admissionBurst: 1, admissionRefill: Duration.seconds(2) },
+      () => t,
+    );
     const sources = Array.from(
       { length: MAX_RATED_SOURCES },
       (_, index) => `10.${index >> 16}.${(index >> 8) & 255}.${index & 255}`,

@@ -164,6 +164,11 @@ describe("admitsMeshOrigin", () => {
     { name: "null", origin: "null", at: fromLan(LAN) },
     { name: "an empty host", origin: "http://", at: fromLan("") },
     { name: "a file page", origin: "file://", at: fromLan(LAN) },
+    {
+      name: "a file origin naming a loopback host",
+      origin: "file://127.0.0.1",
+      at: fromLoopback("127.0.0.1"),
+    },
     { name: "a non-http scheme", origin: `ftp://${LAN}`, at: fromLan(LAN) },
     { name: "an unparseable origin", origin: "not an origin", at: fromLan(LAN) },
     // Rebinding: the attacker's name matches Host and arrives here, but is not a name this machine knows.

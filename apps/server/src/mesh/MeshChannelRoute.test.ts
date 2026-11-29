@@ -468,8 +468,11 @@ const ticketOf = (raw: RawChannel) =>
 both("a ticket admits the next channel past a full anonymous pool, once", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
+      // The two anonymous channels below spend the source's whole admission rate; a ticket is not rated.
       const b = yield* machine({
-        limits: { anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1 } },
+        limits: {
+          anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1, admissionBurst: 2 },
+        },
       });
       const bearer = yield* linkBearer(b);
       const trusted = yield* open(b);
