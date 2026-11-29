@@ -140,6 +140,8 @@ export interface MeshMux {
   consume(streamId: number, bytes: number): void;
   /** Bytes `send` may still write to the stream; 0 once it is closed or ended locally. */
   credit(streamId: number): number;
+  /** Whether the stream still holds its slot: false once both sides have ended it, or it was reset. */
+  isOpen(streamId: number): boolean;
   receive(frame: Uint8Array): MeshMuxEvent | undefined;
   /** Sends a keepalive carrying `data`, which the peer echoes in a pong. */
   ping(data: Uint8Array): void;
@@ -274,6 +276,7 @@ export function createMeshMux(options: {
       stream.receiveCredit += increment;
       send({ type: "window", streamId, increment });
     },
+    isOpen: (streamId) => streams.has(streamId),
     credit(streamId) {
       const stream = streams.get(streamId);
       return stream === undefined || stream.localEnded ? 0 : stream.sendCredit;

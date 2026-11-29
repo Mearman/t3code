@@ -58,7 +58,7 @@ export interface MeshInitiatorOptions {
   readonly crypto: MeshCrypto;
   /** Runs `tick` every `ms` until the returned cancel runs; it paces keepalives. */
   readonly every: (ms: number, tick: () => void) => () => void;
-  /** The responder takes no new streams on this channel: later requests need a fresh one. */
+  /** The responder takes no new streams on this channel: the initiator has already retired it, so `waitForMeshStream` moves waiting requests to a fresh one. */
   readonly onDrain: () => void;
   /**
    * A ticket the responder issued on this channel, for the caller to present when it opens the next one. Presenting it belongs to whoever opens the transport while a ticket travels outside the channel (an upgrade header, a WebSocket subprotocol).
@@ -269,8 +269,17 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         accept: (_streamId, kind, head) => {
           if (kind === "control") {
             const notice = decoder.decode(head);
-            if (notice === "drain") callHook(options.onDrain);
-            else if (notice.startsWith(TICKET_NOTICE)) {
+            if (notice === "drain") {
+              // The hook runs first, so a caller can drop the channel before its woken waiters ask for
+              // a fresh one; the channel retires even if the hook throws.
+              callHook(() => {
+                try {
+                  options.onDrain();
+                } finally {
+                  channel.retire();
+                }
+              });
+            } else if (notice.startsWith(TICKET_NOTICE)) {
               const ticket = notice.slice(TICKET_NOTICE.length);
               callHook(() => options.onTicket(ticket));
             }

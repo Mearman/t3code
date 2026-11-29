@@ -380,6 +380,56 @@ describe("a fault after the channel is handed over", () => {
 });
 
 describe("what the responder sends", () => {
+  it("runs the drain hook before it retires the channel, so a woken waiter's fresh channel is not this one", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    let sendDrain: () => void = () => {};
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        sendDrain = () => served.channel.open("control", encoder.encode("drain"), silentStream);
+      },
+    });
+    let retiredWhenHookRan: boolean | undefined;
+    let channelSeen: { readonly retired: boolean } | undefined;
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+      onDrain: () => {
+        retiredWhenHookRan = channelSeen?.retired;
+      },
+    }).opening;
+    channelSeen = channel;
+    const woken = channel.whenStreamFreed();
+    sendDrain();
+    await woken;
+    expect({ retiredWhenHookRan, retired: channel.retired }).toEqual({
+      retiredWhenHookRan: false,
+      retired: true,
+    });
+  });
+
+  it("retires the channel on a drain notice, waking whatever waits for a stream there", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    let sendDrain: () => void = () => {};
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        sendDrain = () => served.channel.open("control", encoder.encode("drain"), silentStream);
+      },
+    });
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey).opening;
+    const woken = channel.whenStreamFreed();
+    expect(channel.retired).toBe(false);
+    sendDrain();
+    await woken;
+    expect({ retired: channel.retired, closed: channel.closed }).toEqual({
+      retired: true,
+      closed: false,
+    });
+  });
+
   it("is read as a ticket only after the notice's separator", async () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();

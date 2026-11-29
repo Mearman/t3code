@@ -357,12 +357,10 @@ const makeMeshChannels = (options: {
     const uncache = () => {
       if (open.get(key) === opening) open.delete(key);
     };
+    // The initiator has retired the channel, which moves waiting requests to a fresh one.
     const drain = () => {
       uncache();
       void opening.then(({ channel }) => {
-        draining.add(channel);
-        // Requests waiting for one of its streams go to a fresh channel instead.
-        channel.wakeStreamWaiters();
         if (channel.streams === 0) channel.close();
       });
     };
@@ -408,8 +406,6 @@ const makeMeshChannels = (options: {
       }
     };
 
-  // Channels told to drain: each is closed by this side once its last stream ends.
-  const draining = new WeakSet<MeshChannel>();
   const sendOn = async (
     fingerprint: string,
     first: MeshChannel,
@@ -417,17 +413,18 @@ const makeMeshChannels = (options: {
     body: Uint8Array | undefined,
   ) => {
     let current = first;
-    // A request waits at the shared cap rather than fail, so a refusal here always means a drain; a
-    // channel that drained or closed meanwhile is swapped for a fresh one, and `send` opens its
-    // stream in the turn the room was found.
+    // A request waits at the shared cap rather than fail, so a refusal here always means a drain;
+    // `send` opens its stream in the turn the room was found, and a retired channel is closed by
+    // this side once its last stream ends.
     return waitForMeshStream({
-      channel: async () => {
-        if (current.closed || draining.has(current)) current = (await connect(fingerprint)).channel;
+      current: () => current,
+      fresh: async () => {
+        current = (await connect(fingerprint)).channel;
         return current;
       },
       open: (channel) =>
         send(channel, outgoing, body, () => {
-          if (draining.has(channel) && channel.streams === 0) channel.close();
+          if (channel.retired && channel.streams === 0) channel.close();
         }),
       signal: outgoing.signal,
     });
