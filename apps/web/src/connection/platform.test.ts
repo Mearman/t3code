@@ -9,8 +9,12 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
-import { ClientCapabilities } from "@t3tools/client-runtime/platform";
+import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
@@ -449,4 +453,43 @@ describe("primary topology cache", () => {
       }),
     ).toBe(cached);
   });
+
+  it("retains the cached primary while the desktop app has not published its address", () => {
+    expect(primaryRegistrationToRetainAfterTopologyRead(previous, { _tag: "Pending" })).toBe(
+      cached,
+    );
+  });
+
+  it.effect("waits for a desktop primary's address without a warning on every poll", () =>
+    Effect.gen(function* () {
+      const location = new URL("t3code://app/");
+      // Electron gives its registered app scheme a real origin; Node's URL reports "null" for it.
+      Object.defineProperty(location, "origin", { value: "t3code://app" });
+      vi.stubGlobal("window", {
+        location,
+        desktopBridge: {
+          getClientPlatform: () => "darwin",
+          getLocalEnvironmentEnabled: () => true,
+          getLocalEnvironmentBootstraps: () => [],
+        },
+      });
+      const logs: unknown[] = [];
+      const polls = yield* PlatformConnectionSource.PlatformConnectionSource.pipe(
+        Effect.flatMap((source) => Stream.runCollect(Stream.take(source.registrations, 3))),
+        Effect.provide(
+          Layer.merge(
+            layer,
+            Logger.layer([Logger.make(({ message }) => logs.push(message))], {
+              mergeWithExisting: false,
+            }),
+          ),
+        ),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("10 seconds");
+
+      expect(yield* Fiber.join(polls)).toEqual([[], [], []]);
+      expect(logs).toEqual([]);
+    }),
+  );
 });

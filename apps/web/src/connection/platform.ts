@@ -40,6 +40,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
 
@@ -47,6 +48,7 @@ import { APP_VERSION } from "../branding";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 import {
+  DesktopPrimaryEnvironmentPendingError,
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
 } from "../environments/primary/target";
@@ -574,7 +576,11 @@ export type PrimaryEnvironmentTargetRead =
   | {
       readonly _tag: "Failure";
       readonly cause: unknown;
-    };
+    }
+  // The desktop app has not published the primary's address yet; a later poll reads it.
+  | { readonly _tag: "Pending" };
+
+const isDesktopPrimaryEnvironmentPendingError = Schema.is(DesktopPrimaryEnvironmentPendingError);
 
 function readPrimaryEnvironmentTargetResult(
   readTarget: () => PrimaryEnvironmentTarget | null = readPrimaryEnvironmentTarget,
@@ -582,7 +588,9 @@ function readPrimaryEnvironmentTargetResult(
   try {
     return { _tag: "Success", target: readTarget() };
   } catch (cause) {
-    return { _tag: "Failure", cause };
+    return isDesktopPrimaryEnvironmentPendingError(cause)
+      ? { _tag: "Pending" }
+      : { _tag: "Failure", cause };
   }
 }
 
@@ -590,7 +598,7 @@ export function primaryRegistrationToRetainAfterTopologyRead(
   previous: ReadonlyMap<string, CachedPlatformRegistration>,
   topologyRead: PrimaryEnvironmentTargetRead,
 ): CachedPlatformRegistration | undefined {
-  return topologyRead._tag === "Failure" ? previous.get(PRIMARY_LOCAL_ENVIRONMENT_ID) : undefined;
+  return topologyRead._tag === "Success" ? undefined : previous.get(PRIMARY_LOCAL_ENVIRONMENT_ID);
 }
 
 export function canReuseCachedPlatformRegistration(
@@ -700,7 +708,7 @@ const layerPlatformConnectionSource = Layer.effect(
         yield* Effect.logWarning("Could not read the primary environment topology.", {
           cause: primaryTopologyRead.cause,
         });
-      } else if (primaryTopologyRead.target !== null) {
+      } else if (primaryTopologyRead._tag === "Success" && primaryTopologyRead.target !== null) {
         const primaryTarget = primaryTopologyRead.target;
         const signature = `primary|${primaryTarget.target.httpBaseUrl}|${primaryTarget.target.wsBaseUrl}`;
         const cached = previous.get(PRIMARY_LOCAL_ENVIRONMENT_ID);
