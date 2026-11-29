@@ -174,8 +174,12 @@ export const layerWithRecoveryWorker = Layer.effect(
     const electronDialog = yield* ElectronDialog.ElectronDialog;
     const electronApp = yield* ElectronApp.ElectronApp;
     const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
-    const { primaryBackendStartup, databaseMigrationProgress, mainPage } =
-      yield* DesktopState.DesktopState;
+    const {
+      primaryBackendStartup,
+      databaseMigrationProgress,
+      mainPage,
+      primaryUnavailableReloadAvailable,
+    } = yield* DesktopState.DesktopState;
     const recovery = yield* DesktopBackendRecoveryWorker;
     // Parent instance scopes to the pool so shutdown runs stop finalizers before the OS kills backends.
     const layerScope = yield* Scope.Scope;
@@ -245,6 +249,8 @@ export const layerWithRecoveryWorker = Layer.effect(
       httpBaseUrl: URL,
     ) {
       const showsUnavailable = (yield* Ref.get(mainPage)).showsPrimaryUnavailable;
+      // This readiness may reload a window that shows the primary unavailable once, here or later.
+      yield* Ref.set(primaryUnavailableReloadAvailable, !showsUnavailable);
       const moved = primaryReadyUrl !== undefined && primaryReadyUrl !== httpBaseUrl.href;
       primaryReadyUrl = httpBaseUrl.href;
       if (!reloadMainOnReady && !moved && !showsUnavailable) return;

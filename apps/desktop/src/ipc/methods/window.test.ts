@@ -283,6 +283,12 @@ describe("the main window's primary startup reports", () => {
     ),
   );
 
+  // What the backend pool does each time the primary becomes ready.
+  const primaryBecameReady = Effect.gen(function* () {
+    const { primaryUnavailableReloadAvailable } = yield* DesktopState.DesktopState;
+    yield* Ref.set(primaryUnavailableReloadAvailable, true);
+  });
+
   const report = (load: number, shown: boolean) =>
     setPrimaryUnavailableShown.handler({ load, shown });
 
@@ -343,6 +349,7 @@ describe("the main window's primary startup reports", () => {
   it.effect("reloads a page that reports the primary unavailable after it became ready", () => {
     const reloads: string[] = [];
     return Effect.gen(function* () {
+      yield* primaryBecameReady;
       const load = yield* startPage;
       yield* report(load, true);
       yield* report(load, true);
@@ -350,9 +357,24 @@ describe("the main window's primary startup reports", () => {
     }).pipe(Effect.provide(primaryLayer(true, reloads)));
   });
 
+  it.effect("reloads at most once per readiness however many pages report", () => {
+    const reloads: string[] = [];
+    return Effect.gen(function* () {
+      yield* primaryBecameReady;
+      // Each reloaded page still reports the error page while the primary stays ready.
+      for (let page = 0; page < 5; page++) yield* report(yield* startPage, true);
+      assert.deepEqual(reloads, ["reload"]);
+      // The next readiness may reload once more.
+      yield* primaryBecameReady;
+      for (let page = 0; page < 5; page++) yield* report(yield* startPage, true);
+      assert.deepEqual(reloads, ["reload", "reload"]);
+    }).pipe(Effect.provide(primaryLayer(true, reloads)));
+  });
+
   it.effect("never reloads for a healthy page's report or a previous page's", () => {
     const reloads: string[] = [];
     return Effect.gen(function* () {
+      yield* primaryBecameReady;
       const previous = yield* startPage;
       const current = yield* startPage;
       yield* report(current, false);
@@ -367,6 +389,7 @@ describe("the main window's primary startup reports", () => {
   it.effect("leaves the reload to readiness while the primary is not ready yet", () => {
     const reloads: string[] = [];
     return Effect.gen(function* () {
+      yield* primaryBecameReady;
       yield* report(yield* startPage, true);
       assert.deepEqual(reloads, []);
     }).pipe(Effect.provide(primaryLayer(false, reloads)));

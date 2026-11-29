@@ -44,6 +44,11 @@ export class DesktopState extends Context.Service<
     readonly primaryBackendStartup: SubscriptionRef.SubscriptionRef<PrimaryBackendStartup>;
     readonly databaseMigrationProgress: Ref.Ref<DatabaseMigrationProgress | null>;
     readonly mainPage: Ref.Ref<MainPageState>;
+    /**
+     * Whether the primary's current readiness may still reload a main window that shows it
+     * unavailable: set each time the primary becomes ready, used by the first such reload.
+     */
+    readonly primaryUnavailableReloadAvailable: Ref.Ref<boolean>;
   }
 >()("@t3tools/desktop/app/DesktopState") {}
 
@@ -54,6 +59,7 @@ const make = Effect.all({
   primaryBackendStartup: SubscriptionRef.make<PrimaryBackendStartup>({ _tag: "Starting" }),
   databaseMigrationProgress: Ref.make<DatabaseMigrationProgress | null>(null),
   mainPage: Ref.make(INITIAL_MAIN_PAGE),
+  primaryUnavailableReloadAvailable: Ref.make(false),
 });
 
 export const layer = Layer.effect(DesktopState, make);

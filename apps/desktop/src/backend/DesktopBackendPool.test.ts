@@ -30,6 +30,7 @@ import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
 import * as DesktopBackendConfiguration from "./DesktopBackendConfiguration.ts";
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
+import { setPrimaryUnavailableShown } from "../ipc/methods/window.ts";
 import type { DesktopBackendStartConfig } from "./DesktopBackendManager.ts";
 
 // Models the spawner's release for a backend that ignores SIGTERM, without OS signals.
@@ -752,6 +753,32 @@ describe("DesktopBackendPool", () => {
           yield* awaitReady(readyRuns);
 
           assert.deepEqual(events, ["ready"]);
+        }).pipe(Effect.provide(pool.layer));
+      }),
+    );
+
+    it.effect("reloads once per recovery while every reloaded page reports the error page", () =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const readyRuns = yield* Queue.unbounded<void>();
+        const pool = restartablePool(events, readyRuns);
+        yield* Effect.gen(function* () {
+          const { mainPage } = yield* DesktopState.DesktopState;
+          // What the main window's preload and renderer do for a page that shows the error page.
+          const failingPage = Effect.gen(function* () {
+            const { load } = yield* Ref.updateAndGet(mainPage, DesktopState.nextMainPage);
+            yield* setPrimaryUnavailableShown.handler({ load, shown: true });
+          });
+          yield* failingPage;
+          yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+          yield* awaitReady(readyRuns);
+          for (let page = 0; page < 3; page++) yield* failingPage;
+          assert.deepEqual(events, ["reload", "ready"]);
+
+          yield* pool.crash;
+          yield* awaitReady(readyRuns);
+          for (let page = 0; page < 3; page++) yield* failingPage;
+          assert.deepEqual(events, ["reload", "ready", "reload", "ready"]);
         }).pipe(Effect.provide(pool.layer));
       }),
     );
