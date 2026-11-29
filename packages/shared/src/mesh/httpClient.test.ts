@@ -747,3 +747,122 @@ describe("the request body source's life", () => {
     expect(counts.next).toBe(pullsWhenSettled);
   });
 });
+
+describe("the body source when no read is pending", () => {
+  it("is finalised when the server resets after a response head the caller has not read", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    let finalise: () => void = () => {};
+    const finalised = new Promise<void>((resolve) => (finalise = resolve));
+    const response = sendMeshHttpRequest(stream, {
+      method: "POST",
+      url: ORIGIN,
+      body: (async function* () {
+        try {
+          while (true) yield new Uint8Array(32 * 1024);
+        } finally {
+          finalise();
+        }
+      })(),
+    });
+    const far = await link.accepted();
+    await readHead(far);
+    await far.write(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"));
+    // The caller holds the head and does not read the body, so nothing is reading the stream.
+    expect((await response).status).toBe(200);
+    far.reset();
+    await finalised;
+  });
+});
+
+describe("pulling the body source", () => {
+  it("never pulls the source once the exchange has settled", async () => {
+    let settled = false;
+    let pullsAfter = 0;
+    let read = 0;
+    // A stream whose writes are taken at once and whose first read is a whole response, so the exchange settles while the upload is between pulls.
+    const stream: ByteStream = {
+      read: async () => {
+        read += 1;
+        return read === 1
+          ? encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+          : undefined;
+      },
+      write: () => Promise.resolve(),
+      // The client ends or resets its stream at the moment the exchange settles.
+      end: () => {
+        settled = true;
+        return Promise.resolve();
+      },
+      reset: () => {
+        settled = true;
+      },
+    };
+    const response = await sendMeshHttpRequest(stream, {
+      method: "POST",
+      url: ORIGIN,
+      body: {
+        [Symbol.asyncIterator]: () => ({
+          next: async () => {
+            if (settled) pullsAfter += 1;
+            return { done: false, value: new Uint8Array(1) };
+          },
+          return: async () => ({ done: true, value: undefined }),
+        }),
+      },
+    });
+    expect(settled).toBe(true);
+    expect(response.status).toBe(200);
+    await bodyText(response);
+    for (let turn = 0; turn < 16; turn += 1) await Promise.resolve();
+    expect(pullsAfter).toBe(0);
+  });
+
+  it("never writes a chunk the source produced after the exchange settled", async () => {
+    let settled = false;
+    let writesAfter = 0;
+    let read = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const stream: ByteStream = {
+      read: async () => {
+        read += 1;
+        return read === 1
+          ? encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+          : undefined;
+      },
+      write: () => {
+        if (settled) writesAfter += 1;
+        return Promise.resolve();
+      },
+      end: () => {
+        settled = true;
+        return Promise.resolve();
+      },
+      reset: () => {
+        settled = true;
+      },
+    };
+    let pulls = 0;
+    const response = await sendMeshHttpRequest(stream, {
+      method: "POST",
+      url: ORIGIN,
+      body: {
+        [Symbol.asyncIterator]: () => ({
+          next: async () => {
+            pulls += 1;
+            // The first pull is still producing when the exchange settles.
+            await held;
+            return { done: false, value: new Uint8Array(1) };
+          },
+          return: async () => ({ done: true, value: undefined }),
+        }),
+      },
+    });
+    expect(settled).toBe(true);
+    await bodyText(response);
+    release();
+    for (let turn = 0; turn < 16; turn += 1) await Promise.resolve();
+    expect({ pulls, writesAfter }).toEqual({ pulls: 1, writesAfter: 0 });
+  });
+});
