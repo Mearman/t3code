@@ -1037,6 +1037,34 @@ describe("mesh tickets", () => {
     expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-3");
   });
 
+  it("keeps a ticket queued before a store call stalled, and saves it once the store answers", async () => {
+    let release: () => void = () => {};
+    let saves = 0;
+    const machine = meshMachine();
+    const { clock, network, tickets, transport } = setup({
+      machine,
+      store: (memory) => ({
+        ...memory,
+        save: (fingerprint, ticket) => {
+          saves += 1;
+          if (saves > 1) return memory.save(fingerprint, ticket);
+          return new Promise<void>((resolve) => {
+            release = () => void memory.save(fingerprint, ticket).then(resolve);
+          });
+        },
+      }),
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-1");
+    network.served[0]?.notice("ticket t-2");
+    await settle();
+    // t-2 was queued while t-1's save ran, before that save passed its bound.
+    clock.fire(MESH_TICKET_STORE_TIMEOUT_MS);
+    release();
+    await settle();
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-2");
+  });
+
   it("starts a store call's bound when the call starts, not when it is queued", async () => {
     let releaseSave: () => void = () => {};
     const machine = meshMachine();

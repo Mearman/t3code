@@ -226,7 +226,8 @@ export function createMeshClientTransport(
   let storeStalled = false;
 
   const runNextStoreCall = () => {
-    if (storeRunning || storeStalled) return;
+    // A stalled call is still running, so this also holds the queue while one is stalled.
+    if (storeRunning) return;
     const next = storeQueue.shift();
     if (next === undefined) return;
     storeRunning = true;
@@ -269,17 +270,12 @@ export function createMeshClientTransport(
     call: () => Promise<A>,
   ): Promise<A | undefined> =>
     new Promise<A | undefined>((resolve) => {
-      let answered = false;
-      const settleWith = (value: A | undefined) => {
-        if (answered) return;
-        answered = true;
-        resolve(value);
-      };
+      // A promise settles once, so a value that comes after the caller was let go is dropped.
       const entry: StoreCall = {
         kind,
         fingerprint,
-        run: () => Promise.resolve().then(call).then(settleWith),
-        giveUp: () => settleWith(undefined),
+        run: () => Promise.resolve().then(call).then(resolve),
+        giveUp: () => resolve(undefined),
       };
       if (storeStalled) {
         if (kind === "write") parkedWrites.set(fingerprint, entry);
