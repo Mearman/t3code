@@ -147,6 +147,18 @@
       "types": "./src/scheduledTaskWorktree.ts",
       "default": "./src/scheduledTaskWorktree.ts"
     },
+    "./mesh/failure": {
+      "types": "./src/mesh/failure.ts",
+      "default": "./src/mesh/failure.ts"
+    },
+    "./mesh/origins": {
+      "types": "./src/mesh/origins.ts",
+      "default": "./src/mesh/origins.ts"
+    },
+    "./mesh/transport": {
+      "types": "./src/mesh/transport.ts",
+      "default": "./src/mesh/transport.ts"
+    },
     "./connection": {
       "types": "./src/connection/index.ts",
       "default": "./src/connection/index.ts"
