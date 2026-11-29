@@ -87,6 +87,66 @@ const openAt = (url: string) =>
     return { a, open: a.channels.open(meshIdentityFingerprint(identity.publicKey), "Box") };
   });
 
+/** A listener that accepts the connection and never answers; `connected` settles when the dialler's connection arrives and `closed` when it goes. */
+const neverAnswers = Effect.acquireRelease(
+  Effect.promise(
+    () =>
+      new Promise<{
+        readonly url: string;
+        readonly server: NodeNet.Server;
+        readonly connected: Promise<void>;
+        readonly closed: Promise<void>;
+      }>((resolve) => {
+        let dialConnected: () => void = () => {};
+        const connected = new Promise<void>((settle) => {
+          dialConnected = settle;
+        });
+        let dialClosed: () => void = () => {};
+        const closed = new Promise<void>((settle) => {
+          dialClosed = settle;
+        });
+        const sockets = new Set<NodeNet.Socket>();
+        const server = NodeNet.createServer((socket) => {
+          sockets.add(socket);
+          socket.on("error", () => {});
+          socket.on("close", () => dialClosed());
+          // Read and drop what arrives, or the socket never reaches its end and never closes.
+          socket.resume();
+          dialConnected();
+        });
+        server.on("close", () => {
+          for (const socket of sockets) socket.destroy();
+        });
+        server.listen(0, "127.0.0.1", () => {
+          const address = server.address();
+          const port = typeof address === "object" && address !== null ? address.port : 0;
+          resolve({ url: `http://127.0.0.1:${port}/`, server, connected, closed });
+        });
+      }),
+  ),
+  ({ server }) => Effect.sync(() => server.close()),
+);
+
+it.effect(
+  "a machine that never answers the upgrade is unreachable at the dial deadline, and is let go",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const silent = yield* neverAnswers;
+        const { open } = yield* openAt(silent.url);
+        const opening = yield* Effect.forkScoped(Effect.flip(open));
+        yield* Effect.promise(() => silent.connected);
+        yield* settle;
+        yield* TestClock.adjust(DIAL_DEADLINE);
+        yield* settle;
+        expect(opening.pollUnsafe()).toBeDefined();
+        const refused = yield* Fiber.join(opening);
+        expect(refused.message).toMatch(/did not answer at any address/u);
+        yield* Effect.promise(() => silent.closed);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect(
   "a machine that stalls after the upgrade is unreachable once the dial deadline passes",
   () =>
