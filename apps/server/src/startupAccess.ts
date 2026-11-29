@@ -15,6 +15,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { QrCode } from "@t3tools/shared/qrCode";
 import { buildPairingAppLink } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { HttpServer } from "effect/http";
@@ -155,60 +157,197 @@ export const acceptsPrivateNetworkConnection = (socket: {
       address !== undefined && (isPrivateNetworkAddress(address) || isPrivateIpv6Address(address)),
   );
 
+const SYSFS_NET = "/sys/class/net";
+
+/**
+ * Linux bridges with no port leading to a NIC, such as a container network
+ * under any name. A host bridge like `br0` enslaves the NIC, directly or
+ * through a bond or VLAN, and stays listed.
+ */
+export const readIsolatedLinuxBridges = Effect.fn("startupAccess.readIsolatedLinuxBridges")(
+  function* (names: ReadonlyArray<string>, root = SYSFS_NET) {
+    const fs = yield* FileSystem.FileSystem;
+    const exists = (path: string) => fs.exists(path).pipe(Effect.orElseSucceed(() => false));
+    const list = (path: string) =>
+      fs.readDirectory(path).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    const reachesHardware: (name: string, depth: number) => Effect.Effect<boolean> =
+      Effect.fnUntraced(function* (name: string, depth: number) {
+        if (yield* exists(`${root}/${name}/device`)) return true;
+        if (depth === 0) return false;
+        const lowers = (yield* list(`${root}/${name}`)).flatMap((entry) =>
+          entry.startsWith("lower_") ? [entry.slice("lower_".length)] : [],
+        );
+        for (const lower of lowers) {
+          if (yield* reachesHardware(lower, depth - 1)) return true;
+        }
+        return false;
+      });
+    const isolated = new Set<string>();
+    for (const name of names) {
+      if (!(yield* exists(`${root}/${name}/bridge`))) continue;
+      let uplinked = false;
+      for (const port of yield* list(`${root}/${name}/brif`)) {
+        if (yield* reachesHardware(port, 3)) {
+          uplinked = true;
+          break;
+        }
+      }
+      if (!uplinked) isolated.add(name);
+    }
+    return isolated;
+  },
+);
+
+/**
+ * What sysfs says about Linux bridges: isolated ones (see `readIsolatedLinuxBridges`) and the
+ * interfaces enslaved to one, which have a `brport` directory.
+ */
+export const readLinuxBridges = Effect.fn("startupAccess.readLinuxBridges")(function* (
+  names: ReadonlyArray<string>,
+  root = SYSFS_NET,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const isolated = yield* readIsolatedLinuxBridges(names, root);
+  const ports = new Set<string>();
+  for (const name of names) {
+    if (yield* fs.exists(`${root}/${name}/brport`).pipe(Effect.orElseSucceed(() => false))) {
+      ports.add(name);
+    }
+  }
+  return { isolated, ports } satisfies LinuxBridges;
+});
+
 // IFA_F_TEMPORARY, IFA_F_DADFAILED, IFA_F_DEPRECATED and IFA_F_TENTATIVE: addresses that rotate
 // daily, linger for days after rotating, or cannot yet be used.
 const UNSTABLE_IPV6_FLAGS = 0x01 | 0x08 | 0x20 | 0x40;
+const TENTATIVE_IPV6_FLAG = 0x40;
 
 /**
- * The IPv6 addresses the kernel flags as temporary, deprecated or tentative, in canonical form,
- * from `/proc/net/if_inet6` (address, index, prefix length, scope, flags, name per line). Only
- * Linux says so: Node's interface data does not, so elsewhere a held temporary address can be
- * listed until the interface drops it.
+ * The canonical IPv6 addresses whose kernel flags include any of `mask`, from
+ * `/proc/net/if_inet6` (address, index, prefix length, scope, flags, name per line). Only Linux
+ * says so: Node's interface data does not, so elsewhere a held temporary address can be listed
+ * until the interface drops it.
  */
-export const readUnstableIpv6 = Effect.fn("startupAccess.readUnstableIpv6")(function* (
-  path = "/proc/net/if_inet6",
+const readFlaggedIpv6 = Effect.fn("startupAccess.readFlaggedIpv6")(function* (
+  mask: number,
+  path: string | undefined,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
-  const unstable = new Set<string>();
+  const text = yield* fs
+    .readFileString(path ?? (yield* Ipv6FlagsPath))
+    .pipe(Effect.orElseSucceed(() => ""));
+  const flagged = new Set<string>();
   for (const line of text.split("\n")) {
     const [hex, , , , flags] = line.trim().split(/\s+/u);
     if (hex === undefined || hex.length !== 32 || flags === undefined) continue;
-    if ((Number.parseInt(flags, 16) & UNSTABLE_IPV6_FLAGS) === 0) continue;
+    if ((Number.parseInt(flags, 16) & mask) === 0) continue;
     const groups = hex.match(/.{4}/gu);
     const canonical = groups === null ? null : canonicalIpv6(groups.join(":"));
-    if (canonical !== null) unstable.add(canonical);
+    if (canonical !== null) flagged.add(canonical);
   }
-  return unstable;
+  return flagged;
 });
 
-const isStableUniqueLocal = (address: string, unstable: ReadonlySet<string>): boolean => {
+/** Where the kernel lists IPv6 addresses with their flags; a test points it at a fixture. */
+export const Ipv6FlagsPath = Context.Reference<string>("t3/startupAccess/Ipv6FlagsPath", {
+  defaultValue: () => "/proc/net/if_inet6",
+});
+
+/** Addresses the kernel flags as temporary, deprecated, tentative or failed duplicate detection. */
+export const readUnstableIpv6 = (path?: string) => readFlaggedIpv6(UNSTABLE_IPV6_FLAGS, path);
+
+/** Addresses still in duplicate-address detection, which settle or fail within seconds. */
+const readTentativeIpv6 = (path?: string) => readFlaggedIpv6(TENTATIVE_IPV6_FLAG, path);
+
+const isStableUnique = (address: string, unstable: ReadonlySet<string>): boolean => {
   const canonical = canonicalIpv6(address);
-  return isUniqueLocalIpv6(address) && (canonical === null || !unstable.has(canonical));
+  return canonical === null || !unstable.has(canonical);
 };
 
-/**
- * The service binds `::` only when a real, non-tunnel interface holds a stable unique-local
- * address at start, else `0.0.0.0`: a `::` listener completes TCP handshakes with any routable
- * IPv6 peer before the gate closes them. A unique-local address that arrives later needs a restart.
- */
-export const defaultPrivateNetworkHost = (
+/** A real, non-tunnel interface with an IPv6 unique-local address that passes `usable`. */
+const holdsUniqueLocal = (
   interfaces: NetworkInterfacesMap,
   platform: NodeJS.Platform,
-  unstable: ReadonlySet<string> = new Set(),
-): string =>
-  realInterfaceGroups(interfaces, platform).some(
+  bridges: LinuxBridges,
+  usable: (address: string) => boolean,
+): boolean =>
+  realInterfaceGroups(interfaces, platform, bridges).some(
     ({ entries, tunnel }) =>
       !tunnel &&
       entries.some(
         (entry) =>
           entry.family === "IPv6" &&
           !entry.internal &&
-          isStableUniqueLocal(entry.address, unstable),
+          isUniqueLocalIpv6(entry.address) &&
+          usable(entry.address),
       ),
-  )
+  );
+
+/**
+ * The service binds `::` only when a real, non-tunnel interface holds a stable unique-local
+ * address, else `0.0.0.0`: a `::` listener completes TCP handshakes with any routable IPv6 peer
+ * before the gate closes them.
+ */
+export const defaultPrivateNetworkHost = (
+  interfaces: NetworkInterfacesMap,
+  platform: NodeJS.Platform,
+  unstable: ReadonlySet<string> = new Set(),
+  bridges: LinuxBridges = NO_LINUX_BRIDGES,
+): string =>
+  holdsUniqueLocal(interfaces, platform, bridges, (address) => isStableUnique(address, unstable))
     ? "::"
     : "0.0.0.0";
+
+/** How long start-up waits for a unique-local address in duplicate-address detection to settle. */
+export const UNIQUE_LOCAL_SETTLE_TIMEOUT = Duration.seconds(15);
+const UNIQUE_LOCAL_SETTLE_POLL = Duration.seconds(1);
+
+/**
+ * Chooses the service's default host once at start and logs why. On Linux a unique-local address
+ * still in duplicate-address detection gets `UNIQUE_LOCAL_SETTLE_TIMEOUT` to settle first.
+ */
+export const resolveDefaultPrivateNetworkHost = Effect.fn("resolveDefaultPrivateNetworkHost")(
+  function* () {
+    const readInterfaces = yield* HostProcess.NetworkInterfaces;
+    const platform = yield* HostProcess.Platform;
+    const linux = platform === "linux";
+    const fs = yield* FileSystem.FileSystem;
+    const attempts = Math.ceil(
+      Duration.toMillis(UNIQUE_LOCAL_SETTLE_TIMEOUT) / Duration.toMillis(UNIQUE_LOCAL_SETTLE_POLL),
+    );
+    for (let attempt = 0; ; attempt++) {
+      const interfaces = readInterfaces();
+      const bridges = linux
+        ? yield* readLinuxBridges(Object.keys(interfaces)).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+          )
+        : NO_LINUX_BRIDGES;
+      const unstable = linux ? yield* readUnstableIpv6() : new Set<string>();
+      const host = defaultPrivateNetworkHost(interfaces, platform, unstable, bridges);
+      if (host === "::") {
+        yield* Effect.logInfo("Listening on every IPv4 and IPv6 interface", {
+          reason: "a real interface holds a stable unique-local IPv6 address",
+        });
+        return host;
+      }
+      const tentative = linux ? yield* readTentativeIpv6() : new Set<string>();
+      const settling = holdsUniqueLocal(interfaces, platform, bridges, (address) => {
+        const canonical = canonicalIpv6(address);
+        return canonical !== null && tentative.has(canonical);
+      });
+      if (!settling || attempt >= attempts) {
+        yield* Effect.logInfo("Listening on every IPv4 interface only", {
+          reason: settling
+            ? "a unique-local IPv6 address was still in duplicate-address detection at the timeout"
+            : "no real interface holds a stable unique-local IPv6 address",
+          note: "an IPv6 unique-local address that arrives later needs a service restart",
+        });
+        return host;
+      }
+      yield* Effect.sleep(UNIQUE_LOCAL_SETTLE_POLL);
+    }
+  },
+);
 
 const CLOSED_CONNECTION_LOG_INTERVAL_NANOS = 60_000_000_000n;
 
@@ -275,12 +414,20 @@ export const resolveLocalOrigin = (
   // browser state saved under it survives the default host change.
   `http://${formatHostForUrl(privateNetworkOnly ? "127.0.0.1" : host && !isWildcardHost(host) ? normalizeHost(host) : loopbackAddressFor(host))}:${port}`;
 
+/** The origin a browser on this machine uses, from the configuration the server started with. */
+export const resolveConfiguredLocalOrigin = (config: {
+  readonly host: string | undefined;
+  readonly port: number;
+  readonly privateNetworkOnly?: boolean | undefined;
+}): string => resolveLocalOrigin(config.host, config.port, config.privateNetworkOnly === true);
+
 const resolveHeadlessConnectionHost = (
   host: string | undefined,
   interfaces: NetworkInterfacesMap,
   privateNetworkOnly: boolean,
   platform: NodeJS.Platform,
   unstable: ReadonlySet<string>,
+  bridges: LinuxBridges,
 ): string => {
   if (!host) {
     return loopbackAddressFor(host);
@@ -310,17 +457,21 @@ const resolveHeadlessConnectionHost = (
     return externalIpv4.address;
   }
   if (privateNetworkOnly) {
-    // An IPv6-only network has no IPv4 address to give: use a stable unique-local address of a real,
-    // non-tunnel interface, by the rule discovery and direct endpoints share.
-    const privateIpv6 = realInterfaceGroups(interfaces, platform)
-      .filter(({ tunnel }) => !tunnel)
-      .flatMap(({ entries }) => entries)
-      .find(
-        (entry) =>
-          isIpv6Family(entry.family) &&
-          !entry.internal &&
-          isStableUniqueLocal(entry.address, unstable),
-      );
+    // Only a `::` listener takes IPv6 peers, so only then is an IPv6-only network's unique-local
+    // address a name the listener answers. The address is of a real, non-tunnel interface.
+    const privateIpv6 =
+      host === "::" || host === "[::]"
+        ? realInterfaceGroups(interfaces, platform, bridges)
+            .filter(({ tunnel }) => !tunnel)
+            .flatMap(({ entries }) => entries)
+            .find(
+              (entry) =>
+                isIpv6Family(entry.family) &&
+                !entry.internal &&
+                isUniqueLocalIpv6(entry.address) &&
+                isStableUnique(entry.address, unstable),
+            )
+        : undefined;
     return privateIpv6 ? normalizeHost(privateIpv6.address) : loopbackAddressFor(host);
   }
 
@@ -329,6 +480,24 @@ const resolveHeadlessConnectionHost = (
   );
   return externalIpv6 ? normalizeHost(externalIpv6.address) : loopbackAddressFor(host);
 };
+
+/** The interfaces and Linux facts a connection string is worked out from, read now. */
+export const readHostNetworkFacts = Effect.fn("startupAccess.readHostNetworkFacts")(function* () {
+  const platform = yield* HostProcess.Platform;
+  const fs = yield* FileSystem.FileSystem;
+  const interfaces = (yield* HostProcess.NetworkInterfaces)();
+  const linux = platform === "linux";
+  return {
+    platform,
+    interfaces,
+    unstableIpv6: linux ? yield* readUnstableIpv6() : new Set<string>(),
+    bridges: linux
+      ? yield* readLinuxBridges(Object.keys(interfaces)).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+        )
+      : NO_LINUX_BRIDGES,
+  };
+});
 
 export const resolveHeadlessConnectionString = (
   host: string | undefined,
@@ -339,6 +508,8 @@ export const resolveHeadlessConnectionString = (
     readonly platform: NodeJS.Platform;
     /** Canonical IPv6 addresses the kernel flags as temporary or deprecated; see `readUnstableIpv6`. */
     readonly unstableIpv6?: ReadonlySet<string>;
+    /** Linux bridge facts, so an isolated bridge or bridge port is not a network. */
+    readonly bridges?: LinuxBridges;
   },
 ): string => {
   const connectionHost = resolveHeadlessConnectionHost(
@@ -347,6 +518,7 @@ export const resolveHeadlessConnectionString = (
     options.privateNetworkOnly === true,
     options.platform,
     options.unstableIpv6 ?? new Set(),
+    options.bridges ?? NO_LINUX_BRIDGES,
   );
   return `http://${formatHostForUrl(connectionHost)}:${port}`;
 };
@@ -415,11 +587,13 @@ const formatHeadlessServeOutput = (accessInfo: HeadlessServeAccessInfo): string 
 const resolveServeConnectionString = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const httpServer = yield* HttpServer.HttpServer;
-  const platform = yield* HostProcess.Platform;
   return resolveHeadlessConnectionString(
     serverConfig.host,
     resolveListeningPort(httpServer.address, serverConfig.port),
-    { privateNetworkOnly: serverConfig.privateNetworkOnly, platform },
+    {
+      privateNetworkOnly: serverConfig.privateNetworkOnly,
+      ...(yield* readHostNetworkFacts()),
+    },
   );
 });
 
