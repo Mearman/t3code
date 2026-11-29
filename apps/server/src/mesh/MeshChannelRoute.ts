@@ -259,6 +259,28 @@ const streamOrigins = new WeakMap<object, MeshStreamOrigin>();
 export const meshStreamOrigin = (connection: object): MeshStreamOrigin | undefined =>
   streamOrigins.get(connection);
 
+const TAKEN = Uint8Array.of(1);
+const CONTROL_IGNORED = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
+
+/** Marks `stream` as one inside a channel, so its handler never takes it for an outer socket. */
+export const markMeshStream = (stream: object, origin: MeshStreamOrigin) => {
+  streamOrigins.set(stream, origin);
+};
+
+/**
+ * What decides a hello an initiator sends on a `control` stream: whether this machine takes the
+ * channel as a route to the identity it proves. With none, every hello is refused.
+ */
+export const MeshInbound = Context.Reference("t3/mesh/MeshChannelRoute/MeshInbound", {
+  defaultValue: () => ({
+    hello: (_input: {
+      readonly statement: Uint8Array;
+      readonly handshakeHash: Uint8Array;
+      readonly channel: MeshChannel;
+    }): Effect.Effect<boolean> => Effect.succeed(false),
+  }),
+});
+
 /**
  * Answers the channel's handshake on `request`'s upgraded connection, then hands each stream to
  * `origin.server` reporting `addresses` as its own.
@@ -276,10 +298,14 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     authenticated: boolean;
     /** The ticket this attempt claimed, spent once its handshake finishes. */
     readonly ticket: string | undefined;
+    /** Decides a hello; absent for a channel that must never become a route, as a relayed one. */
+    readonly inbound?: typeof MeshInbound.Service;
   },
 ) {
   const { key, limits } = state;
-  const { addresses, origin } = input;
+  const { addresses, origin, inbound } = input;
+  const runFork = Effect.runForkWith(yield* Effect.context<never>());
+  let helloSeen = false;
   // However the channel ends (linking off, overflow, a violation), the connection goes with it.
   const closing = yield* Queue.unbounded<void>();
   const closeNow = () => {
@@ -399,12 +425,27 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
       if (queuedBytes > limits.maxQueuedBytes) return channel.close();
       Queue.offerUnsafe(outbox, record);
     },
-    accept: (streamId, kind) => {
+    accept: (streamId, kind, head) => {
+      if (kind === "control" && inbound !== undefined && !helloSeen) {
+        helloSeen = true;
+        const answer = (taken: boolean) => {
+          if (channel.closed) return;
+          if (!taken) return channel.reset(streamId, "refused");
+          channel.send(streamId, TAKEN);
+          channel.end(streamId);
+        };
+        runFork(
+          inbound
+            .hello({ statement: head, handshakeHash: handshake.transport.handshakeHash, channel })
+            .pipe(Effect.match({ onFailure: () => answer(false), onSuccess: answer })),
+        );
+        return CONTROL_IGNORED;
+      }
       if (kind !== "http") return undefined;
       const stream = new MeshStreamSocket(channel, addresses);
       stream.onAuthenticated = promote;
       stream.attach(streamId);
-      streamOrigins.set(stream, origin);
+      markMeshStream(stream, origin);
       origin.server.emit("connection", stream);
       return stream.handlers;
     },
@@ -445,7 +486,10 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
 
 const TICKET_HEADER = "t3-mesh-ticket";
 
-const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
+const handler = Effect.fn("MeshChannel.handle")(function* (
+  state: RouteState,
+  inbound: typeof MeshInbound.Service,
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   // Served only while linking is on, and indistinguishable from no route at all while it is off.
   const current = yield* state.settings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
@@ -496,6 +540,7 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
     release,
     authenticated: ticketed,
     ticket: ticketed ? ticket : undefined,
+    inbound,
   };
   yield* serveChannel(state, admitted).pipe(
     Effect.scoped,
@@ -550,6 +595,6 @@ export const layer = Layer.unwrap(
     const settings = yield* ServerSettings.ServerSettingsService;
     const limits = yield* MeshChannelLimits;
     const state = yield* makeRouteState(key, settings, limits);
-    return HttpRouter.add("GET", MESH_CHANNEL_ROUTE, handler(state));
+    return HttpRouter.add("GET", MESH_CHANNEL_ROUTE, handler(state, yield* MeshInbound));
   }),
 );

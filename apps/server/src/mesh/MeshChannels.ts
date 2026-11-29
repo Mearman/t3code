@@ -10,10 +10,15 @@ import {
   PeerLinkError,
   printableText,
 } from "@t3tools/contracts";
-import { MESH_MAX_STREAMS, type MeshChannel } from "@t3tools/shared/mesh/channel";
+import {
+  MESH_MAX_STREAMS,
+  type MeshChannel,
+  type MeshChannelStreamHandlers,
+} from "@t3tools/shared/mesh/channel";
 import {
   isMeshInitiatorError,
   type MeshInitiatorFailure,
+  type MeshInitiatorOptions,
   openMeshInitiator,
 } from "@t3tools/shared/mesh/initiator";
 import {
@@ -35,7 +40,11 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
-import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
+import {
+  type MeshStreamAddresses,
+  MeshStreamReset,
+  MeshStreamSocket,
+} from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
 
@@ -112,7 +121,19 @@ const failureOf = (error: unknown): MeshChannelFailure =>
   isMeshChannelError(error) ? error.failure : "unreachable";
 
 const MESH_DIAL_TIMEOUT = Duration.seconds(10);
+const normalisedKey = (fingerprint: string) => fingerprint.replace(/[\s-]/gu, "").toUpperCase();
 const EMPTY = new Uint8Array(0);
+
+/** A channel this machine keeps open for the far end to open streams in; see `MeshChannelPaths`. */
+export interface MeshStandingOptions {
+  /** Each HTTP stream the far end opens, with the ends of the connection the channel runs on. */
+  readonly accept?: (
+    streamId: number,
+    channel: MeshChannel,
+    addresses: MeshStreamAddresses,
+  ) => MeshChannelStreamHandlers | undefined;
+  readonly hello?: MeshInitiatorOptions["hello"];
+}
 
 interface LiveChannel {
   readonly channel: MeshChannel;
@@ -132,6 +153,8 @@ interface DialHooks {
   readonly every: (ms: number, tick: () => void) => () => void;
   /** Runs `run` once after `ms` unless the returned cancel runs first. */
   readonly after: (ms: number, run: () => void) => () => void;
+  /** Set for a channel this machine keeps for the far end to open streams in. */
+  readonly standing?: MeshStandingOptions;
 }
 
 /**
@@ -214,6 +237,19 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
         onTicket: hooks.onTicket,
         onMissed: () => hooks.onMissed(url),
         onClose: (channel) => hooks.onClosed(channel),
+        ...(hooks.standing?.hello === undefined ? {} : { hello: hooks.standing.hello }),
+        ...(hooks.standing?.accept === undefined
+          ? {}
+          : {
+              // A stream the far end opens reports this connection's ends as its own.
+              accept: (streamId: number, channel: MeshChannel) =>
+                hooks.standing?.accept?.(streamId, channel, {
+                  remoteAddress: socket.remoteAddress,
+                  remotePort: socket.remotePort,
+                  localAddress: socket.localAddress,
+                  localPort: socket.localPort,
+                }),
+            }),
       }).then(
         (channel) => {
           settled = true;
@@ -336,6 +372,8 @@ const makeMeshChannels = (options: {
 
   // The latest resumption ticket each identity's responder handed out, used once.
   const tickets = new Map<string, string>();
+  // Channels pinned machines keep here, proved by their hello: a route when they cannot be dialled.
+  const inbound = new Map<string, MeshChannel>();
 
   const establish = async (
     route: MeshRoute,
@@ -369,9 +407,11 @@ const makeMeshChannels = (options: {
   };
 
   const connect = (fingerprint: string): Promise<LiveChannel> => {
-    const key = fingerprint.replace(/[\s-]/gu, "").toUpperCase();
+    const key = normalisedKey(fingerprint);
     const current = open.get(key);
     if (current !== undefined) return current;
+    const kept = inbound.get(key);
+    if (kept !== undefined && !kept.closed) return Promise.resolve({ channel: kept });
     const route = resolveRoute(key);
     const relay = options.relay();
     if (route === undefined && relay === undefined) {
@@ -476,13 +516,39 @@ const makeMeshChannels = (options: {
 
   /** Closes every channel, as when the process or a test ends. */
   const closeAll = () => {
-    for (const channel of live) channel.close();
+    for (const channel of [...live, ...inbound.values()]) channel.close();
     live.clear();
     open.clear();
+    inbound.clear();
+  };
+
+  /** A channel to `fingerprint` at its own addresses, never cached nor relayed, kept by its owner. */
+  const openStanding = (
+    fingerprint: string,
+    standing: MeshStandingOptions,
+    onClosed: (channel: MeshChannel) => void,
+  ) => {
+    const key = normalisedKey(fingerprint);
+    const route = resolveRoute(key);
+    if (route === undefined) return Promise.reject(channelError("no_route"));
+    // A drain needs nothing here: the channel closes after it, and its keeper opens another.
+    return establish(route, key, { onClosed, onDrain: () => {}, standing }).then(({ channel }) => {
+      live.add(channel);
+      return channel;
+    });
+  };
+
+  const adoptInbound = (fingerprint: string, channel: MeshChannel) => {
+    const key = normalisedKey(fingerprint);
+    const previous = inbound.get(key);
+    if (previous !== undefined && previous !== channel) previous.close();
+    inbound.set(key, channel);
   };
 
   return {
     connect,
+    openStanding,
+    adoptInbound,
     fetchVia,
     closeAll,
     addressesOf,
@@ -575,6 +641,13 @@ export class MeshChannelPaths extends Context.Service<
     readonly channel: (fingerprint: string) => Effect.Effect<MeshChannel, MeshChannelError>;
     /** How identities with no direct route are reached; see `MeshRelayDialer`. */
     readonly setRelay: (dialer: MeshRelayDialer) => Effect.Effect<void>;
+    /** Opens a channel this machine keeps for the far end to open streams in, at its addresses. */
+    readonly openStanding: (
+      fingerprint: string,
+      options: MeshStandingOptions & { readonly onClosed: (channel: MeshChannel) => void },
+    ) => Effect.Effect<MeshChannel, MeshChannelError>;
+    /** Takes a channel the identity of `fingerprint` keeps here, proved, as a route to it. */
+    readonly adoptInbound: (fingerprint: string, channel: MeshChannel) => Effect.Effect<void>;
   }
 >()("t3/mesh/MeshChannels/MeshChannelPaths") {}
 
@@ -649,6 +722,16 @@ export const layer = Layer.unwrap(
             yield* Effect.sync(() => {
               relay = dialer;
             });
+          }),
+          openStanding: Effect.fn("MeshChannels.openStanding")(function* (fingerprint, standing) {
+            const { onClosed, ...rest } = standing;
+            return yield* Effect.tryPromise({
+              try: () => channels.openStanding(fingerprint, rest, onClosed),
+              catch: (error) => (isMeshChannelError(error) ? error : channelError("unreachable")),
+            });
+          }),
+          adoptInbound: Effect.fn("MeshChannels.adoptInbound")(function* (fingerprint, channel) {
+            yield* Effect.sync(() => channels.adoptInbound(fingerprint, channel));
           }),
         }),
       ),
