@@ -34,6 +34,7 @@ function webSocketLink(cuts: ReadonlySet<number>) {
     resolve(chunk);
   };
   const ws = meshWebSocketTransport({
+    binaryType: "blob",
     send: (data) => {
       toResponder.push(data);
       queueMicrotask(feedResponder);
@@ -154,12 +155,41 @@ describe("the WebSocket transport", () => {
   const socket = () => {
     const sent: Array<Uint8Array> = [];
     const closes: Array<number> = [];
-    const ws = meshWebSocketTransport({
-      send: (data) => sent.push(data),
-      close: (code) => closes.push(code),
-    });
-    return { ws, sent, closes };
+    const port = {
+      binaryType: "blob" as "blob" | "arraybuffer",
+      send: (data: Uint8Array<ArrayBuffer>) => sent.push(data),
+      close: (code: number) => closes.push(code),
+    };
+    const ws = meshWebSocketTransport(port);
+    return { ws, sent, closes, port };
   };
+
+  it("asks its socket for binary messages as ArrayBuffers, the browser default being Blobs", () => {
+    expect(socket().port.binaryType).toBe("arraybuffer");
+  });
+
+  it("reads binary data in every buffer form it can arrive as", async () => {
+    const { ws } = socket();
+    const shared = new SharedArrayBuffer(2);
+    new Uint8Array(shared).set([5, 6]);
+    ws.message(Uint8Array.of(1, 2).buffer);
+    ws.message(new DataView(Uint8Array.of(3, 4).buffer));
+    ws.message(shared);
+    const reads = [await ws.transport.read(), await ws.transport.read(), await ws.transport.read()];
+    expect(reads.map((bytes) => [...(bytes ?? [])])).toEqual([
+      [1, 2],
+      [3, 4],
+      [5, 6],
+    ]);
+  });
+
+  it("closes with 4003 on data it cannot read synchronously, never reading it as empty", async () => {
+    const { ws, closes } = socket();
+    const read = ws.transport.read();
+    ws.message(new Blob([Uint8Array.of(1)]));
+    await expect(read).rejects.toMatchObject({ reason: "text_message" });
+    expect(closes).toEqual([MeshWebSocketCloseCode.textMessage]);
+  });
 
   it("closes a text message with 4003 and fails the reader", async () => {
     const { ws, closes } = socket();
