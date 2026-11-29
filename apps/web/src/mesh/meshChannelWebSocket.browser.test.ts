@@ -16,14 +16,15 @@ import type {
   MeshResponderOptions,
   MeshResponderProbe,
 } from "../../test/meshChannelResponder";
+import { MESH_MAX_MESSAGE_BYTES, meshMessageCuts } from "../../test/meshMessageCuts";
 
 declare module "vite-plus/test/browser" {
   interface BrowserCommands {
     /** Defined in vite.config.ts. A Node responder speaking the mesh channel inside a WebSocket. */
     startMeshResponder: (options?: MeshResponderOptions) => Promise<MeshResponderAddress>;
-    stopMeshResponder: () => Promise<void>;
-    meshResponderCloseCodes: () => Promise<ReadonlyArray<number>>;
-    probeMeshResponder: (probe: MeshResponderProbe) => Promise<number>;
+    stopMeshResponder: (id: string) => Promise<void>;
+    meshResponderCloseCodes: (id: string) => Promise<ReadonlyArray<number>>;
+    probeMeshResponder: (id: string, probe: MeshResponderProbe) => Promise<number>;
   }
 }
 
@@ -31,11 +32,9 @@ declare module "vite-plus/test/browser" {
 const CLOSE_TEXT_MESSAGE = 4003;
 const CLOSE_CHANNEL_VIOLATION = 4008;
 const CLOSE_MESSAGE_TOO_BIG = 4009;
-// One whole record: its two-byte length and the largest Noise message.
-const MAX_MESSAGE_BYTES = 2 + 65_535;
 
 /**
- * Opens a channel with the shared initiator code through the WebSocket API. Writes in one turn go out together, cut one byte in and then at most one record per message, so the responder reads a header split across messages and several records in one message. `failure` rejects with the close code and reason whenever the connection ends, so a broken channel fails at once with its cause rather than as a timeout.
+ * Opens a channel with the shared initiator code through the WebSocket API. Writes in one turn go out together, cut as `meshMessageCuts` describes, so the responder reads split headers of small and large records and several records in one message. `failure` rejects with the close code and reason whenever the connection ends, so a refused channel fails with its cause; a reader that waits for bytes that never come closes nothing and fails as the test timeout.
  */
 const openChannel = (address: MeshResponderAddress) => {
   const opened = Promise.withResolvers<MeshChannel>();
@@ -51,18 +50,9 @@ const openChannel = (address: MeshResponderAddress) => {
   socket.binaryType = "arraybuffer";
   let queued: Array<Uint8Array> = [];
   const flush = () => {
-    const bytes = new Uint8Array(queued.reduce((total, part) => total + part.length, 0));
-    let offset = 0;
-    for (const part of queued) {
-      bytes.set(part, offset);
-      offset += part.length;
-    }
+    const records = queued;
     queued = [];
-    const first = bytes.length > 1 ? 1 : 0;
-    if (first > 0) socket.send(bytes.slice(0, first));
-    for (let at = first; at < bytes.length; at += MAX_MESSAGE_BYTES) {
-      socket.send(bytes.slice(at, at + MAX_MESSAGE_BYTES));
-    }
+    for (const message of meshMessageCuts(records)) socket.send(message);
   };
   const send = (bytes: Uint8Array) => {
     if (queued.length === 0) queueMicrotask(flush);
@@ -81,7 +71,7 @@ const openChannel = (address: MeshResponderAddress) => {
   );
   socket.addEventListener("message", (event) => {
     if (!(event.data instanceof ArrayBuffer)) return refuse(CLOSE_TEXT_MESSAGE, "text message");
-    if (event.data.byteLength > MAX_MESSAGE_BYTES) {
+    if (event.data.byteLength > MESH_MAX_MESSAGE_BYTES) {
       return refuse(CLOSE_MESSAGE_TOO_BIG, "message over one record");
     }
     for (const record of split.push(new Uint8Array(event.data))) {
@@ -177,21 +167,24 @@ describe("the mesh channel inside a browser WebSocket", () => {
       expect(received.length).toBeGreaterThan(1);
     } finally {
       dialled.close();
-      await commands.stopMeshResponder();
+      await commands.stopMeshResponder(address.id);
     }
   });
 
-  it("refuses a text message with its own close code", async () => {
-    const address = await commands.startMeshResponder({ textFirst: true });
+  it.each([
+    [{ textFirst: true }, CLOSE_TEXT_MESSAGE, "text message"],
+    [{ oversizedFirst: true }, CLOSE_MESSAGE_TOO_BIG, "message over one record"],
+  ] as const)("refuses %o with its own close code", async (options, code, reason) => {
+    const address = await commands.startMeshResponder(options);
     const dialled = openChannel(address);
     try {
-      await expect(dialled.opened).rejects.toThrow(`(${CLOSE_TEXT_MESSAGE}: text message)`);
+      await expect(dialled.opened).rejects.toThrow(`(${code}: ${reason})`);
       // The close frame reaches the responder after the page's close event, with no event to await.
       await vi.waitFor(async () =>
-        expect(await commands.meshResponderCloseCodes()).toEqual([CLOSE_TEXT_MESSAGE]),
+        expect(await commands.meshResponderCloseCodes(address.id)).toEqual([code]),
       );
     } finally {
-      await commands.stopMeshResponder();
+      await commands.stopMeshResponder(address.id);
     }
   });
 
@@ -208,11 +201,11 @@ describe("the mesh channel inside a browser WebSocket", () => {
     ["interleaved-message", 1002],
     ["oversized-message", 1009],
   ] as const)("the fixture answers a %s probe with %i", async (probe, code) => {
-    await commands.startMeshResponder();
+    const { id } = await commands.startMeshResponder();
     try {
-      expect(await commands.probeMeshResponder(probe)).toBe(code);
+      expect(await commands.probeMeshResponder(id, probe)).toBe(code);
     } finally {
-      await commands.stopMeshResponder();
+      await commands.stopMeshResponder(id);
     }
   });
 });
