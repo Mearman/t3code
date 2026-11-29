@@ -27,7 +27,9 @@ export interface MeshHttpRequest {
   readonly url: string;
   /** End-to-end fields only: the client owns `host`, framing and the hop-by-hop fields. */
   readonly headers?: HttpHeaders;
-  /** Bytes go with a content-length; an iterable goes chunked, as it yields, and one that throws fails the request as `body_failed`. */
+  /**
+   * Bytes go with a content-length; an iterable goes chunked, as it yields, and one that throws fails the request as `body_failed`. Neither is copied: the caller leaves each `Uint8Array` unchanged until the request settles, as `ByteStream.write` requires. An upload the exchange no longer needs is stopped by calling the iterator's `return`.
+   */
   readonly body?: Uint8Array | AsyncIterable<Uint8Array>;
   /** Aborting resets the stream and fails the request, or its body if the head has come. */
   readonly signal?: MeshAbortSignal;
@@ -234,20 +236,31 @@ async function exchange(
       return void (sent = true);
     }
     const source = body[Symbol.asyncIterator]();
-    while (true) {
-      // A failure or a response elsewhere settles the exchange; the upload stops with it.
-      if (finished) break;
-      let step: IteratorResult<Uint8Array>;
-      try {
-        step = await source.next();
-      } catch (error) {
-        throw new MeshHttpError({ reason: "body_failed", detail: String(error) });
+    // Whatever ends the upload early (the exchange settling, a failed write) finalises the source, so the caller's generator runs its `finally`; a source that ran out or threw is done already.
+    let done = false;
+    try {
+      while (true) {
+        // A failure or a response elsewhere settles the exchange; the upload stops with it.
+        if (finished) break;
+        let step: IteratorResult<Uint8Array>;
+        try {
+          step = await source.next();
+        } catch (error) {
+          done = true;
+          throw new MeshHttpError({ reason: "body_failed", detail: String(error) });
+        }
+        if (step.done === true) {
+          done = true;
+          break;
+        }
+        // The exchange may have settled while the source was producing this chunk.
+        if (finished) break;
+        if (step.value.length > 0) await stream.write(encodeHttpChunk(step.value));
       }
-      if (step.done === true) break;
-      if (step.value.length > 0) await stream.write(encodeHttpChunk(step.value));
+    } finally {
+      if (!done) await source.return?.();
     }
-    // An upload given up on (a failure, or a response before it was sent) stops pulling the source.
-    if (finished) return void (await source.return?.());
+    if (finished) return;
     await stream.write(HTTP_LAST_CHUNK);
     sent = true;
   })().catch((error: unknown) => {
@@ -281,7 +294,8 @@ async function exchange(
     const named = httpHeaderValues(finalHead.headers, "upgrade")
       .flatMap((value) => value.split(","))
       .map((token) => token.replace(/^[\t ]+|[\t ]+$/gu, "").toLowerCase());
-    if (upgrade === undefined || !named.includes(upgrade.toLowerCase())) {
+    // The 101 switches to the one protocol asked for (RFC 9110 section 7.8), named in any case.
+    if (upgrade === undefined || named.length !== 1 || named[0] !== upgrade.toLowerCase()) {
       throw fail(
         new MeshHttpError({ reason: "malformed", detail: "The 101 upgrades to another protocol." }),
       );
