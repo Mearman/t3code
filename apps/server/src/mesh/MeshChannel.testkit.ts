@@ -611,7 +611,6 @@ export const rawChannel = (
     ),
   );
 
-/** Whether the connection closed within `ms` of real time, whatever the test clock says. */
 /** Real time a test waits for an answer that a broken responder never gives, so it fails on its assertion. */
 export const ANSWER_WITHIN_MS = 5_000;
 
@@ -625,6 +624,7 @@ export const settlesWithin = <A>(promise: Promise<A>, ms: number, fallback: A) =
     ),
   ]);
 
+/** Whether the connection closed within `ms` of real time, whatever the test clock says. */
 export const closesWithin = (raw: RawChannel, ms: number) =>
   Effect.promise(() =>
     Promise.race([
