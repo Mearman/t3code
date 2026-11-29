@@ -58,7 +58,7 @@ describe("a fault on this side during the handshake", () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();
     serveResponder(b.transport, { ...pinned, features: 0 });
-    // Deriving this side's ephemeral public key reads nothing the responder sent; an agreement that throws is, by the provider contract, the responder's key refused.
+    // Deriving this side's ephemeral public key reads nothing the responder sent; an agreement that throws is internal too, tested apart below.
     const crypto: MeshCrypto = {
       ...seededRandom().crypto,
       x25519PublicKey: () => {
