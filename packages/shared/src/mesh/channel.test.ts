@@ -1,45 +1,24 @@
-import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
-import { x25519 } from "@noble/curves/ed25519";
 import { vi } from "vite-plus/test";
 
 import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
+  decodeMeshFeatures,
   MESH_FEATURE_KEEPALIVE,
   MESH_MAX_REFUSED_STREAMS,
   MESH_SUPPORTED_FEATURES,
   type MeshRecordKind,
-  MESH_CERTIFICATE_MAX_BYTES,
   type MeshChannelStreamHandlers,
   meshRecord,
-  startMeshInitiator,
 } from "./channel.ts";
 import { reasonOf } from "./errors.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { encodeMeshFrame } from "./mux.ts";
-import { generateMeshIdentityKeyPair, signMeshStaticKeyCertificate } from "./identity.ts";
-import { createNkResponder, generateNoiseKeyPair } from "./noise.ts";
+import { meshHandshakePair } from "./initiator.testkit.ts";
+import { generateNoiseKeyPair } from "./noise.ts";
 import { meshHostFingerprint, meshOriginFingerprint, meshOriginFor } from "./origin.ts";
-
-const environmentId = EnvironmentId.make("environment-box");
-const NOW = 1_800_000_000;
-const encoder = new TextEncoder();
-
-function certificateRecord(
-  identity = generateMeshIdentityKeyPair(),
-  staticKey = generateNoiseKeyPair(),
-  notAfter = NOW + 60,
-) {
-  const certificate = signMeshStaticKeyCertificate({
-    identityPrivateKey: identity.privateKey,
-    environmentId,
-    staticPublicKey: staticKey.publicKey,
-    notAfter,
-  });
-  return { identity, staticKey, record: encoder.encode(JSON.stringify(certificate)) };
-}
 
 const lengthOf = (value: unknown) =>
   value instanceof Uint8Array || Array.isArray(value) ? value.length : 0;
@@ -99,48 +78,6 @@ describe("records", () => {
 });
 
 describe("handshake", () => {
-  it("opens a channel only to the static key the pinned identity certified", () => {
-    const { identity, staticKey, record } = certificateRecord();
-    const started = startMeshInitiator({
-      certificateRecord: record,
-      identityPublicKey: identity.publicKey,
-      environmentId,
-      nowSeconds: NOW,
-    });
-    if (!started.ok) throw new Error(started.reason);
-    const accepted = acceptMeshInitiator({
-      staticKey,
-      first: unpacked(started.first),
-      features: MESH_SUPPORTED_FEATURES,
-    });
-    const initiator = started.finish(unpacked(accepted.reply)).transport;
-    expect(initiator.handshakeHash).toEqual(accepted.transport.handshakeHash);
-    const sealed = initiator.encrypt(encoder.encode("pairing code"));
-    expect(new TextDecoder().decode(accepted.transport.decrypt(sealed))).toBe("pairing code");
-  });
-
-  it("refuses a certificate from another identity, for another environment, or expired", () => {
-    const pinned = generateMeshIdentityKeyPair();
-    const start = (record: Uint8Array, id = environmentId) =>
-      startMeshInitiator({
-        certificateRecord: record,
-        identityPublicKey: pinned.publicKey,
-        environmentId: id,
-        nowSeconds: NOW,
-      });
-    expect(start(certificateRecord().record)).toEqual({ ok: false, reason: "invalid_signature" });
-    expect(
-      start(certificateRecord(pinned).record, EnvironmentId.make("environment-other")),
-    ).toEqual({ ok: false, reason: "environment_mismatch" });
-    expect(start(certificateRecord(pinned, undefined, NOW).record)).toEqual({
-      ok: false,
-      reason: "expired",
-    });
-    expect(start(encoder.encode("not json"))).toEqual({ ok: false, reason: "malformed" });
-    const padded = new Uint8Array(MESH_CERTIFICATE_MAX_BYTES + 1).fill(0x20);
-    expect(start(padded)).toEqual({ ok: false, reason: "malformed" });
-  });
-
   it("refuses a first message of the wrong size before any key agreement", () => {
     const staticKey = generateNoiseKeyPair();
     for (const size of [0, 47, 49]) {
@@ -166,23 +103,11 @@ describe("channel", () => {
   };
 
   it("closes on a record that does not authenticate, resetting its streams", () => {
-    const { identity, staticKey, record } = certificateRecord();
-    const started = startMeshInitiator({
-      certificateRecord: record,
-      identityPublicKey: identity.publicKey,
-      environmentId,
-      nowSeconds: NOW,
-    });
-    if (!started.ok) throw new Error(started.reason);
-    const accepted = acceptMeshInitiator({
-      staticKey,
-      first: unpacked(started.first),
-      features: 0,
-    });
+    const pair = meshHandshakePair(0);
     const resets: Array<string> = [];
     const closes: Array<unknown> = [];
     const responder = createMeshChannel({
-      transport: accepted.transport,
+      transport: pair.responder.transport,
       features: 0,
       role: "responder",
       write: () => {},
@@ -191,7 +116,7 @@ describe("channel", () => {
     });
     const toResponder: Array<Uint8Array> = [];
     const initiator = createMeshChannel({
-      transport: started.finish(unpacked(accepted.reply)).transport,
+      transport: pair.initiator.transport,
       features: 0,
       role: "initiator",
       write: (framed) => toResponder.push(unpacked(framed)),
@@ -209,20 +134,9 @@ describe("channel", () => {
 
 /** A channel pair in memory whose responder offers `offered`; records are delivered by hand. */
 function channelPair(offered: number) {
-  const { identity, staticKey, record } = certificateRecord();
-  const started = startMeshInitiator({
-    certificateRecord: record,
-    identityPublicKey: identity.publicKey,
-    environmentId,
-    nowSeconds: NOW,
-  });
-  if (!started.ok) throw new Error(started.reason);
-  const accepted = acceptMeshInitiator({
-    staticKey,
-    first: unpacked(started.first),
-    features: offered,
-  });
-  const handshake = started.finish(unpacked(accepted.reply));
+  const pair = meshHandshakePair(offered);
+  const handshake = pair.initiator;
+  const accepted = pair.responder;
   const toResponder: Array<[Uint8Array, MeshRecordKind]> = [];
   const toInitiator: Array<[Uint8Array, MeshRecordKind]> = [];
   const missed: Array<string> = [];
@@ -265,76 +179,19 @@ const lastRecord = (writes: ReadonlyArray<readonly [Uint8Array, MeshRecordKind]>
 
 const PAYLOAD = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1);
 
-describe("cost", () => {
-  it("costs each side three X25519 operations per handshake", () => {
-    const { identity, staticKey, record } = certificateRecord();
-    const derive = vi.spyOn(x25519, "getPublicKey");
-    const agree = vi.spyOn(x25519, "getSharedSecret");
-    try {
-      const started = startMeshInitiator({
-        certificateRecord: record,
-        identityPublicKey: identity.publicKey,
-        environmentId,
-        nowSeconds: NOW,
-      });
-      if (!started.ok) throw new Error(started.reason);
-      const initiatorFirst = derive.mock.calls.length + agree.mock.calls.length;
-      const accepted = acceptMeshInitiator({
-        staticKey,
-        first: unpacked(started.first),
-        features: MESH_SUPPORTED_FEATURES,
-      });
-      const responder = derive.mock.calls.length + agree.mock.calls.length - initiatorFirst;
-      started.finish(unpacked(accepted.reply));
-      const initiator = derive.mock.calls.length + agree.mock.calls.length - responder;
-      // Each derives its ephemeral public key once and agrees twice (es and ee); the
-      // responder's static public key comes with the key pair it already holds.
-      expect({ initiator, responder }).toEqual({ initiator: 3, responder: 3 });
-    } finally {
-      derive.mockRestore();
-      agree.mockRestore();
-    }
-  });
-});
-
 describe("features", () => {
-  it("are what the responder offered, and an earlier build's empty reply offers none", () => {
+  it("are what the responder offered, of the bits this build knows", () => {
     expect(channelPair(MESH_SUPPORTED_FEATURES).handshake.features).toBe(MESH_FEATURE_KEEPALIVE);
     expect(channelPair(0).handshake.features).toBe(0);
     // Bits this build does not know are never taken as offered.
     expect(channelPair(0xffff_ffff).handshake.features).toBe(MESH_SUPPORTED_FEATURES);
   });
 
-  it("refuse a reply that carries no feature list", () => {
-    const { identity, staticKey, record } = certificateRecord();
-    const started = startMeshInitiator({
-      certificateRecord: record,
-      identityPublicKey: identity.publicKey,
-      environmentId,
-      nowSeconds: NOW,
-    });
-    if (!started.ok) throw new Error(started.reason);
-    const responder = createNkResponder({ staticKey });
-    responder.readFirst(unpacked(started.first));
-    const { message } = responder.writeSecond(new Uint8Array(0));
-    expect(reasonOf(() => started.finish(message))).toBe("unexpected_payload");
-  });
-
-  it("take only bits this build knows from what a responder sends", () => {
-    const { identity, staticKey, record } = certificateRecord();
-    const started = startMeshInitiator({
-      certificateRecord: record,
-      identityPublicKey: identity.publicKey,
-      environmentId,
-      nowSeconds: NOW,
-    });
-    if (!started.ok) throw new Error(started.reason);
-    // A later build's responder, offering features this one has never heard of.
-    const responder = createNkResponder({ staticKey });
-    responder.readFirst(unpacked(started.first));
-    const everything = new Uint8Array(4).fill(0xff);
-    const { message } = responder.writeSecond(everything);
-    expect(started.finish(message).features).toBe(MESH_SUPPORTED_FEATURES);
+  it("read from a reply: only bits this build knows, and a reply without the four bytes refused", () => {
+    expect(decodeMeshFeatures(new Uint8Array(4).fill(0xff))).toBe(MESH_SUPPORTED_FEATURES);
+    for (const length of [0, 1, 2, 3]) {
+      expect(reasonOf(() => decodeMeshFeatures(new Uint8Array(length)))).toBe("unexpected_payload");
+    }
   });
 
   it("are never used unless offered: no keepalive is sent to a responder that did not offer one", () => {

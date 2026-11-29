@@ -3,6 +3,7 @@ import { vi } from "vite-plus/test";
 
 import {
   createMeshRecordReader,
+  MESH_CERTIFICATE_MAX_BYTES,
   MESH_FEATURE_KEEPALIVE,
   MESH_MAX_REFUSED_STREAMS,
   meshRecord,
@@ -251,6 +252,21 @@ describe("what the responder sends", () => {
     });
   });
 
+  it("is refused as a certificate when it is not JSON, and nothing is written", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, {
+      ...pinned,
+      certificate: meshRecord(encoder.encode("not json")),
+      features: 0,
+    });
+    const failure = await failureOf(openInitiator(a.transport, pinned.identity.publicKey).opening);
+    expect({ failure, written: a.written.length }).toEqual({
+      failure: "identity_refused",
+      written: 0,
+    });
+  });
+
   it("is refused as a certificate when longer than the certificate bound, unread", async () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();
@@ -261,7 +277,9 @@ describe("what the responder sends", () => {
       notAfter: NOW + 60,
     });
     // A genuine certificate padded past the bound with whitespace JSON ignores.
-    const padded = encoder.encode(`${JSON.stringify(certificate)}${" ".repeat(1024)}`);
+    const padded = encoder.encode(
+      `${JSON.stringify(certificate)}${" ".repeat(MESH_CERTIFICATE_MAX_BYTES)}`,
+    );
     serveResponder(b.transport, { ...pinned, certificate: meshRecord(padded), features: 0 });
     const failure = await failureOf(openInitiator(a.transport, pinned.identity.publicKey).opening);
     expect({ failure, written: a.written.length }).toEqual({
