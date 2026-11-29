@@ -1,16 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - The channel's upgrade hands over a Node socket.
-import * as NodeCrypto from "node:crypto";
 import type * as NodeStream from "node:stream";
 
-import { type MeshCrypto, nobleMeshCrypto } from "@t3tools/shared/mesh/crypto";
 import type { MeshRecordTransport } from "@t3tools/shared/mesh/transport";
-
-/** The shared primitives with Node's CSPRNG as their only randomness. */
-export const nodeMeshCrypto: MeshCrypto = nobleMeshCrypto((length) => {
-  const bytes = new Uint8Array(length);
-  NodeCrypto.randomFillSync(bytes);
-  return bytes;
-});
 
 /**
  * The socket a `t3-mesh` upgrade answered with, as a record transport. `head` is what arrived with the 101 and is read first. The channel's own credit bounds what the peer may send, so the socket is not paused.

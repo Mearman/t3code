@@ -14,7 +14,7 @@ import { createNkInitiatorWith, generateNoiseKeyPair } from "@t3tools/shared/mes
 import * as Effect from "effect/Effect";
 
 import * as MeshChannelKey from "./MeshChannelKey.ts";
-import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
 import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 const environmentId = EnvironmentId.make("environment-channel-pair");

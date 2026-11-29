@@ -31,7 +31,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
-import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
 import { MeshChannelLimits } from "./MeshChannelRoute.ts";
 import {
   certified,

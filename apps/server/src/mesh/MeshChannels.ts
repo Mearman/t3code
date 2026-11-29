@@ -35,7 +35,8 @@ import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
-import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
+import { meshSocketTransport } from "./MeshSocketTransport.ts";
 import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);

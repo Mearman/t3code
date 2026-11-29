@@ -9,6 +9,7 @@ import {
 
 export {
   generateNoiseKeyPair,
+  NOISE_KEY_BYTES,
   NOISE_MAX_MESSAGE_BYTES,
   NOISE_MAX_PLAINTEXT_BYTES,
   type NoiseKeyPair,

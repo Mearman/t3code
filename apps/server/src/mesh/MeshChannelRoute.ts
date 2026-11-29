@@ -34,6 +34,7 @@ import type * as Socket from "effect/socket/Socket";
 import { resolveClientIpAddress } from "../auth/utils.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
 import {
   admitsMeshOrigin,
   MeshChannelOrigins,
@@ -47,7 +48,6 @@ import {
   type MeshRecordPipeError,
   socketClosed,
 } from "./MeshChannelWebSocket.ts";
-import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import { MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 /** One pool's bounds: channels at once in total and from one source. */

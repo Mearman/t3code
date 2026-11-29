@@ -4,14 +4,18 @@ import {
   type MeshStaticKeyCertificate,
   signMeshStaticKeyCertificate,
 } from "@t3tools/shared/mesh/identity";
-import { type NoiseKeyPair, noiseKeyPairFromPrivateKey } from "@t3tools/shared/mesh/noise";
+import {
+  NOISE_KEY_BYTES,
+  type NoiseKeyPair,
+  noiseKeyPairFromPrivateKey,
+} from "@t3tools/shared/mesh/noise";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
-import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as MeshIdentity from "./MeshIdentity.ts";
@@ -59,13 +63,15 @@ export const makeCertified = (
   environmentId: EnvironmentId,
 ) =>
   // Drawn from Node's CSPRNG, as every mesh key is, not noble's own source.
-  make(noiseKeyPairFromPrivateKey(nodeMeshCrypto.randomBytes(32)), (staticPublicKey, notAfter) =>
-    signMeshStaticKeyCertificate({
-      identityPrivateKey: identity.privateKey,
-      environmentId,
-      staticPublicKey,
-      notAfter,
-    }),
+  make(
+    noiseKeyPairFromPrivateKey(nodeMeshCrypto.randomBytes(NOISE_KEY_BYTES)),
+    (staticPublicKey, notAfter) =>
+      signMeshStaticKeyCertificate({
+        identityPrivateKey: identity.privateKey,
+        environmentId,
+        staticPublicKey,
+        notAfter,
+      }),
   );
 
 export const layer = Layer.effect(

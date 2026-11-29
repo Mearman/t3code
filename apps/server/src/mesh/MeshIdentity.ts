@@ -1,4 +1,5 @@
 import {
+  MESH_IDENTITY_KEY_BYTES,
   meshIdentityFingerprint,
   meshIdentityKeyPairFromPrivateKey,
   type MeshIdentityKeyPair,
@@ -10,7 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import { nodeMeshCrypto } from "./MeshSocketTransport.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
 
 // Separate from the relay signing key, so rotating or losing one leaves the other.
 const MESH_IDENTITY_PRIVATE_KEY = "mesh-identity-ed25519-private-key";
@@ -29,7 +30,9 @@ export const getOrCreateMeshIdentity = Effect.fn("MeshIdentity.getOrCreate")(fun
   const existing = yield* secrets.get(MESH_IDENTITY_PRIVATE_KEY);
   if (Option.isSome(existing)) return yield* fromStored(existing.value);
   // Drawn from Node's CSPRNG, as every mesh key is, not noble's own source.
-  const created = meshIdentityKeyPairFromPrivateKey(nodeMeshCrypto.randomBytes(32));
+  const created = meshIdentityKeyPairFromPrivateKey(
+    nodeMeshCrypto.randomBytes(MESH_IDENTITY_KEY_BYTES),
+  );
   return yield* secrets.create(MESH_IDENTITY_PRIVATE_KEY, created.privateKey).pipe(
     Effect.as(created),
     // Another start won the race: its key is the identity, and a key once created stays.
