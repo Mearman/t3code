@@ -297,11 +297,13 @@ it.effect("prices the open route fully even while other routes take the whole bu
       expect(yield* askThrough(a, identity)).toBe(200);
       // The open route reaches a full window of handshakes within that many rounds, and is
       // handshaken again once its price is older than the re-pricing interval.
+      // The layer's own ticks may add a pricing handshake of their own, so this is a floor.
       for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
-      expect(live.connections()).toBe(PRICING_ROUNDS);
+      const priced = live.connections();
+      expect(priced).toBeGreaterThanOrEqual(PRICING_ROUNDS);
       const repriceRounds = Math.ceil(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS);
       for (let round = 0; round < repriceRounds; round++) yield* nextRound(a);
-      expect(live.connections()).toBeGreaterThan(PRICING_ROUNDS);
+      expect(live.connections()).toBeGreaterThan(priced);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -794,19 +796,24 @@ it.effect("keeps routing state for a bounded number of machines, dropping idle o
 it.effect("measures a machine again once a request uses it after its window lapsed", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine({ features: 0 });
+      // Long-lived and without keepalive, so only measuring can find the route below dark.
+      const { identity, b, a } = yield* routedMachine(
+        { ...LONG_LIVED, features: 0 },
+        { quickProbe: true },
+      );
       const live = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, live.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
       yield* TestClock.adjust(MeshChannels.MESH_IN_USE_WINDOW);
       yield* a.channels.probe;
-      // A request puts it back in use, so the next round measures it again.
-      expect(yield* askAfterClose(a, identity)).toBe(200);
-      const sent = bytesSent(live);
-      const connections = live.connections();
-      yield* nextRound(a);
-      expect(bytesSent(live) + live.connections()).toBeGreaterThan(sent + connections);
+      // A request puts it back in use; then its route goes dark under the open channel.
+      expect(yield* askThrough(a, identity)).toBe(200);
+      live.goDark();
+      // Measured again, the route is found down and its channel closed.
+      const closed = live.nextClose();
+      for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
+      expect(yield* settlesWithin(closed, SETTLE_MS)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
