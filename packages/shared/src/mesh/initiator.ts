@@ -11,6 +11,7 @@ import {
   parseMeshCertificate,
 } from "./channel.ts";
 import type { MeshCrypto } from "./crypto.ts";
+import { MeshProtocolError } from "./errors.ts";
 import { verifyMeshStaticKeyCertificate } from "./identity.ts";
 import { MESH_KEEPALIVE_INTERVAL_MS } from "./keepalive.ts";
 import { createNkInitiatorWith, type NkInitiator } from "./noise.ts";
@@ -67,8 +68,12 @@ export interface MeshInitiatorOptions {
   readonly onClose: (channel: MeshChannel, violation: unknown) => void;
 }
 
-// Each hook runs in its own microtask, so one that throws can neither be read as the responder's violation nor stop the channel's own bookkeeping; its error surfaces as the caller's, as a throwing event listener's does.
+// Each hook runs in its own microtask, so one that throws can neither be read as the responder's violation nor stop the channel's own bookkeeping. Its error is the caller's and is thrown from that microtask, as a throwing event listener's is: in Node, an uncaught exception that ends the process unless the caller handles `uncaughtException`.
 const callHook = (hook: () => void) => queueMicrotask(hook);
+
+const isMeshProtocolError = Schema.is(MeshProtocolError);
+/** A protocol error the peer's bytes caused, as against a failure on this side. */
+const isPeerViolation = (error: unknown) => isMeshProtocolError(error) && error.channelFatal;
 
 const describeError = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
@@ -109,7 +114,7 @@ type Phase =
   | { readonly step: "done" };
 
 /**
- * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, and `drain` and `ticket` notices reach the caller. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport, whatever throws on the way: a primitive, the timer or the transport is `internal`. Hooks run in their own microtasks, so a hook that throws is the caller's error and never the responder's violation.
+ * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, and `drain` and `ticket` notices reach the caller. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport: until the channel is handed over, anything on this side that throws (a primitive, the timer, the transport, an unusable pinned key or clock reading) is `internal`. Hooks run in their own microtasks, so a hook that throws is the caller's error and never the responder's violation; that error, like one a caller's transport throws after the hand-over, is thrown from its microtask, which in Node is an uncaught exception that ends the process unless the caller handles `uncaughtException`.
  */
 export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshChannel> {
   const { transport } = options;
@@ -128,13 +133,12 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       transport.reset(reason);
     };
 
-    // Anything that throws outside the channel's own handling ends here. Before the channel is handed over it fails the opening; after, only a caller's transport can throw, and its error is the caller's.
+    // Anything that throws outside the channel's own handling ends here. Before the channel is handed over it fails the opening; after, only a caller's transport can throw, and its error is the caller's, thrown from a microtask (in Node, an uncaught exception that ends the process unless handled). The keepalive starts only in the step that hands the channel over, so nothing here has one to stop.
     const fault = (cause: unknown) => {
       if (settled)
         return callHook(() => {
           throw cause;
         });
-      stopKeepalive?.();
       phase = { step: "done" };
       settled = true;
       reject(
@@ -187,6 +191,13 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         },
         options.crypto,
       );
+      // A pinned key of the wrong length or a clock reading that is not whole seconds is this side's input, not the responder's doing.
+      if (!verified.ok && verified.reason === "invalid_input") {
+        throw new MeshInitiatorError({
+          failure: "internal",
+          detail: "The pinned identity key or the clock reading is not usable.",
+        });
+      }
       if (!verified.ok) {
         return refuse(
           new MeshInitiatorError({
@@ -211,8 +222,9 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       let established: ReturnType<NkInitiator["readSecond"]>;
       try {
         established = nk.readSecond(record);
-      } catch {
-        // Only the holder of the certified static key can answer the first message.
+      } catch (error) {
+        // Only the holder of the certified static key can answer the first message; anything else that throws here is this side's, and the pump reports it as internal.
+        if (!isPeerViolation(error)) throw error;
         return refuse(
           new MeshInitiatorError({
             failure: "identity_refused",
@@ -224,8 +236,9 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       let features: number;
       try {
         features = decodeMeshFeatures(established.payload);
-      } catch {
+      } catch (error) {
         // The reply authenticated, so this is the certified key's holder sending a bad feature list.
+        if (!isPeerViolation(error)) throw error;
         return refuse(
           new MeshInitiatorError({
             failure: "malformed_reply",
