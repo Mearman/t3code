@@ -3,7 +3,8 @@ import * as NodeStream from "node:stream";
 
 import { describe, expect, it } from "@effect/vitest";
 
-import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
+import { meshSocketTransport } from "./MeshSocketTransport.ts";
 
 describe("the Node socket transport", () => {
   it("destroys the socket on reset, whatever the reason", () => {

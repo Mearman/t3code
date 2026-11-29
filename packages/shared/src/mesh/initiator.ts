@@ -14,7 +14,7 @@ import type { MeshCrypto } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
 import { verifyMeshStaticKeyCertificate } from "./identity.ts";
 import { MESH_KEEPALIVE_INTERVAL_MS } from "./keepalive.ts";
-import { createNkInitiatorWith, type NkInitiator } from "./noise.ts";
+import { createNkInitiatorWith, type NkInitiator, NOISE_KEY_BYTES } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 const MeshInitiatorFailure = Schema.Literals([
@@ -79,14 +79,13 @@ const isPeerViolation = (error: unknown) => isMeshProtocolError(error) && error.
 
 const describeError = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
-const KEY_BYTES = 32;
 const TICKET_NOTICE = "ticket ";
 const decoder = new TextDecoder();
 
 function drawEphemeralKey(crypto: MeshCrypto): Uint8Array | MeshInitiatorError {
   let bytes: Uint8Array;
   try {
-    bytes = crypto.randomBytes(KEY_BYTES);
+    bytes = crypto.randomBytes(NOISE_KEY_BYTES);
   } catch (cause) {
     return new MeshInitiatorError({
       failure: "random_failed",
@@ -100,10 +99,10 @@ function drawEphemeralKey(crypto: MeshCrypto): Uint8Array | MeshInitiatorError {
       detail: "The random-bytes function gave something other than a Uint8Array.",
     });
   }
-  if (bytes.length !== KEY_BYTES) {
+  if (bytes.length !== NOISE_KEY_BYTES) {
     return new MeshInitiatorError({
       failure: "random_failed",
-      detail: `The random-bytes function gave ${bytes.length} bytes for ${KEY_BYTES}.`,
+      detail: `The random-bytes function gave ${bytes.length} bytes for ${NOISE_KEY_BYTES}.`,
     });
   }
   return bytes;

@@ -11,6 +11,7 @@ import {
 } from "./mux.ts";
 import {
   createNkResponderWith,
+  NOISE_KEY_BYTES,
   NOISE_MAX_MESSAGE_BYTES,
   type NoiseKeyPair,
   type NoiseTransport,
@@ -141,13 +142,12 @@ function parseCertificate(record: Uint8Array): unknown {
   }
 }
 
-const EPHEMERAL_KEY_BYTES = 32;
 
 // A source that fails, or gives other than the bytes asked for, is this side's fault: the handshake is refused without touching the initiator's bytes.
 function drawResponderKey(crypto: MeshCrypto): Uint8Array {
   let bytes: Uint8Array;
   try {
-    bytes = crypto.randomBytes(EPHEMERAL_KEY_BYTES);
+    bytes = crypto.randomBytes(NOISE_KEY_BYTES);
   } catch (cause) {
     throw new MeshProtocolError({
       reason: "invalid_input",
@@ -155,10 +155,10 @@ function drawResponderKey(crypto: MeshCrypto): Uint8Array {
     });
   }
   // The type promises bytes, but a JavaScript caller can hand back anything.
-  if (!(bytes instanceof Uint8Array) || bytes.length !== EPHEMERAL_KEY_BYTES) {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== NOISE_KEY_BYTES) {
     throw new MeshProtocolError({
       reason: "invalid_input",
-      detail: `The random-bytes function gave other than ${EPHEMERAL_KEY_BYTES} bytes.`,
+      detail: `The random-bytes function gave other than ${NOISE_KEY_BYTES} bytes.`,
     });
   }
   return bytes;

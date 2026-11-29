@@ -18,7 +18,9 @@ import { presenceMessage, signedMessage, uint64 } from "./signedMessage.ts";
 
 export { MESH_PRESENCE_MAX_LABEL_LENGTH, MESH_PRESENCE_MAX_URL_LENGTH, MESH_PRESENCE_MAX_URLS };
 
-const PUBLIC_KEY_BYTES = 32;
+/** The length of an Ed25519 key, private or public. */
+export const MESH_IDENTITY_KEY_BYTES = 32;
+const PUBLIC_KEY_BYTES = MESH_IDENTITY_KEY_BYTES;
 const SIGNATURE_BYTES = 64;
 const HANDSHAKE_HASH_BYTES = 32;
 const FINGERPRINT_BYTES = 20;

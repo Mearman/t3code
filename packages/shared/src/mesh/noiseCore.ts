@@ -9,7 +9,9 @@ import { MeshProtocolError } from "./errors.ts";
  */
 const NOISE_PROTOCOL_NAME = "Noise_NK_25519_ChaChaPoly_SHA256";
 export const NOISE_MAX_MESSAGE_BYTES = 65_535;
-const KEY_BYTES = 32;
+/** The length of an X25519 key, private or public. */
+export const NOISE_KEY_BYTES = 32;
+const KEY_BYTES = NOISE_KEY_BYTES;
 const TAG_BYTES = 16;
 export const NOISE_MAX_PLAINTEXT_BYTES = NOISE_MAX_MESSAGE_BYTES - TAG_BYTES;
 const EMPTY = new Uint8Array(0);
