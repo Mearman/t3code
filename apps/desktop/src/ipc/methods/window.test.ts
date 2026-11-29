@@ -371,6 +371,18 @@ describe("the main window's primary startup reports", () => {
     }).pipe(Effect.provide(primaryLayer(true, reloads)));
   });
 
+  it.effect("does not reload a page that is already being reloaded when it reports", () => {
+    const reloads: string[] = [];
+    return Effect.gen(function* () {
+      const { mainPage } = yield* DesktopState.DesktopState;
+      yield* primaryBecameReady;
+      const load = yield* startPage;
+      yield* Ref.update(mainPage, (page) => ({ ...page, reloadRequested: true }));
+      yield* report(load, true);
+      assert.deepEqual(reloads, []);
+    }).pipe(Effect.provide(primaryLayer(true, reloads)));
+  });
+
   it.effect("never reloads for a healthy page's report or a previous page's", () => {
     const reloads: string[] = [];
     return Effect.gen(function* () {
