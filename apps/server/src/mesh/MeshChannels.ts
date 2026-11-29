@@ -400,11 +400,7 @@ const makeMeshChannels = (options: {
       });
     };
     const forget = (closed?: MeshChannel) => {
-      if (closed !== undefined) {
-        live.delete(closed);
-        // Waiters see the close and fail, as a request on a closed channel does.
-        wake(closed);
-      }
+      if (closed !== undefined) live.delete(closed);
       uncache();
     };
     const opening = establish(route, key, { onClosed: forget, onDrain: drain });
@@ -462,6 +458,8 @@ const makeMeshChannels = (options: {
         waiting.set(channel, [...(waiting.get(channel) ?? []), resume]);
       });
     }
+    // A request waits only while every stream is taken, and each of those wakes it as it closes,
+    // the channel closing included.
     return send(channel, outgoing, body, () => {
       wake(channel);
       if (draining.has(channel) && channel.streams === 0) channel.close();
