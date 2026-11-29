@@ -754,6 +754,10 @@
     "./mesh/http1": {
       "types": "./src/mesh/http1.ts",
       "import": "./src/mesh/http1.ts"
+    },
+    "./mesh/httpClient": {
+      "types": "./src/mesh/httpClient.ts",
+      "import": "./src/mesh/httpClient.ts"
     }
   },
   "scripts": {
