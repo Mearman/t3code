@@ -23,6 +23,7 @@ import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
@@ -44,6 +45,7 @@ import {
   MESH_ANNOUNCE_INTERVAL,
   MESH_DISCOVERED_MAX_ENTRIES,
   MESH_DISCOVERED_MAX_PER_SOURCE,
+  MESH_DISCOVERED_SAVE_SPACING,
   MESH_DISCOVERED_TTL,
   readDiscoveredFile,
   trustDiscovered,
@@ -739,6 +741,75 @@ it.effect("drops forged statements and forgets machines no longer heard", () =>
       expect(yield* labelsOf(a)).toEqual(["Honest"]);
       yield* TestClock.adjust(Duration.sum(MESH_DISCOVERED_TTL, Duration.seconds(1)));
       expect(yield* labelsOf(a)).toEqual([]);
+    }),
+  ),
+);
+
+// Taken back by less than the presence skew allows, so statements issued at NOW_MS still verify.
+const WALL_STEP_BACK_MS = 30_000;
+
+it.effect("answers a query once the spacing has passed, even after the wall clock went back", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const bus = yield* makeMemoryBus;
+      yield* discovering(laptop, bus.layer());
+      const before = (yield* presencesFrom(bus, laptop.environmentId)).length;
+      yield* TestClock.adjust(MeshDiscovery.QUERY_ANSWER_SPACING);
+      yield* bus.send(query);
+      expect((yield* presencesFrom(bus, laptop.environmentId)).length).toBe(before + 1);
+      // The wall clock goes back; the spacing still passes in the time that really goes by.
+      yield* TestClock.setTime(NOW_MS - WALL_STEP_BACK_MS);
+      yield* TestClock.adjust(MeshDiscovery.QUERY_ANSWER_SPACING);
+      yield* bus.send(query);
+      expect((yield* presencesFrom(bus, laptop.environmentId)).length).toBe(before + 2);
+    }),
+  ),
+);
+
+it.effect(
+  "saves a newcomer at once after the save spacing, even after the wall clock went back",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const bus = yield* makeMemoryBus;
+        const a = yield* discovering(laptop, bus.layer());
+        yield* bus.send(
+          presenceOf(generateMeshIdentityKeyPair(), "environment-box", "Box", []),
+          "192.168.1.20",
+        );
+        expect((yield* readDiscoveredFile(a.stateDir)).length).toBe(1);
+        yield* TestClock.setTime(NOW_MS - WALL_STEP_BACK_MS);
+        yield* TestClock.adjust(MESH_DISCOVERED_SAVE_SPACING);
+        yield* bus.send(
+          presenceOf(generateMeshIdentityKeyPair(), "environment-nas", "NAS", []),
+          "192.168.1.30",
+        );
+        expect((yield* readDiscoveredFile(a.stateDir)).length).toBe(2);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("answers its first query however little monotonic time has passed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      // Starting sends a query the bus delivers back, so a start is answered once and announced.
+      const started = Effect.gen(function* () {
+        const bus = yield* makeMemoryBus;
+        yield* discovering(laptop, bus.layer());
+        return (yield* presencesFrom(bus, laptop.environmentId)).length;
+      });
+      const usual = yield* started;
+      // A machine just booted: its monotonic time is near zero, whatever the wall clock reads.
+      const base = yield* Clock.Clock;
+      const justBooted: Clock.Clock = {
+        ...base,
+        monotonicTimeNanos: Effect.succeed(BigInt(0)),
+        monotonicTimeNanosUnsafe: () => BigInt(0),
+      };
+      expect(yield* started.pipe(Effect.provideService(Clock.Clock, justBooted))).toBe(usual);
     }),
   ),
 );
