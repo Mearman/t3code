@@ -28,6 +28,8 @@ const MeshHttpErrorReason = Schema.Literals([
   "aborted",
   /** The stream under the request was reset or failed. */
   "stream_failed",
+  /** The caller's request body source threw; the stream was reset. */
+  "body_failed",
 ]);
 export type MeshHttpErrorReason = typeof MeshHttpErrorReason.Type;
 
@@ -41,9 +43,19 @@ export class MeshHttpError extends Schema.TaggedError<MeshHttpError>()("MeshHttp
   }
 }
 
+const invalidInput = (detail: string) => new MeshHttpError({ reason: "invalid_input", detail });
+
+/** `bound` as given, after checking it is a whole number of bytes. */
+function checkByteBound(bound: number | undefined, fallback: number, name: string): number {
+  if (bound === undefined) return fallback;
+  if (!Number.isSafeInteger(bound) || bound < 0) {
+    throw invalidInput(`${name} is a whole number of bytes.`);
+  }
+  return bound;
+}
+
 const malformed = (detail: string) => new MeshHttpError({ reason: "malformed", detail });
 const tooLarge = (detail: string) => new MeshHttpError({ reason: "too_large", detail });
-const invalidInput = (detail: string) => new MeshHttpError({ reason: "invalid_input", detail });
 
 /** Header fields in order, names lower-cased, values as Latin-1 text with outer whitespace cut. */
 export type HttpHeaders = ReadonlyArray<readonly [name: string, value: string]>;
@@ -147,7 +159,7 @@ export function buildHttpRequestHead(input: {
 
 const hasNoBody = (status: number) => status < 200 || status === 204 || status === 304;
 
-/** The head of an HTTP/1.1 response; the body follows as `framing` says. */
+/** The head of an HTTP/1.1 response; the body follows as `framing` says. The peer's side, as `createHttpRequestParser` is. */
 export function buildHttpResponseHead(input: {
   readonly status: number;
   readonly reason: string;
@@ -221,8 +233,8 @@ function createLineBlock(limits: {
     },
     /** Consumes from `chunk` at `offset`; returns the offset after the block, or -1 for more. */
     push(chunk: Uint8Array, offset: number): number {
-      for (let index = offset; index < chunk.length; index += 1) {
-        const byte = chunk[index] ?? 0;
+      for (const [at, byte] of chunk.subarray(offset).entries()) {
+        const index = offset + at;
         const previous = filled > 0 ? buffer[filled - 1] : undefined;
         if (previous === CR && byte !== LF) throw malformed("A CR is not followed by LF.");
         if (byte === LF && previous !== CR) throw malformed("A line ends in LF without CR.");
@@ -281,17 +293,19 @@ function declaredFraming(
     const list = codings
       .join(",")
       .split(",")
-      .map((coding) => coding.trim().toLowerCase());
+      .map((coding) => coding.replace(/^[\t ]+|[\t ]+$/gu, "").toLowerCase());
     if (list.length !== 1 || list[0] !== "chunked") {
       throw malformed("The only transfer coding read is a lone chunked.");
     }
     return { type: "chunked" };
   }
-  if (lengths.length === 0) return undefined;
-  if (lengths.length > 1) throw malformed("The message has more than one content-length.");
-  const text = lengths[0] ?? "";
+  const [text, ...more] = lengths;
+  if (text === undefined) return undefined;
+  if (more.length > 0) throw malformed("The message has more than one content-length.");
   if (!/^[0-9]+$/u.test(text)) throw malformed("The content-length is not a decimal number.");
-  const length = text.length > 15 ? Number.POSITIVE_INFINITY : Number(text);
+  // Leading zeros count nothing; past 15 digits a number no longer counts bytes exactly.
+  const digits = text.replace(/^0+(?=[0-9])/u, "");
+  const length = digits.length > 15 ? Number.POSITIVE_INFINITY : Number(digits);
   if (length > maxBodyBytes) throw tooLarge("The content-length exceeds the body bound.");
   return { type: "length", length };
 }
@@ -403,7 +417,7 @@ function createParser<Head>(
         case "length": {
           const take = Math.min(phase.remaining, chunk.length - offset);
           countBody(take);
-          events.push({ type: "body", data: chunk.slice(offset, offset + take) });
+          events.push({ type: "body", data: chunk.subarray(offset, offset + take) });
           offset += take;
           phase.remaining -= take;
           if (phase.remaining === 0) complete(events, []);
@@ -411,11 +425,12 @@ function createParser<Head>(
         }
         case "close": {
           countBody(chunk.length - offset);
-          events.push({ type: "body", data: chunk.slice(offset) });
+          events.push({ type: "body", data: chunk.subarray(offset) });
           return events;
         }
         case "chunk-size": {
-          const byte = chunk[offset] ?? 0;
+          const byte = chunk.at(offset);
+          if (byte === undefined) return events;
           offset += 1;
           const { line } = phase;
           const previous = line.at(-1);
@@ -443,14 +458,15 @@ function createParser<Head>(
         }
         case "chunk-data": {
           const take = Math.min(phase.remaining, chunk.length - offset);
-          events.push({ type: "body", data: chunk.slice(offset, offset + take) });
+          events.push({ type: "body", data: chunk.subarray(offset, offset + take) });
           offset += take;
           phase.remaining -= take;
           if (phase.remaining === 0) phase = { type: "chunk-end", seen: 0 };
           continue;
         }
         case "chunk-end": {
-          const byte = chunk[offset] ?? 0;
+          const byte = chunk.at(offset);
+          if (byte === undefined) return events;
           offset += 1;
           if (byte !== (phase.seen === 0 ? CR : LF))
             throw malformed("A chunk's data is not followed by CRLF.");
@@ -466,7 +482,7 @@ function createParser<Head>(
           continue;
         }
         case "done":
-          events.push({ type: "rest", data: chunk.slice(offset) });
+          events.push({ type: "rest", data: chunk.subarray(offset) });
           return events;
       }
     }
@@ -513,41 +529,57 @@ export function createHttpResponseParser(options: {
   readonly upgradeRequested: boolean;
   readonly maxBodyBytes?: number;
 }): HttpMessageParser<HttpResponseHead> {
-  const maxBodyBytes = options.maxBodyBytes ?? HTTP_DEFAULT_MAX_BODY_BYTES;
-  return createParser((lines): ParsedHead<HttpResponseHead> => {
-    const match = RESPONSE_LINE.exec(lines[0] ?? "");
+  const maxBodyBytes = checkByteBound(
+    options.maxBodyBytes,
+    HTTP_DEFAULT_MAX_BODY_BYTES,
+    "maxBodyBytes",
+  );
+  return createParser(([start, ...fieldLines]): ParsedHead<HttpResponseHead> => {
+    if (start === undefined) throw malformed("The message has no start line.");
+    const match = RESPONSE_LINE.exec(start);
     if (match === null) throw malformed("The status line is not HTTP/1.x with a status code.");
     const version = match[1] === "0" ? "1.0" : "1.1";
     const status = Number(match[2]);
-    const headers = lines.slice(1).map(parseField);
+    const headers = fieldLines.map(parseField);
     const head = { version, status, reason: match[3] ?? "", headers } as const;
-    // Validated for every response, so a conflicting pair is refused even where it is ignored.
-    const declared = declaredFraming(headers, version, maxBodyBytes);
+    const bodiless = status < 200 || options.requestMethod === "HEAD" || hasNoBody(status);
+    // Validated for every response, so a conflicting pair is refused even where it is ignored; a response with no body names the entity's length, which the body bound never limits.
+    const declared = declaredFraming(
+      headers,
+      version,
+      bodiless ? Number.POSITIVE_INFINITY : maxBodyBytes,
+    );
     if (status === 101) {
       if (!options.upgradeRequested) throw malformed("A 101 answered a request with no upgrade.");
       return { head, framing: { type: "none" }, interim: false, upgrade: true };
     }
     if (status < 200) return { head, framing: { type: "none" }, interim: true, upgrade: false };
-    const bodiless = options.requestMethod === "HEAD" || hasNoBody(status);
     const framing: Framing = bodiless ? { type: "none" } : (declared ?? { type: "close" });
     return { head, framing, interim: false, upgrade: false };
   }, maxBodyBytes);
 }
 
-/** Reads one request; `complete` carries what follows it, the next request's first bytes. */
+/**
+ * Reads one request; what follows it comes back as `rest`. No client path runs it: it is the peer's side of the same framing rules, kept beside them so the fakes in tests and the differential corpus against Node's listener check the rules the response parser runs.
+ */
 export function createHttpRequestParser(options: {
   readonly maxBodyBytes?: number;
 }): HttpMessageParser<HttpRequestHead> {
-  const maxBodyBytes = options.maxBodyBytes ?? HTTP_DEFAULT_MAX_BODY_BYTES;
-  return createParser((lines): ParsedHead<HttpRequestHead> => {
-    const match = REQUEST_LINE.exec(lines[0] ?? "");
+  const maxBodyBytes = checkByteBound(
+    options.maxBodyBytes,
+    HTTP_DEFAULT_MAX_BODY_BYTES,
+    "maxBodyBytes",
+  );
+  return createParser(([start, ...fieldLines]): ParsedHead<HttpRequestHead> => {
+    if (start === undefined) throw malformed("The message has no start line.");
+    const match = REQUEST_LINE.exec(start);
     const method = match?.[1];
     const target = match?.[2];
     if (method === undefined || target === undefined) {
       throw malformed("The request line is not a method, a target and HTTP/1.x.");
     }
     const version = match?.[3] === "0" ? "1.0" : "1.1";
-    const headers = lines.slice(1).map(parseField);
+    const headers = fieldLines.map(parseField);
     // RFC 9112 section 3.2: an HTTP/1.1 request carries exactly one Host.
     const hosts = httpHeaderValues(headers, "host").length;
     if (hosts > 1 || (version === "1.1" && hosts === 0)) {
