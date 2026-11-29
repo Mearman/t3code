@@ -32,6 +32,7 @@ import {
   isPrivateNetworkAddress,
   isTunnelInterface,
   type LinuxBridges,
+  readUnstableIpv6,
   realInterfaceGroups,
 } from "../startupAccess.ts";
 
@@ -39,6 +40,13 @@ type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
 
 // Stay below the config discovery timeout so slow Tailscale drops only the tailnet name.
 const TAILSCALE_ENDPOINT_TIMEOUT = Duration.seconds(3);
+
+/** The machine's interfaces, read afresh on every call; a test supplies a fixed set. */
+export const NetworkInterfacesSource = Context.Reference<
+  () => ReturnType<typeof NodeOS.networkInterfaces>
+>("t3/environment/DirectEndpoints/NetworkInterfacesSource", {
+  defaultValue: () => () => NodeOS.networkInterfaces(),
+});
 
 export class DirectEndpoints extends Context.Service<
   DirectEndpoints,
@@ -84,9 +92,11 @@ export function resolveBoundEndpoints(input: {
   readonly unstableIpv6?: ReadonlySet<string>;
 }): ReadonlyArray<ServerDirectEndpoint> {
   if (isLoopbackHost(input.host)) return [];
+  // Compared in canonical form, so a bind spelt in upper case is still the tailnet route.
+  const spelling = (address: string) => canonicalIpv6(address) ?? address;
   const tailscaleAddresses = new Set(
     Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
-      isTailscaleInterface(name, entries) ? entries.map((entry) => entry.address) : [],
+      isTailscaleInterface(name, entries) ? entries.map((entry) => spelling(entry.address)) : [],
     ),
   );
   const eligible = realInterfaceGroups(input.interfaces, input.platform, input.bridges);
@@ -121,19 +131,21 @@ export function resolveBoundEndpoints(input: {
         ...(listensOnIpv6 ? ipv6Held : []),
       ].map((entry) => entry.address)
     : [
-        ...[input.host!].filter(
-          (address) =>
-            isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
-        ),
+        ...[input.host!]
+          .filter(
+            (address) =>
+              isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
+          )
+          .map((address) => (NodeNet.isIPv6(address) ? address.toLowerCase() : address)),
         // Whatever the bind is spelt like, it is listed as the interface spells the address.
         ...ipv6Held
           .filter((entry) => canonicalIpv6(entry.address) === explicit)
           .map((entry) => entry.address),
       ];
   return [...new Set(addresses)]
-    .filter((address) => !input.onCloudVm || tailscaleAddresses.has(address))
+    .filter((address) => !input.onCloudVm || tailscaleAddresses.has(spelling(address)))
     .map((address) => ({
-      kind: tailscaleAddresses.has(address) ? "tailnet" : "lan",
+      kind: tailscaleAddresses.has(spelling(address)) ? "tailnet" : "lan",
       httpBaseUrl: `http://${formatHostForUrl(address)}:${input.port}/`,
     }));
 }
@@ -178,33 +190,6 @@ export const readIsolatedLinuxBridges = Effect.fn("DirectEndpoints.readIsolatedL
     return isolated;
   },
 );
-
-// IFA_F_TEMPORARY, IFA_F_DADFAILED, IFA_F_DEPRECATED and IFA_F_TENTATIVE: addresses that rotate
-// daily, linger for days after rotating, or cannot yet be used.
-const UNSTABLE_IPV6_FLAGS = 0x01 | 0x08 | 0x20 | 0x40;
-
-/**
- * The IPv6 addresses the kernel flags as temporary, deprecated or tentative, in canonical form,
- * from `/proc/net/if_inet6` (address, index, prefix length, scope, flags, name per line). Only
- * Linux says so: Node's interface data does not, so elsewhere a held temporary address can be
- * listed until the interface drops it.
- */
-export const readUnstableIpv6 = Effect.fn("DirectEndpoints.readUnstableIpv6")(function* (
-  path = "/proc/net/if_inet6",
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
-  const unstable = new Set<string>();
-  for (const line of text.split("\n")) {
-    const [hex, , , , flags] = line.trim().split(/\s+/u);
-    if (hex === undefined || hex.length !== 32 || flags === undefined) continue;
-    if ((Number.parseInt(flags, 16) & UNSTABLE_IPV6_FLAGS) === 0) continue;
-    const groups = hex.match(/.{4}/gu);
-    const canonical = groups === null ? null : canonicalIpv6(groups.join(":"));
-    if (canonical !== null) unstable.add(canonical);
-  }
-  return unstable;
-});
 
 /**
  * What sysfs says about Linux bridges: isolated ones (see `readIsolatedLinuxBridges`) and the
@@ -270,7 +255,7 @@ export const make = Effect.gen(function* () {
 
   const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
-    const interfaces = NodeOS.networkInterfaces();
+    const interfaces = (yield* NetworkInterfacesSource)();
     const linux = platform === "linux";
     const bridges = linux
       ? yield* readLinuxBridges(Object.keys(interfaces)).pipe(

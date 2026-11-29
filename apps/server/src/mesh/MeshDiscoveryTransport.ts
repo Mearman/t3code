@@ -465,6 +465,15 @@ export const layerUdp = (options: UdpOptions = {}) =>
           ledger.set(joinKey(family, address), { family, address });
           return undefined;
         };
+        /** Leaves one membership; an address that resolves leaves only its own. */
+        const leave = (family: Family, address: string) => {
+          ledger.delete(joinKey(family, address));
+          try {
+            receivers[family]?.dropMembership(groups[family], address);
+          } catch {
+            // Not held, or gone with its interface.
+          }
+        };
         /** Leaves every membership of `family`, then rejoins those of `retained`. */
         const rebuild = (family: Family, retained: ReadonlyArray<Target>) => {
           for (const [key, held] of ledger) {
@@ -541,16 +550,9 @@ export const layerUdp = (options: UdpOptions = {}) =>
                 tentative = true;
               }
               if (Result.isSuccess(sender)) yield* closeQuietly(sender.success);
-              // A join that took is undone by rebuilding the rest, since a sibling sender on the
-              // same interface may share the membership.
-              if (joinCause === undefined) {
-                rebuild(
-                  target.family,
-                  [...next.values()]
-                    .map((kept) => kept.target)
-                    .filter((kept) => kept.family === target.family),
-                );
-              }
+              // Only this target's own membership is undone: its address resolved, so the leave
+              // cannot take another interface's, and the others are left as they are.
+              if (joinCause === undefined) leave(target.family, scoped(target.via));
               continue;
             }
             next.set(target.key, { socket: sender.success, target });
