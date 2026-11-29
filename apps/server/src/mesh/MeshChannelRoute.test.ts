@@ -1112,3 +1112,37 @@ both("a wall clock taken back never stretches a ticket's lifetime", (open) =>
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+both("a refused page spends no ticket, and a full pool spends no admission", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // Three anonymous admissions: trusted, held and the last; refusals and the ticket spend none.
+      const b = yield* machine({
+        limits: {
+          anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1, admissionBurst: 3 },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      const trusted = yield* open(b);
+      if (trusted.channel === undefined) return yield* Effect.die("no channel");
+      yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
+      yield* Effect.promise(() => trusted.noticed("ticket "));
+      const ticket = trusted.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
+      // A page from another site offering the ticket is refused before the ticket is read.
+      const refused = yield* open(b, {
+        headers: `Origin: https://attacker.example\r\nt3-mesh-ticket: ${ticket}\r\n`,
+      });
+      expect(refused.status).toContain(" 403 ");
+      // The anonymous pool holds one channel; a second is refused for the pool, not the rate.
+      const held = yield* open(b);
+      expect(held.channel).toBeDefined();
+      expect((yield* open(b)).status).toContain(" 503 ");
+      held.socket.destroy();
+      yield* Effect.promise(() => held.closed);
+      const resumed = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      expect(resumed.channel).toBeDefined();
+      const anonymous = yield* open(b);
+      expect(anonymous.channel).toBeDefined();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
