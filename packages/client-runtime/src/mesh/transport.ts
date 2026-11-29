@@ -7,6 +7,7 @@ import {
 import type { MeshChannel } from "@t3tools/shared/mesh/channel";
 import {
   MeshWebSocketCloseCode,
+  type MeshWebSocketPort,
   meshWebSocketTransport,
 } from "@t3tools/shared/mesh/channelWebSocket";
 import type { MeshCrypto } from "@t3tools/shared/mesh/crypto";
@@ -162,11 +163,9 @@ function routeFailure(
   return failed("identity_refused", `Every route answered as another machine (${tried}).`);
 }
 
-const isStreamLimit = (error: unknown) =>
-  typeof error === "object" &&
-  error !== null &&
-  "reason" in error &&
-  error.reason === "stream_limit";
+/** The refusal reason of a channel's `open`, if it threw one. */
+const refusalOf = (error: unknown): unknown =>
+  typeof error === "object" && error !== null && "reason" in error ? error.reason : undefined;
 
 /**
  * The mesh transport. A request for `http://<fingerprint>.t3-mesh.invalid` goes only through a channel to the identity pinned for that fingerprint, opened through the platform's WebSocket with the shared initiator, and never to the platform's `fetch`. Every request to one identity shares one channel; a drain notice sends later requests to a fresh one while open streams finish. No cookie crosses a channel, so a request asking to include credentials is refused: a mesh route authenticates with the bearer profile (and DPoP proof) the caller puts in its headers, which travel only inside the channel. An idle channel stays open with its keepalives until the responder closes it: the responder's idle limit counts keepalives as no activity, so it is the idle bound, and a closed channel leaves the pool at once.
@@ -188,6 +187,9 @@ export function createMeshClientTransport(
     ticketCalls = result;
     return result;
   };
+
+  // Route failures that came from the pinned machine itself, which end the opening as they are.
+  const final = new WeakSet<MeshTransportError>();
 
   const pinned = (fingerprint: string): MeshPinnedIdentity | MeshTransportError => {
     const identity = options.identities(fingerprint);
@@ -221,25 +223,32 @@ export function createMeshClientTransport(
         failed("unreachable", `The platform refused to open ${route}: ${String(error)}`),
       );
     }
-    // Read back, so a platform that cannot deliver ArrayBuffers is told apart from a peer that sends text, which is that route's fault.
-    if ("binaryType" in socket) {
-      socket.binaryType = "arraybuffer";
-      if (socket.binaryType !== "arraybuffer") {
-        socket.close(MeshWebSocketCloseCode.normal, "");
-        return Promise.resolve(
-          failed("unsupported_socket", "The platform's WebSocket gives no ArrayBuffer messages."),
-        );
-      }
-    }
     // The code this side closed with, which says whose fault the end was.
     let ownClose: number | undefined;
+    // A socket with no binaryType of its own (one that delivers bytes as they come) keeps the port's here.
+    let portBinaryType: MeshWebSocketPort["binaryType"] = "blob";
     const wire = meshWebSocketTransport({
+      get binaryType() {
+        if (!("binaryType" in socket)) return portBinaryType;
+        return socket.binaryType === "arraybuffer" ? "arraybuffer" : "blob";
+      },
+      set binaryType(value) {
+        if ("binaryType" in socket) socket.binaryType = value;
+        else portBinaryType = value;
+      },
       send: (data) => socket.send(data),
       close: (code, reason) => {
         ownClose = code;
         socket.close(code, reason);
       },
     });
+    // Read back after the transport set it, so a platform that cannot deliver ArrayBuffers is told apart from a peer that sends text, which is that route's fault.
+    if ("binaryType" in socket && socket.binaryType !== "arraybuffer") {
+      socket.close(MeshWebSocketCloseCode.normal, "");
+      return Promise.resolve(
+        failed("unsupported_socket", "The platform's WebSocket gives no ArrayBuffer messages."),
+      );
+    }
     let closeCode: number | undefined;
     let timedOut = false;
     socket.addEventListener("message", (event) => wire.message(event.data));
@@ -286,6 +295,14 @@ export function createMeshClientTransport(
           case "certificate_expired":
           case "random_failed":
             return failed(error.failure, error.detail);
+          case "malformed_reply": {
+            // Only the certified key's holder could authenticate the reply, so this is the pinned machine itself, and every route reaches the same one.
+            const fault = failed("incompatible", `${route}: ${error.detail}`);
+            final.add(fault);
+            return fault;
+          }
+          case "internal":
+            return failed("closed", `${route}: ${error.detail}`);
           case "closed":
             if (timedOut) return failed("unreachable", `${route} did not open a channel in time.`);
             // This side closed for what the peer sent: text, or a message over one record.
@@ -344,7 +361,8 @@ export function createMeshClientTransport(
       if (
         outcome.failure === "random_failed" ||
         outcome.failure === "unsupported_socket" ||
-        outcome.failure === "certificate_expired"
+        outcome.failure === "certificate_expired" ||
+        final.has(outcome)
       ) {
         throw outcome;
       }
@@ -405,11 +423,14 @@ export function createMeshClientTransport(
     signal: MeshQueueSignal,
   ): Promise<number | undefined> => {
     while (true) {
-      if (channel.closed) return undefined;
       try {
         return channel.open("http", EMPTY, handlers);
       } catch (error) {
-        if (!isStreamLimit(error)) return undefined;
+        const refusal = refusalOf(error);
+        if (refusal === "channel_closed" || refusal === "stream_ids_exhausted") return undefined;
+        if (refusal !== "stream_limit") {
+          throw failed("closed", `The channel took no stream: ${String(error)}`);
+        }
       }
       await slot(channel, signal);
     }

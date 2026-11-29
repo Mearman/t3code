@@ -1,5 +1,9 @@
 import { EnvironmentId, MESH_CHANNEL_PROTOCOL } from "@t3tools/contracts";
-import { type ByteStream, meshByteStream } from "@t3tools/shared/mesh/byteStream";
+import {
+  type ByteStream,
+  MeshByteStreamError,
+  meshByteStream,
+} from "@t3tools/shared/mesh/byteStream";
 import {
   acceptMeshInitiator,
   createMeshChannel,
@@ -7,6 +11,7 @@ import {
   MESH_SUPPORTED_FEATURES,
   type MeshChannel,
   meshCertificateRecord,
+  meshRecord,
 } from "@t3tools/shared/mesh/channel";
 import { nobleMeshCrypto } from "@t3tools/shared/mesh/crypto";
 import {
@@ -21,18 +26,20 @@ import {
   meshIdentityFingerprint,
   signMeshStaticKeyCertificate,
 } from "@t3tools/shared/mesh/identity";
-import { generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
+import { createNkResponder, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import {
   createWebSocketFrameReader,
   encodeWebSocketFrame,
   webSocketAccept,
 } from "@t3tools/shared/mesh/webSocket";
+import * as Schema from "effect/Schema";
 import type * as Socket from "effect/socket/Socket";
 
 import type { MeshStoredTicket, MeshTicketStore } from "./transport.ts";
 
 export const NOW = 1_800_000_000;
+const isMeshByteStreamError = Schema.is(MeshByteStreamError);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -110,6 +117,8 @@ export type RouteBehaviour =
       readonly features?: number;
       /** A platform socket that keeps `binaryType` "blob" whatever it is set to, or has no `binaryType` and delivers text. */
       readonly socket?: "fixed-binary-type" | "no-binary-type";
+      /** The reply authenticates but carries no feature list. */
+      readonly reply?: "featureless";
     }
   /** The socket fails before it opens, as a refused connection does. */
   | { readonly kind: "refuse" }
@@ -318,7 +327,12 @@ export function fakeMeshNetwork(
   const heard: Array<HttpExchange> = [];
   const servedWaiters: Array<() => void> = [];
 
-  const serve = (socket: FakeSocket, machine: MeshMachine, features: number) => {
+  const serve = (
+    socket: FakeSocket,
+    machine: MeshMachine,
+    features: number,
+    reply: "featureless" | undefined,
+  ) => {
     const records = createMeshRecordReader();
     let channel: MeshChannel | undefined;
     socket.open();
@@ -328,6 +342,12 @@ export function fakeMeshNetwork(
         if (channel !== undefined) {
           channel.receive(record);
           continue;
+        }
+        if (reply === "featureless") {
+          const responderNk = createNkResponder({ staticKey: machine.staticKey });
+          responderNk.readFirst(record);
+          socket.deliver(meshRecord(responderNk.writeSecond().message));
+          return;
         }
         const accepted = acceptMeshInitiator({
           staticKey: machine.staticKey,
@@ -345,9 +365,12 @@ export function fakeMeshNetwork(
             if (kind !== "http" || entry?.refuseStreams === true) return undefined;
             const stream = meshByteStream(responder);
             stream.attach(streamId);
-            void serveStream(stream.stream, answer, heard, () =>
+            // A client that resets its stream ends the exchange; any other failure is the fixture's own and is thrown.
+            serveStream(stream.stream, answer, heard, () =>
               responder.reset(streamId, "refused"),
-            );
+            ).catch((error: unknown) => {
+              if (!isMeshByteStreamError(error)) throw error;
+            });
             return stream.handlers;
           },
           onClose: () => socket.drop(1000),
@@ -396,7 +419,12 @@ export function fakeMeshNetwork(
         } else if (behaviour.socket === "no-binary-type") {
           Reflect.deleteProperty(socket, "binaryType");
         }
-        serve(socket, behaviour.machine, behaviour.features ?? MESH_SUPPORTED_FEATURES);
+        serve(
+          socket,
+          behaviour.machine,
+          behaviour.features ?? MESH_SUPPORTED_FEATURES,
+          behaviour.reply,
+        );
         break;
       case "refuse":
         queueMicrotask(() => {

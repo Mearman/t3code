@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import type { MeshCrypto } from "@t3tools/shared/mesh/crypto";
 import { httpHeaderValues } from "@t3tools/shared/mesh/http1";
 import { MESH_KEEPALIVE_INTERVAL_MS } from "@t3tools/shared/mesh/keepalive";
 import { SOCKET_FRAME_PART_BYTES } from "@t3tools/shared/socketFrameParts";
@@ -38,6 +39,7 @@ function setup(
     /** Stored tickets by fingerprint, each bound to `ROUTE` unless given its route. */
     readonly tickets?: Record<string, string | MeshStoredTicket>;
     readonly randomBytes?: (length: number) => Uint8Array;
+    readonly crypto?: (crypto: MeshCrypto) => MeshCrypto;
     readonly answer?: Parameters<typeof fakeMeshNetwork>[1];
     readonly served?: Parameters<typeof fakeMeshNetwork>[2];
     readonly pinned?: boolean;
@@ -64,10 +66,11 @@ function setup(
   const storeFailures: Array<unknown> = [];
   const options: MeshClientTransportOptions = {
     webSocket: network.webSocket,
-    crypto:
+    crypto: (input.crypto ?? ((crypto: MeshCrypto) => crypto))(
       input.randomBytes === undefined
         ? random.crypto
         : { ...random.crypto, randomBytes: input.randomBytes },
+    ),
     nowSeconds: clock.nowSeconds,
     every: clock.every,
     tickets: input.store === undefined ? tickets.store : input.store(tickets.store),
@@ -279,6 +282,8 @@ describe("mesh fetch", () => {
       }),
     });
     expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("unsupported_socket");
+    // The unusable socket is closed, not left open.
+    expect(network.sockets[0]?.closes.map((close) => close.code)).toEqual([1000]);
     // The platform's socket is this device's, so another route fails the same way.
     expect(network.sockets).toHaveLength(1);
   });
@@ -989,6 +994,35 @@ describe("mesh tickets", () => {
     expect(String(isMeshTransportError(error) ? error.detail : error)).not.toContain(
       "secret-ticket",
     );
+  });
+});
+
+describe("mesh initiator outcomes", () => {
+  it("treats a reply without a feature list as the pinned machine being incompatible, and stops", async () => {
+    const second = "ws://192.0.2.11/c";
+    const { machine, network, transport } = setup({
+      routes: [ROUTE, second],
+      behaviour: (url, served) =>
+        url === ROUTE
+          ? { kind: "serve", machine: served, reply: "featureless" }
+          : { kind: "refuse" },
+    });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("incompatible");
+    expect(network.sockets).toHaveLength(1);
+  });
+
+  it("treats a fault on this side during the handshake as transient", async () => {
+    const { machine, transport, network } = setup({
+      routes: [ROUTE, "ws://192.0.2.11/c"],
+      crypto: (crypto) => ({
+        ...crypto,
+        x25519SharedSecret: () => {
+          throw new Error("primitive failed");
+        },
+      }),
+    });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("unreachable");
+    expect(network.sockets).toHaveLength(2);
   });
 });
 
