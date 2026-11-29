@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   PeerLinkError,
   peerLinkFailureKind,
+  PeerLinkMigrateToMeshResult,
   type PeerLinkSummary,
   printableText,
 } from "@t3tools/contracts";
@@ -29,7 +30,9 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as MeshChannels from "../mesh/MeshChannels.ts";
+import { formatMigrations, migrateToMesh } from "../mesh/meshMigration.ts";
 import { getOrCreateMeshIdentity } from "../mesh/MeshIdentity.ts";
 import {
   type DiscoveredEntry,
@@ -70,6 +73,7 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
     links: PeerLinks.PeerLinks["Service"],
     discovered: DiscoveredRead,
     channels: MeshChannels.MeshChannels["Service"],
+    mcp: PeerMcpClient.PeerMcpClient["Service"],
   ) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
   options?: { readonly quietLogs?: boolean },
 ) {
@@ -95,6 +99,7 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
       links,
       { active, ownFingerprint, entries: readDiscoveredFile(config.stateDir) },
       yield* MeshChannels.MeshChannels,
+      yield* PeerMcpClient.PeerMcpClient,
     );
   }).pipe(
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
@@ -105,7 +110,8 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
       ),
     ),
     Effect.provide(
-      PeerLinks.layer.pipe(
+      PeerMcpClient.layer.pipe(
+        Layer.provideMerge(PeerLinks.layer),
         Layer.provideMerge(ManagedPolicy.layer),
         Layer.provideMerge(
           Layer.mergeAll(
@@ -455,6 +461,59 @@ const environmentTrustCommand = Command.make("trust", {
   ),
 );
 
+const encodeMigrations = Schema.encodeEffect(Schema.fromJsonString(PeerLinkMigrateToMeshResult));
+
+const environmentMigrateCommand = Command.make("migrate", {
+  ...authLocationFlags,
+  environmentId: Argument.String("environment-id").pipe(
+    Argument.withDescription("The linked environment's id, from `t3 environment list`."),
+    Argument.optional,
+  ),
+  all: Flag.Boolean("all").pipe(
+    Flag.withDescription("Move every linked environment."),
+    Flag.withDefault(false),
+  ),
+  dryRun: Flag.Boolean("dry-run").pipe(
+    Flag.withDescription("Print what would move, sending no credential and changing nothing."),
+    Flag.withDefault(false),
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Move links made over an ssh tunnel onto the encrypted mesh channel. A link moves only once its machine is heard with the identity the link proves and a thread read through the channel works; its token and history are kept, and on any failure the tunnel link stays. The ssh tunnel itself is left running.",
+  ),
+  Command.withHandler((flags) =>
+    runWithPeerLinks(
+      flags,
+      (links, discovered, channels, mcp) =>
+        Effect.gen(function* () {
+          if (Option.isSome(flags.environmentId) === flags.all) {
+            return yield* new CliError.UserError({
+              cause: undefined,
+              userMessage: "Name one linked environment, or pass --all.",
+            });
+          }
+          const entries = yield* discovered.entries;
+          yield* channels.setRoutes(() => entries);
+          const { results } = yield* migrateToMesh(
+            { active: discovered.active, entries },
+            {
+              scope: Option.match(flags.environmentId, {
+                onNone: () => ({ _tag: "all" }) as const,
+                onSome: (id) => ({ _tag: "one", environmentId: EnvironmentId.make(id) }) as const,
+              }),
+              dryRun: flags.dryRun,
+            },
+            { links, channels, mcp },
+          );
+          if (flags.json) return yield* Console.log(`${yield* encodeMigrations({ results })}\n`);
+          yield* Console.log(formatMigrations(results));
+        }),
+      { quietLogs: flags.json },
+    ),
+  ),
+);
+
 const environmentUnlinkCommand = Command.make("unlink", {
   ...authLocationFlags,
   environmentId: Argument.String("environment-id").pipe(
@@ -489,6 +548,7 @@ export const environmentCommand = Command.make("environment").pipe(
     environmentListCommand,
     environmentDiscoveredCommand,
     environmentTrustCommand,
+    environmentMigrateCommand,
     environmentUnlinkCommand,
   ]),
 );

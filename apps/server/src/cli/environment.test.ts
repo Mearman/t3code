@@ -364,3 +364,64 @@ it.effect(
       Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer, NodeHttpServer.layerTest)),
     ),
 );
+
+it.effect("reports a move onto the mesh per machine, and keeps a link that fails its check", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-cli-" });
+      const { settingsPath, stateDir } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+      yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({ linkedEnvironmentsEnabled: true, meshDiscoveryEnabled: true }),
+      );
+      const identity = generateMeshIdentityKeyPair();
+      const fingerprint = meshIdentityFingerprint(identity.publicKey);
+      const studio = descriptorOf("environment-studio", "Studio");
+      // It serves the channel but no thread tools, so its thread read fails through the channel.
+      const b = yield* serveMeshMachine({
+        descriptor: withIdentity(studio, identity),
+        proof: identity,
+        channel: certified(identity, studio.environmentId),
+      });
+      yield* writeDiscoveredFile(stateDir, [
+        { ...(yield* entryFor(studio, identity, b.url)), source: "192.168.1.20" },
+      ]);
+      const cli = (args: ReadonlyArray<string>) => runCli([...args, "--base-dir", baseDir]);
+      const printed = TestConsole.logLines.pipe(
+        Effect.map((lines) => lines.filter((line): line is string => typeof line === "string")),
+      );
+      const pairing = yield* b.auth.issuePairingCredential({
+        access: "auto",
+        purpose: "peer-link",
+      });
+      const code = pairing.credential;
+      yield* cli(["environment", "link", b.url, "--pairing-code", code, "--access", "auto"]);
+
+      const unscoped = yield* cli(["environment", "migrate"]).pipe(Effect.flip);
+      expect(unscoped).toMatchObject({
+        userMessage: "Name one linked environment, or pass --all.",
+      });
+
+      yield* cli(["environment", "migrate", "environment-studio", "--dry-run"]);
+      expect((yield* printed).at(-1)).toBe(
+        `Studio (environment-studio): would migrate. Would check a thread read through the mesh channel to ${fingerprint}, then move Studio there and drop ${b.url}.`,
+      );
+      yield* cli(["environment", "migrate", "--all", "--json"]);
+      const json = (yield* printed).filter((line) => line.startsWith("{")).at(-1) ?? "{}";
+      expect(JSON.parse(json)).toMatchObject({
+        results: [
+          { environmentId: "environment-studio", outcome: "verification_failed", fingerprint },
+        ],
+      });
+      yield* cli(["environment", "list", "--json"]);
+      const links = (yield* printed).filter((line) => line.startsWith("[")).at(-1) ?? "[]";
+      expect(JSON.parse(links)).toMatchObject([
+        { environmentId: "environment-studio", urls: [b.url] },
+      ]);
+    }),
+  ).pipe(
+    Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer, NodeHttpServer.layerTest)),
+  ),
+);
