@@ -165,6 +165,11 @@ const browserTestProject = {
         pointerUp: async ({ page }) => {
           await page.mouse.up();
         },
+        // Imported on use, so loading this config never loads the mesh responder.
+        startMeshResponder: async () =>
+          (await import("./test/meshChannelResponder.ts")).startMeshResponder(),
+        stopMeshResponder: async () =>
+          (await import("./test/meshChannelResponder.ts")).stopMeshResponder(),
       },
     },
   },
