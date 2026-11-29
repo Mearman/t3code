@@ -9,6 +9,10 @@ import {
 import { meshHandshakePair } from "./initiator.testkit.ts";
 
 const EMPTY = new Uint8Array(0);
+const DRAIN_MARKER = new TextEncoder().encode("test:drain");
+const isDrainMarker = (head: Uint8Array) =>
+  head.length === DRAIN_MARKER.length &&
+  head.every((byte, index) => byte === DRAIN_MARKER.at(index));
 
 const unframe = (framed: Uint8Array) => {
   const [record] = createMeshRecordReader().push(framed);
@@ -43,7 +47,16 @@ export function meshChannelPair(
     features: handshake.responder.features,
     role: "responder",
     write: deliver(() => initiator),
-    accept: (streamId) => {
+    accept: (streamId, _kind, head) => {
+      // A drain marker answers its own end, so the initiator knows every earlier record arrived.
+      if (isDrainMarker(head)) {
+        return {
+          data: () => {},
+          end: () => responder?.end(streamId),
+          reset: () => {},
+          credit: () => {},
+        };
+      }
       if (options.accept !== undefined) return options.accept(streamId);
       const port = responder;
       if (port === undefined) return undefined;
@@ -78,6 +91,20 @@ export function meshChannelPair(
       opened.attach(streamId);
       return { stream: opened.stream, streamId };
     },
+    /**
+     * Resolves once a marker has gone to the responder and its answer has come back. The channel keeps records in order both ways, so every record either end wrote before has been delivered by then: a test waits on this event, never on time or turns.
+     */
+    drain(): Promise<void> {
+      return new Promise((resolve) => {
+        const streamId = initiatorChannel.open("http", DRAIN_MARKER, {
+          data: () => {},
+          end: () => resolve(),
+          reset: () => resolve(),
+          credit: () => {},
+        });
+        initiatorChannel.end(streamId);
+      });
+    },
     /** The next stream the initiator opened, at the responder. */
     accepted(): Promise<ByteStream> {
       const ready = arrivals.shift();
@@ -95,11 +122,4 @@ export async function readAll(stream: ByteStream): Promise<Uint8Array> {
     if (chunk === undefined) return Uint8Array.from(parts);
     parts.push(...chunk);
   }
-}
-
-/** Resolves once every microtask queued so far, and those they queue in turn, have run. */
-export function settle(rounds = 64): Promise<void> {
-  let chain = Promise.resolve();
-  for (let round = 0; round < rounds; round += 1) chain = chain.then(() => undefined);
-  return chain;
 }
