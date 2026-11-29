@@ -60,6 +60,13 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     env:
       NODE_OPTIONS: --max-old-space-size=8192
+      # arm64 only: every phone that runs the app's minimum Android has a 64-bit ARM build.
+      ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a
+      # The resolve step's dry run and the build take the same arguments, so the one resolves for what the other builds. By default Gradle gives up on a repository after three tries within seconds, and a plugin lookup then reports the plugin as not found; these properties allow six tries over about a minute.
+      GRADLE_BUILD_ARGS: >-
+        :app:assembleRelease -x lintVitalAnalyzeRelease -x lintVitalRelease --no-daemon
+        -Dorg.gradle.internal.repository.max.tentatives=6
+        -Dorg.gradle.internal.repository.initial.backoff=2000
     steps:
       # A call passes its version; only mearcode-release.yml's dry run builds off main.
       - name: Require main for a dispatch
@@ -94,6 +101,22 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+
+      # A new month starts cold, which drops the downloads that newer versions replaced.
+      - name: Resolve Gradle cache prefix
+        id: gradle_cache_prefix
+        run: echo "prefix=gradle-android-v1-$RUNNER_OS-$RUNNER_ARCH-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
+
+      # Holds the Gradle distribution and downloaded dependencies, never build outputs. Only a run on main saves it, and such a run restores only main's caches: a pull request's are scoped to its own ref, and GitHub gives untrusted default-branch triggers a read-only cache token unless a workflow sets cache-mode to write, which none may.
+      - name: Restore Gradle downloads
+        id: gradle_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ${{ steps.gradle_cache_prefix.outputs.prefix }}
+          restore-keys: ${{ steps.gradle_cache_prefix.outputs.prefix }}
 
       # A dispatch takes the version the next nightly of this commit would have.
       - id: version
@@ -151,12 +174,36 @@ jobs:
             echo "T3CODE_MOBILE_VERSION=$T3CODE_MOBILE_VERSION"
           } >> "$GITHUB_ENV"
 
-      # arm64 only: every phone that runs the app's minimum Android has a 64-bit ARM build.
+      # Only this step retries, and only a failed download: it runs none of the app's tasks.
+      - name: Resolve Gradle dependencies
+        working-directory: apps/mobile/android
+        run: bash "$GITHUB_WORKSPACE/scripts/resolve-android-gradle-dependencies.sh" $GRADLE_BUILD_ARGS
+
+      # Runs once. What it downloads beyond the dry run has Gradle's per-request retries only.
       - name: Build the APK
         working-directory: apps/mobile/android
+        run: ./gradlew $GRADLE_BUILD_ARGS
+
+      # A published release's files never change, so the entry is named for the set of files and saved only when that set differs from the restored one.
+      - name: Name the Gradle downloads
+        id: gradle_downloads
+        if: github.ref == 'refs/heads/main'
         env:
-          ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a
-        run: ./gradlew :app:assembleRelease -x lintVitalAnalyzeRelease -x lintVitalRelease --no-daemon
+          PREFIX: ${{ steps.gradle_cache_prefix.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          cd "$HOME/.gradle"
+          digest="$(find caches/modules-2/files-2.1 wrapper/dists -type f | LC_ALL=C sort | sha256sum | cut -c1-16)"
+          echo "key=$PREFIX$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Save Gradle downloads
+        if: github.ref == 'refs/heads/main' && steps.gradle_downloads.outputs.key != steps.gradle_cache.outputs.cache-matched-key
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ${{ steps.gradle_downloads.outputs.key }}
 
       # The built app must carry the fork's identity and update its servers from this repository.
       - name: Check the APK
