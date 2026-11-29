@@ -176,8 +176,8 @@ function readLocalAddressFromSource(source: unknown): string | undefined {
   return normalizeIpAddress(candidate.socket?.localAddress);
 }
 
-// The initiator writes every header of a request inside a mesh channel, whatever the outer peer.
-const isMeshStreamRequest = (source: unknown) =>
+/** Whether a request's source is a stream inside a mesh channel, whose initiator wrote every header. */
+export const isMeshStreamRequest = (source: unknown) =>
   Predicate.hasProperty(source, "socket") &&
   Predicate.hasProperty(source.socket, "meshStream") &&
   source.socket.meshStream === true;

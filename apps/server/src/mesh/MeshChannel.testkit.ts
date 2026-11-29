@@ -55,6 +55,7 @@ import { type DiscoveredEntry, trustDiscovered } from "./discoveredEnvironments.
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
+import * as MeshHostGuard from "./MeshHostGuard.ts";
 
 export const withIdentity = (
   descriptor: ExecutionEnvironmentDescriptor,
@@ -196,7 +197,7 @@ export const serveMachine = <E = never, R = never>(options: {
       servePeer(
         options.descriptor,
         Layer.empty,
-        options.channel === undefined
+        (options.channel === undefined
           ? Layer.merge(layerProbeRoutes, options.routes ?? Layer.empty)
           : Layer.mergeAll(
               layerProbeRoutes,
@@ -211,7 +212,8 @@ export const serveMachine = <E = never, R = never>(options: {
                   }),
                 ),
               ),
-            ),
+            )
+        ).pipe(Layer.provide(MeshHostGuard.layer)),
         options.proof,
       ).pipe(Effect.provideContext(server)),
     ),
