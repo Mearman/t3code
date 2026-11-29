@@ -301,6 +301,76 @@ describe("sending HTTP/1.1 requests over a byte stream", () => {
   });
 });
 
+describe("what a request carries", () => {
+  it.each([
+    [
+      "no default http port",
+      `http://${FINGERPRINT}.t3-mesh.invalid:80/a`,
+      `${FINGERPRINT}.t3-mesh.invalid`,
+    ],
+    ["no default https port", "https://h.example:443/a", "h.example"],
+    ["any other port", "http://h.example:8080/a", "h.example:8080"],
+  ])("names the host with %s", async (_name, url, host) => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const served = (async () => {
+      const far = await link.accepted();
+      const request = await readRequest(far);
+      await far.write(encoder.encode("HTTP/1.1 204 No Content\r\n\r\n"));
+      await far.end();
+      return request.head.headers.find(([name]) => name === "host")?.[1];
+    })();
+    await sendMeshHttpRequest(stream, { method: "GET", url });
+    expect(await served).toBe(host);
+  });
+
+  it("resets the stream with cancel when a request is aborted", async () => {
+    const resets: Array<string> = [];
+    let arrived: () => void = () => {};
+    const requestIn = new Promise<void>((resolve) => (arrived = resolve));
+    const link = meshChannelPair({
+      accept: () => ({
+        data: () => arrived(),
+        end: () => {},
+        reset: (code) => resets.push(code),
+        credit: () => {},
+      }),
+    });
+    const { stream } = link.open();
+    const controller = new AbortController();
+    const sending = sendMeshHttpRequest(stream, {
+      method: "GET",
+      url: ORIGIN,
+      signal: controller.signal,
+    });
+    await requestIn;
+    controller.abort();
+    expect(await reasonOf(sending)).toBe("aborted");
+    await settle();
+    expect(resets).toEqual(["cancel"]);
+  });
+
+  it("keeps no cookie: a Set-Cookie is only a header of its response, and the next request carries none", async () => {
+    const link = meshChannelPair();
+    const seen: Array<HttpRequestHead> = [];
+    void (async () => {
+      for (const answer of [
+        "HTTP/1.1 200 OK\r\nSet-Cookie: session=secret; Path=/; HttpOnly\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\n\r\n",
+      ]) {
+        const far = await link.accepted();
+        seen.push((await readRequest(far)).head);
+        await far.write(encoder.encode(answer));
+        await far.end();
+      }
+    })();
+    const first = await sendMeshHttpRequest(link.open().stream, { method: "GET", url: ORIGIN });
+    expect(first.headers).toContainEqual(["set-cookie", "session=secret; Path=/; HttpOnly"]);
+    await sendMeshHttpRequest(link.open().stream, { method: "GET", url: ORIGIN });
+    expect(seen.flatMap((head) => head.headers.map(([name]) => name))).not.toContain("cookie");
+  });
+});
+
 describe("upgrading over a byte stream", () => {
   it("hands over the raw stream on a 101, with the bytes that came with it first", async () => {
     const link = meshChannelPair();
