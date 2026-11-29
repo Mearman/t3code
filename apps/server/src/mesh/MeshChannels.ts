@@ -559,10 +559,16 @@ const makeMeshChannels = (options: {
     inbound.set(key, channel);
   };
 
+  const closeInbound = () => {
+    for (const channel of inbound.values()) channel.close();
+    inbound.clear();
+  };
+
   return {
     connect,
     openStanding,
     adoptInbound,
+    closeInbound,
     fetchVia,
     closeAll,
     addressesOf,
@@ -665,6 +671,8 @@ export class MeshChannelPaths extends Context.Service<
     ) => Effect.Effect<MeshChannel, MeshChannelError>;
     /** Takes a channel the identity of `fingerprint` keeps here, proved, as a route to it. */
     readonly adoptInbound: (fingerprint: string, channel: MeshChannel) => Effect.Effect<void>;
+    /** Closes every channel taken by `adoptInbound`, as when this machine stops relaying. */
+    readonly closeInbound: Effect.Effect<void>;
   }
 >()("t3/mesh/MeshChannels/MeshChannelPaths") {}
 
@@ -750,6 +758,7 @@ export const layer = Layer.unwrap(
           adoptInbound: Effect.fn("MeshChannels.adoptInbound")(function* (fingerprint, channel) {
             yield* Effect.sync(() => channels.adoptInbound(fingerprint, channel));
           }),
+          closeInbound: Effect.sync(() => channels.closeInbound()),
         }),
       ),
     );

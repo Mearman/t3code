@@ -431,6 +431,8 @@ export const serveChannel = Effect.fn("MeshChannel.serve")(function* (
         const answer = (taken: boolean) => {
           if (channel.closed) return;
           if (!taken) return channel.reset(streamId, "refused");
+          // A proved identity this machine pinned is a trusted machine's channel, as a credential.
+          promote();
           channel.send(streamId, TAKEN);
           channel.end(streamId);
         };
