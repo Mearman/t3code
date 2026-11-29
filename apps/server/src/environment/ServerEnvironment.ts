@@ -320,6 +320,7 @@ export const make = Effect.gen(function* () {
       agentFeedback: true,
       meshIdentityKey: MeshIdentity.encodeMeshIdentityKey(meshIdentity),
       meshDiscovery: true,
+      meshChannel: true,
     },
   };
 

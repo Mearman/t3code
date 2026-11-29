@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import ForkMigration0001 from "./ForkMigrations/001_ClaudeSessionSyncState.ts";
 import ForkMigration0002 from "./ForkMigrations/002_ClaudeSessionSyncProgress.ts";
 import ForkMigration0003 from "./ForkMigrations/003_PeerLinkMeshIdentity.ts";
+import ForkMigration0004 from "./ForkMigrations/004_PeerLinkMeshAddresses.ts";
 import { claudeNativeIdIndex } from "./ForkIndexes.ts";
 import { hasPendingMigrations, runMigrations } from "./Migrations.ts";
 
@@ -15,6 +16,7 @@ const forkMigrationEntries = [
   [1, "ClaudeSessionSyncState", ForkMigration0001],
   [2, "ClaudeSessionSyncProgress", ForkMigration0002],
   [3, "PeerLinkMeshIdentity", ForkMigration0003],
+  [4, "PeerLinkMeshAddresses", ForkMigration0004],
 ] as const;
 
 export const forkMigrationManifest = forkMigrationEntries.map(([id, name]) => [id, name] as const);

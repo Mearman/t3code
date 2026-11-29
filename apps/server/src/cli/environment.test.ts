@@ -24,6 +24,12 @@ import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
 import { writeDiscoveredFile } from "../mesh/discoveredEnvironments.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
+import {
+  certified,
+  entryFor,
+  serveMachine as serveMeshMachine,
+  withIdentity,
+} from "../mesh/MeshChannel.testkit.ts";
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
 
@@ -149,7 +155,7 @@ it.effect("links a file of environments, reports each line, and fails when one d
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
 
-it.effect("lists discovered machines as untrusted and refuses to trust one yet", () =>
+it.effect("lists discovered machines as untrusted, with the command that trusts one", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -163,8 +169,8 @@ it.effect("lists discovered machines as untrusted and refuses to trust one yet",
       const identity = generateMeshIdentityKeyPair();
       const fingerprint = meshIdentityFingerprint(identity.publicKey);
       const now = yield* DateTime.now;
-      // As the running server saves what it hears: a plain-http address on the shared subnet.
-      const announced = "http://192.168.1.20:3773/";
+      // As the running server saves what it hears; this address refuses, so nothing is reached.
+      const announced = "http://127.0.0.1:1/";
       yield* writeDiscoveredFile(stateDir, [
         {
           environmentId: EnvironmentId.make("environment-studio"),
@@ -190,9 +196,7 @@ it.effect("lists discovered machines as untrusted and refuses to trust one yet",
       yield* cli(["environment", "list"]);
       const listing = (yield* printed).filter((line) => line.includes("not trusted")).at(-1) ?? "";
       expect(listing).toContain(`fingerprint ${fingerprint}`);
-      expect(listing).toContain("trusting it waits for the encrypted mesh channel");
-      // No command is printed that cannot work yet.
-      expect(listing).not.toContain("t3 environment trust");
+      expect(listing).toContain("trust it with `t3 environment trust`");
 
       const refused = yield* cli([
         "environment",
@@ -203,17 +207,21 @@ it.effect("lists discovered machines as untrusted and refuses to trust one yet",
         "--pairing-code",
         "a-code",
       ]).pipe(Effect.flip);
+      // Trust dials the channel at the announced address, and nothing else.
       expect(refused).toMatchObject({
-        userMessage: expect.stringContaining("needs the encrypted mesh channel"),
+        userMessage: "Studio did not answer at any address it announced.",
       });
-      // No pairing code or fingerprint is needed for a command that refuses, so none is minted.
-      const bare = yield* cli(["environment", "trust", "environment-studio"]).pipe(Effect.flip);
-      expect(bare).toMatchObject({
-        userMessage: expect.stringContaining("needs the encrypted mesh channel"),
-      });
-      const unknown = yield* cli(["environment", "trust", "environment-unheard"]).pipe(Effect.flip);
+      const unknown = yield* cli([
+        "environment",
+        "trust",
+        "environment-unheard",
+        "--fingerprint",
+        fingerprint,
+        "--pairing-code",
+        "a-code",
+      ]).pipe(Effect.flip);
       expect(unknown).toMatchObject({
-        userMessage: "No environment environment-unheard has been discovered here.",
+        userMessage: `No environment environment-unheard with fingerprint ${fingerprint} has been discovered here.`,
       });
       // A fingerprint the user typed is printed back without anything a terminal acts on.
       const hostile = yield* cli([
@@ -302,4 +310,59 @@ it.effect("lists the links when the discovery file is damaged, and says discover
       expect(off).toContain("Discovery is off here.");
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect(
+  "trusts a discovered machine through the channel, and unlinks it there after a restart",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-cli-" });
+        const { settingsPath, stateDir } = yield* ServerConfig.deriveServerPaths(
+          baseDir,
+          undefined,
+        );
+        yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({ linkedEnvironmentsEnabled: true, meshDiscoveryEnabled: true }),
+        );
+        const identity = generateMeshIdentityKeyPair();
+        const studio = descriptorOf("environment-studio", "Studio");
+        const b = yield* serveMeshMachine({
+          descriptor: withIdentity(studio, identity),
+          proof: identity,
+          channel: certified(identity, studio.environmentId),
+        });
+        yield* writeDiscoveredFile(stateDir, [
+          { ...(yield* entryFor(studio, identity, b.url)), source: "192.168.1.20" },
+        ]);
+        const cli = (args: ReadonlyArray<string>) => runCli([...args, "--base-dir", baseDir]);
+        const printed = TestConsole.logLines.pipe(
+          Effect.map((lines) => lines.filter((line): line is string => typeof line === "string")),
+        );
+        const pairing = yield* b.auth.issuePairingCredential();
+        yield* cli([
+          "environment",
+          "trust",
+          "environment-studio",
+          "--fingerprint",
+          meshIdentityFingerprint(identity.publicKey),
+          "--pairing-code",
+          pairing.credential,
+        ]);
+        expect((yield* printed).at(-1)).toBe("Linked Studio (environment-studio).");
+        expect((yield* b.linkedSessions).length).toBe(1);
+        // A new run with discovery's file gone: only the link knows where the machine is.
+        yield* writeDiscoveredFile(stateDir, []);
+        yield* cli(["environment", "unlink", "environment-studio"]);
+        expect((yield* printed).at(-1)).toBe(
+          "Forgot environment-studio and ended its session there.\n",
+        );
+        expect(yield* b.linkedSessions).toEqual([]);
+      }),
+    ).pipe(
+      Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer, NodeHttpServer.layerTest)),
+    ),
 );

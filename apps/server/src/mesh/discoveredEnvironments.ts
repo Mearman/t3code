@@ -10,6 +10,7 @@ import {
   decodeMeshIdentityKey,
   meshIdentityFingerprintMatches,
 } from "@t3tools/shared/mesh/identity";
+import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -19,6 +20,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import type * as PeerLinks from "../peer/PeerLinks.ts";
+import type * as MeshChannels from "./MeshChannels.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 
 /** How often an environment announces itself. */
@@ -170,7 +172,8 @@ export const formatDiscovered = (environments: ReadonlyArray<DiscoveredEnvironme
         `${printable(environment.label)} (${id})`,
         `  fingerprint ${printable(environment.fingerprint)}, last heard ${DateTime.formatIso(environment.lastSeenAt)}`,
         `  ${environment.urls.length === 0 ? "announced no address" : urls}`,
-        "  Listed only: trusting it waits for the encrypted mesh channel.",
+        // Names and ids come from the network, so no command is printed for a shell to run.
+        "  Once its fingerprint matches the one it shows, trust it with `t3 environment trust`.",
       ].join("\n");
     })
     .join("\n\n");
@@ -185,15 +188,17 @@ export const toDiscoveredEnvironment = (entry: DiscoveredEntry): DiscoveredEnvir
 });
 
 /**
- * Trusting a discovered environment: refused while discovery is off, for an entry not present at
- * that fingerprint, and otherwise with `needs_encrypted_channel` until the mesh channel lands.
- * Linking with `expectedFingerprint` is what it will use, proof of the identity first.
+ * Trusting a discovered environment: refused while discovery is off or for an entry not present
+ * at that fingerprint. Otherwise the encrypted channel to that identity opens first, and the link,
+ * pairing code included, travels only inside it, at the mesh origin that names the identity.
  */
 export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
   discovery: { readonly active: boolean; readonly entries: ReadonlyArray<DiscoveredEntry> },
-  // The CLI may omit the fingerprint and code while trust always refuses, so none is minted.
-  input: Pick<PeerLinkTrustDiscoveredInput, "environmentId"> &
-    Partial<Pick<PeerLinkTrustDiscoveredInput, "fingerprint">>,
+  input: PeerLinkTrustDiscoveredInput,
+  mesh: {
+    readonly links: PeerLinks.PeerLinks["Service"];
+    readonly channels: MeshChannels.MeshChannels["Service"];
+  },
 ) {
   if (!discovery.active) {
     return yield* new PeerLinkError({ reason: "disabled", message: DISCOVERY_OFF_MESSAGE });
@@ -205,22 +210,23 @@ export const trustDiscovered = Effect.fn("MeshDiscovery.trust")(function* (
     return (
       candidate.environmentId === input.environmentId &&
       key !== undefined &&
-      (input.fingerprint === undefined || meshIdentityFingerprintMatches(key, input.fingerprint))
+      meshIdentityFingerprintMatches(key, input.fingerprint)
     );
   });
   if (entry === undefined) {
     return yield* new PeerLinkError({
       reason: "unknown_link",
-      message:
-        input.fingerprint === undefined
-          ? `No environment ${input.environmentId} has been discovered here.`
-          : `No environment ${input.environmentId} with fingerprint ${input.fingerprint} has been discovered here.`,
+      message: `No environment ${input.environmentId} with fingerprint ${input.fingerprint} has been discovered here.`,
     });
   }
-  // Discovery announces plain-http addresses on the local network, and no pairing code is sent
-  // over plain http there. Trust opens once the encrypted mesh channel carries the link.
-  return yield* new PeerLinkError({
-    reason: "needs_encrypted_channel",
-    message: `${printable(entry.label)} is listed, but trusting a discovered machine needs the encrypted mesh channel, which this version does not have yet. Link it with \`t3 environment link\` at an https address meanwhile.`,
+  const label = entry.label.trim();
+  yield* mesh.channels.open(entry.fingerprint, label === "" ? entry.environmentId : label);
+  return yield* mesh.links.link({
+    url: meshOriginFor(entry.fingerprint),
+    pairingCode: input.pairingCode,
+    access: input.access,
+    expectedEnvironmentId: entry.environmentId,
+    expectedFingerprint: entry.fingerprint,
+    ...(label === "" ? {} : { expectedLabel: label }),
   });
 });
