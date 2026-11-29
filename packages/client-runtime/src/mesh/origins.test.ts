@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
+import * as Layer from "effect/Layer";
 import * as Socket from "effect/socket/Socket";
 import { vi } from "vite-plus/test";
 
@@ -23,9 +25,9 @@ import { createMeshClientTransport } from "./transport.ts";
 
 const FINGERPRINT = "abcdefghijklmnopqrstuvwxyz234567";
 
-function meshWorld() {
+function meshWorld(answer?: Parameters<typeof fakeMeshNetwork>[1]) {
   const machine = meshMachine();
-  const network = fakeMeshNetwork(() => ({ kind: "serve", machine }));
+  const network = fakeMeshNetwork(() => ({ kind: "serve", machine }), answer);
   const clock = manualClock();
   const transport = createMeshClientTransport({
     webSocket: network.webSocket,
@@ -51,6 +53,16 @@ describe("isMeshUrl", () => {
     `ws://${FINGERPRINT}.t3-mesh.invalid/ws`,
     `http://${FINGERPRINT.toUpperCase()}.T3-MESH.INVALID/`,
     `http://${FINGERPRINT}.t3-mesh.invalid./`,
+    `http://${FINGERPRINT}.t3-mesh.invalid../`,
+    `http://${FINGERPRINT}.t3-mesh.invalid.../`,
+    `http://${FINGERPRINT}.t3-mesh.invalid%2E%2E/`,
+    `http://${FINGERPRINT}.t3-mesh%2Einvalid/`,
+    `http://${FINGERPRINT}.T3-Mesh.Invalid../`,
+    `http://user:pass@${FINGERPRINT}.t3-mesh.invalid../`,
+    `http://${FINGERPRINT}.t3-mesh\uFF0Einvalid/`,
+    `http://${FINGERPRINT}.t3-mesh.invalid:80../`,
+    `http://[${FINGERPRINT}.t3-mesh.invalid]/`,
+    `ws://${FINGERPRINT}.t3-mesh.invalid../ws`,
     "http://t3-mesh.invalid/",
     "http://not-a-fingerprint.t3-mesh.invalid:80/",
     `https://${FINGERPRINT}.t3-mesh.invalid/`,
@@ -95,14 +107,42 @@ describe("routeMeshFetch", () => {
     expect(platform).not.toHaveBeenCalled();
   });
 
-  it("keeps a malformed mesh URL from the platform too", async () => {
+  it.each([
+    `http://${FINGERPRINT}.t3-mesh.invalid./`,
+    `http://${FINGERPRINT}.t3-mesh.invalid../`,
+    `http://${FINGERPRINT}.t3-mesh.invalid%2E%2E/`,
+    `http://${FINGERPRINT}.T3-MESH.INVALID../`,
+    `http://user:pass@${FINGERPRINT}.t3-mesh.invalid../`,
+    `http://[${FINGERPRINT}.t3-mesh.invalid]/`,
+  ])("keeps the malformed mesh URL %s from the platform too", async (url) => {
     const platform = vi.fn<typeof globalThis.fetch>();
     const routed = routeMeshFetch(platform, async () => meshWorld().transport);
-    const outcome = await routed(`http://${FINGERPRINT}.t3-mesh.invalid./`).catch(
-      (error: unknown) => error,
-    );
+    const outcome = await routed(url).catch((error: unknown) => error);
     expect(isMeshTransportError(outcome) && outcome.failure).toBe("invalid_request");
     expect(platform).not.toHaveBeenCalled();
+  });
+
+  // Effect's followRedirects strips authorization and cookie across origins but not dpop, so a Location out of the channel would carry the proof to the platform.
+  it.effect("gives Effect's redirect follower no Location out of the channel", () => {
+    const { machine, network, transport } = meshWorld(() => ({
+      status: 302,
+      headers: [["location", "http://192.0.2.10:3773/next"]],
+    }));
+    const platform = vi.fn<typeof globalThis.fetch>(async () => new Response("platform"));
+    const fetch = routeMeshFetch(platform, async () => transport);
+    return Effect.gen(function* () {
+      const client = (yield* HttpClient.HttpClient).pipe(HttpClient.followRedirects());
+      const response = yield* client.get(`${machine.origin}/start`, {
+        headers: { authorization: "Bearer a", dpop: "proof" },
+      });
+      expect(response.status).toBe(302);
+      expect(platform).not.toHaveBeenCalled();
+      expect(network.heard).toHaveLength(1);
+    }).pipe(
+      Effect.provide(
+        FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch))),
+      ),
+    );
   });
 
   it("leaves other requests to the platform and never loads the mesh code for them", async () => {

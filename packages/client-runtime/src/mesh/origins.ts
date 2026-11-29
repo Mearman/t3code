@@ -26,14 +26,38 @@ export interface MeshSocketOpener {
   ): Promise<MeshWebSocket>;
 }
 
+// Dots IDNA maps to a full stop: ideographic, fullwidth and halfwidth ideographic.
+const IDNA_DOTS = /[\u3002\uFF0E\uFF61]/gu;
+
+function inMeshDomain(host: string): boolean {
+  const bare = host.replace(/\.+$/u, "");
+  return bare === MESH_DOMAIN || bare.endsWith(`.${MESH_DOMAIN}`);
+}
+
+/** The host of an authority as written, in the canonical form: decoded, IDNA dots as full stops, lower case, without userinfo, brackets, port or trailing dots. */
+function writtenHost(authority: string): string {
+  let decoded = authority;
+  try {
+    decoded = decodeURIComponent(authority);
+  } catch {
+    // A malformed escape is compared as written.
+  }
+  const host = decoded.replace(IDNA_DOTS, ".").toLowerCase();
+  return host
+    .slice(host.lastIndexOf("@") + 1)
+    .replace(/[[\]]/gu, "")
+    .replace(/\.+$/u, "")
+    .replace(/:[0-9]*$/u, "");
+}
+
 /**
- * Whether `url` names a host in the mesh domain, well formed or not, a trailing dot included. Such a URL never resolves, so it may go only through a channel: never to the platform's `fetch` or WebSocket, where even a refused lookup would leak the name.
+ * Whether `url` names a host in the mesh domain, well formed or not: after the URL parser's canonical form (decoded, lower case, IDN as punycode) with every trailing dot stripped, or in the authority as written, for a platform whose parser reads it differently or a URL the parser refuses. Such a URL never resolves, so it may go only through a channel: never to the platform's `fetch` or WebSocket, where a lookup would send the fingerprint to a resolver and a resolver that answered would get the request in clear.
  */
 export function isMeshUrl(url: string): boolean {
   const parsed = URL.parse(url);
-  if (parsed === null) return false;
-  const host = parsed.hostname.endsWith(".") ? parsed.hostname.slice(0, -1) : parsed.hostname;
-  return host === MESH_DOMAIN || host.endsWith(`.${MESH_DOMAIN}`);
+  if (parsed !== null && inMeshDomain(parsed.hostname)) return true;
+  const written = AUTHORITY.exec(url)?.[1];
+  return written !== undefined && inMeshDomain(writtenHost(written));
 }
 
 /** A request URL for one mesh origin, as the channel carries it. */
@@ -44,7 +68,7 @@ export interface MeshTarget {
 }
 
 /**
- * The mesh origin `url` addresses with `scheme` (`http:` for requests, `ws:` for sockets), or why it can never go through a channel. A mesh origin carries no port at all, so an explicit default port is refused before the URL parser drops it: React Native keeps it in the `Origin` it derives while `Host` drops it, and a DPoP proof signed for it would not match the URL the server rebuilds.
+ * The mesh origin `url` addresses with `scheme` (`http:` for requests, `ws:` for sockets), or why it can never go through a channel. A mesh origin carries no port at all, so a port written in the string, a default one included, is refused before the URL parser drops it: a proof signed for the string as written would not match the URL the server rebuilds. A `URL` or `Request` has already dropped a default port, so it names the bare origin and its proof was signed for that; mesh URLs are built from `meshOriginFor`, which never writes a port.
  */
 export function meshTarget(url: string, scheme: "http:" | "ws:"): MeshTarget | MeshTransportError {
   const invalid = (detail: string) =>
