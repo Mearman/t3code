@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Requests ride streams via Node's HTTP client.
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
+import * as NodeTimers from "node:timers";
 
 import {
   type EnvironmentId,
@@ -12,9 +13,12 @@ import {
 import {
   createMeshChannel,
   createMeshRecordReader,
+  MESH_KEEPALIVE_INTERVAL_MS,
+  MESH_KEEPALIVE_MAX_MISSES,
   type MeshChannel,
   startMeshInitiator,
 } from "@t3tools/shared/mesh/channel";
+import { MESH_KEEPALIVE_PAYLOAD_BYTES } from "@t3tools/shared/mesh/mux";
 import {
   decodeMeshIdentityKey,
   meshIdentityFingerprintMatches,
@@ -26,6 +30,8 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -96,6 +102,21 @@ interface DialHooks {
   /** A ticket that admits the next channel to the responder's authenticated pool. */
   readonly ticket: string | undefined;
   readonly onTicket: (ticket: string) => void;
+  /** The channel missed `keepalive.maxMisses` keepalives in a row; it is closed after this. */
+  readonly onMissed: (url: string) => void;
+  readonly keepalive: MeshKeepalive;
+}
+
+/** How an initiator checks a channel's route is alive: see `MESH_KEEPALIVE_*`. */
+export interface MeshKeepalive {
+  readonly intervalMs: number;
+  readonly maxMisses: number;
+}
+
+/** A route that stopped answering keepalives: the identity, and the address it was reached at. */
+export interface MeshRouteFailure {
+  readonly fingerprint: string;
+  readonly url: string;
 }
 
 const decoder = new TextDecoder();
@@ -143,8 +164,14 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       const split = createMeshRecordReader();
       let finish: ((second: Uint8Array) => NoiseTransport) | undefined;
       let channel: MeshChannel | undefined;
+      let keepaliveTimer: ReturnType<typeof NodeTimers.setInterval> | undefined;
+      let unanswered = 0;
+      let sent = 0n;
       const onRecord = (record: Uint8Array) => {
-        if (channel !== undefined) return channel.receive(record);
+        if (channel !== undefined) {
+          channel.receive(record);
+          return;
+        }
         if (finish === undefined) {
           const started = startMeshInitiator({
             certificateRecord: record,
@@ -165,7 +192,12 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
           channel = createMeshChannel({
             transport,
             role: "initiator",
-            write: (bytes) => socket.write(bytes),
+            write: (bytes) => {
+              socket.write(bytes);
+            },
+            onPong: () => {
+              unanswered = 0;
+            },
             // The responder opens no streams of its own but these notices, all refused once read.
             accept: (_streamId, kind, head) => {
               if (kind !== "control") return undefined;
@@ -175,6 +207,7 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
               return undefined;
             },
             onClose: () => {
+              if (keepaliveTimer !== undefined) NodeTimers.clearInterval(keepaliveTimer);
               socket.destroy();
               if (channel !== undefined) hooks.onClosed(channel);
             },
@@ -186,6 +219,21 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
         }
         settled = true;
         socket.setTimeout(0);
+        // A route that stops carrying bytes never closes the socket, so silence is noticed here.
+        const live = channel;
+        // @effect-diagnostics-next-line globalTimers:off - a timer on a Node socket's channel.
+        keepaliveTimer = NodeTimers.setInterval(() => {
+          if (unanswered >= hooks.keepalive.maxMisses) {
+            hooks.onMissed(url);
+            live.close();
+            return;
+          }
+          unanswered += 1;
+          sent += 1n;
+          const payload = new Uint8Array(MESH_KEEPALIVE_PAYLOAD_BYTES);
+          new DataView(payload.buffer).setBigUint64(0, sent);
+          live.ping(payload);
+        }, hooks.keepalive.intervalMs).unref();
         resolve({ channel });
       };
       const onBytes = (chunk: Uint8Array) => {
@@ -272,6 +320,8 @@ const makeMeshChannels = (options: {
   readonly routes: () => ReadonlyArray<MeshRouteEntry>;
   /** Whole Unix seconds, for certificate expiry. */
   readonly nowSeconds: () => number;
+  readonly keepalive: MeshKeepalive;
+  readonly onRouteFailed: (failure: MeshRouteFailure) => void;
 }) => {
   const open = new Map<string, Promise<LiveChannel>>();
   const live = new Set<MeshChannel>();
@@ -299,7 +349,7 @@ const makeMeshChannels = (options: {
   const establish = async (
     route: MeshRoute,
     key: string,
-    hooks: Omit<DialHooks, "ticket" | "onTicket">,
+    hooks: Omit<DialHooks, "ticket" | "onTicket" | "onMissed" | "keepalive">,
   ) => {
     const failures: Array<MeshChannelFailure> = [];
     for (const url of route.urls) {
@@ -310,6 +360,8 @@ const makeMeshChannels = (options: {
           ...hooks,
           ticket,
           onTicket: (issued) => tickets.set(key, issued),
+          keepalive: options.keepalive,
+          onMissed: (failedUrl) => options.onRouteFailed({ fingerprint: key, url: failedUrl }),
         });
       } catch (error) {
         failures.push(isMeshChannelError(error) ? error.failure : "unreachable");
@@ -433,17 +485,39 @@ export class MeshChannels extends Context.Service<
     readonly addressesOf: (fingerprint: string) => Effect.Effect<ReadonlyArray<string>>;
     /** A `fetch` that sends mesh origins through the channels and everything else to `base`. */
     readonly fetchVia: (base: typeof globalThis.fetch) => typeof globalThis.fetch;
+    /**
+     * Each route whose channel missed too many keepalives in a row, for the route chooser to mark
+     * failed. The channel is already closed, so the next request opens another.
+     */
+    readonly routeFailures: Stream.Stream<MeshRouteFailure>;
   }
 >()("t3/mesh/MeshChannels") {}
+
+/** How often the initiator's keepalives go out, and how many may go unanswered; see `channel.ts`. */
+export const MeshKeepaliveTiming = Context.Reference<MeshKeepalive>(
+  "t3/mesh/MeshChannels/KeepaliveTiming",
+  {
+    defaultValue: () => ({
+      intervalMs: MESH_KEEPALIVE_INTERVAL_MS,
+      maxMisses: MESH_KEEPALIVE_MAX_MISSES,
+    }),
+  },
+);
 
 /** The channels, and the `fetch` that sends mesh origins through them. */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const clock = yield* Clock.Clock;
+    const keepalive = yield* MeshKeepaliveTiming;
+    const failures = yield* PubSub.unbounded<MeshRouteFailure>();
     let routes: () => ReadonlyArray<MeshRouteEntry> = () => [];
     const channels = makeMeshChannels({
       routes: () => routes(),
       nowSeconds: () => Math.floor(clock.currentTimeMillisUnsafe() / 1000),
+      keepalive,
+      onRouteFailed: (failure) => {
+        PubSub.publishUnsafe(failures, failure);
+      },
     });
     yield* Effect.addFinalizer(() => Effect.sync(channels.closeAll));
     return Layer.mergeAll(
@@ -465,6 +539,7 @@ export const layer = Layer.unwrap(
             return yield* Effect.sync(() => channels.addressesOf(fingerprint));
           }),
           fetchVia: (base) => channels.fetchVia(base),
+          routeFailures: Stream.fromPubSub(failures),
           open: Effect.fn("MeshChannels.open")(function* (fingerprint, label) {
             yield* Effect.tryPromise({
               try: () => channels.connect(fingerprint),
