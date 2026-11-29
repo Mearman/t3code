@@ -21,13 +21,13 @@ import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "./DirectEndpoints.ts";
 import { realInterfaces } from "../mesh/MeshDiscoveryTransport.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
+import { resolveBoundEndpoints } from "./DirectEndpoints.ts";
 import {
-  NetworkInterfacesSource,
   readIsolatedLinuxBridges,
   readLinuxBridges,
-  resolveBoundEndpoints,
-} from "./DirectEndpoints.ts";
-import { readUnstableIpv6, realInterfaceGroups } from "../startupAccess.ts";
+  readUnstableIpv6,
+  realInterfaceGroups,
+} from "../startupAccess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const INTERFACES: ReturnType<typeof NodeOS.networkInterfaces> = {
@@ -646,7 +646,7 @@ describe("DirectEndpoints reads Linux facts for explicit binds too", () => {
           ),
         ),
       ),
-      Effect.provideService(NetworkInterfacesSource, () => interfaces),
+      Effect.provideService(HostProcess.NetworkInterfaces, () => interfaces),
     );
 
   effectIt.effect("drops an explicit bind that only an isolated bridge holds", () =>

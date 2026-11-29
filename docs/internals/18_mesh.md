@@ -85,30 +85,29 @@ so a signature for one never verifies as another.
   IPv6 stack carries on with IPv4 alone. The `meshDiscovery` capability says the server can do this,
   so clients can offer the switch; the setting says whether it is on.
 - **Announced IPv6 addresses.** The addresses announced are those the server's direct endpoints
-  list. For IPv6 those are the unique-local addresses (`fc00::/7`) an interface holds, listed when
-  the server is bound to `::` or to that address in any spelling, since an IPv4 wildcard socket
-  takes no IPv6 connection. The service default binds `::` only when a real, non-tunnel interface
-  holds a stable unique-local address at start, and `0.0.0.0` otherwise (a `::` listener completes
-  TCP handshakes with any routable IPv6 peer before the gate closes them, so a host with only
-  link-local or global addresses keeps the IPv4 listener; a unique-local address that arrives later
-  needs a restart), and its private-network gate serves IPv6 loopback and unique-local peers as well
-  as private IPv4 ones, so an IPv6-only network is discovered and linked without an explicit host.
-  Global addresses are never listed, as public IPv4 ones are not: the credential travels over plain
-  http. A network with only global IPv6 addresses is therefore heard and listed but announces no
-  address. Tunnel, container, bridge-port, isolated-bridge and peer-to-peer interfaces contribute no
-  IPv6 address; an explicit tailnet IPv6 bind is still a direct endpoint but is held by a tunnel, so
-  discovery never announces it. An explicit IPv4 bind is listed as asked, even on an isolated
-  bridge, while an explicit unique-local IPv6 bind needs an eligible interface to hold it. A service
-  on `::` keeps `http://127.0.0.1` as its local origin, so saved browser state is unaffected; an
-  explicit `::` bind still uses `http://[::1]`. The IPv6-only pairing address is the first stable
-  unique-local address of a non-tunnel interface. On Linux the kernel's flags (`/proc/net/if_inet6`)
-  exclude temporary, deprecated and tentative addresses, so the stable one is listed. Node's data
-  does not say so on macOS or Windows, so there a held temporary address can be listed until the
-  interface drops it. A presence is link-scoped (hop limit 1, `ff02`) and already carries the stable
-  environment id and key, so a temporary address adds no stable identifier. Tailscale's IPv6 range
-  is tagged tailnet only on a tunnel interface, since any host on a link can advertise that range.
-  VPNs that present a normal-looking adapter, and overlay or container networks whose names are not
-  on the list, cannot be told apart from a LAN.
+  list. For IPv6 those are the unique-local addresses (`fc00::/7`) an eligible interface holds,
+  listed when the server is bound to `::` or to that address in any spelling, since an IPv4 wildcard
+  socket takes no IPv6 connection. Global addresses are never listed, as public IPv4 ones are not:
+  the credential travels over plain http, so a network with only global IPv6 addresses is heard and
+  listed but announces no address. Tunnel, container, bridge-port, isolated-bridge and peer-to-peer
+  interfaces contribute no IPv6 address, and an explicit tailnet IPv6 bind is a direct endpoint that
+  discovery never announces, since a tunnel holds it. An explicit IPv4 bind is listed as asked, as
+  it was before IPv6, while an explicit unique-local IPv6 bind needs an eligible interface to hold
+  it. On Linux the kernel's flags (`/proc/net/if_inet6`) exclude temporary, deprecated and tentative
+  addresses; elsewhere a held temporary address can be listed until the interface drops it. A
+  presence is link-scoped and already carries the stable environment id and key, so a temporary
+  address adds no stable identifier. Tailscale's IPv6 range tags an address as tailnet only on a
+  tunnel interface, since any host on a link can advertise that range.
+- **The service listener.** The listener is fixed for the life of the process. The service binds
+  `::` only when a real, non-tunnel interface holds a stable unique-local address when it starts,
+  and `0.0.0.0` otherwise, because a `::` listener completes TCP handshakes with any routable IPv6
+  peer before the gate closes them. On Linux a unique-local address still in duplicate-address
+  detection is given a bounded time to settle first, and the decision and its reason are logged. A
+  unique-local address that arrives after the choice needs a service restart. The connection string
+  and the pairing address come from the bind host: an IPv6 address is named only when the listener
+  is `::`, and it is a stable unique-local address of an eligible interface. The service's local
+  origin stays `http://127.0.0.1`, which a `::` listener also takes; an explicit `::` bind uses
+  `http://[::1]`.
 
 ## Trust
 

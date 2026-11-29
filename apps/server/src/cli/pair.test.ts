@@ -14,6 +14,7 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { Ipv6FlagsPath } from "../startupAccess.ts";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -344,6 +345,65 @@ describe("t3 pair", () => {
         off: () => undefined,
       }),
     ),
+  );
+
+  it.effect(
+    "names a stable unique-local address from the kernel's flags and the interface seam",
+    () =>
+      withDescriptorServer((origin) =>
+        Effect.gen(function* () {
+          const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-test-"));
+          const port = Number(new URL(origin).port);
+          const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+          yield* persistServerRuntimeState({
+            path: statePath,
+            state: yield* makePersistedServerRuntimeState({
+              config: { host: "::", devUrl: undefined, privateNetworkOnly: true },
+              port,
+            }),
+          });
+          const flags = NodePath.join(baseDir, "if_inet6");
+          NodeFS.writeFileSync(
+            flags,
+            [
+              "fd00000100000000000000000000aaaa 02 40 00 01 en0",
+              "fd000001000000000000000000000010 02 40 00 00 en0",
+            ].join("\n"),
+          );
+          const output = yield* captureStdout(runCli(["pair", "--base-dir", baseDir])).pipe(
+            Effect.provideService(Ipv6FlagsPath, flags),
+          );
+          // The first unique-local address is temporary, so the stable one is named.
+          assert.include(output, `Pairing URL: http://[fd00:1::10]:${port}/pair#token=`);
+        }),
+      ).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.NetworkInterfaces, () => ({
+          en0: ["fd00:1::aaaa", "fd00:1::10"].map((address) => ({
+            address,
+            netmask: "ffff:ffff:ffff:ffff::",
+            family: "IPv6" as const,
+            mac: "aa:bb:cc:dd:ee:ff",
+            internal: false,
+            cidr: `${address}/64`,
+            scopeid: 0,
+          })),
+        })),
+        Effect.provideService(HostProcess.Environment, {
+          ...process.env,
+          [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            childVersion: packageJson.version,
+          }),
+        }),
+        Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, {
+          connected: false,
+          send: () => false,
+          on: () => undefined,
+          off: () => undefined,
+        }),
+      ),
   );
 
   it.effect("pairs through the recorded dev web URL for dev servers", () =>
