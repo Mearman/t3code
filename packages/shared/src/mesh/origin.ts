@@ -24,6 +24,12 @@ export function meshOriginFingerprint(url: string): string | undefined {
   return meshHostFingerprint(parsed.hostname);
 }
 
+/** Whether `hostname` lies under the mesh's own domain, well-formed fingerprint or not. */
+export function isMeshDomainHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.+$/u, "");
+  return host === "t3-mesh.invalid" || host.endsWith(".t3-mesh.invalid");
+}
+
 /** The fingerprint a host name names, if it is a mesh host. */
 export function meshHostFingerprint(hostname: string): string | undefined {
   return MESH_HOST.exec(hostname)?.[1];

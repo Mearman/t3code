@@ -114,6 +114,7 @@ import * as MeshDiscoveryTransport from "./mesh/MeshDiscoveryTransport.ts";
 import * as MeshHttp from "./mesh/http.ts";
 import * as MeshChannelKey from "./mesh/MeshChannelKey.ts";
 import * as MeshChannelRoute from "./mesh/MeshChannelRoute.ts";
+import * as MeshHostGuard from "./mesh/MeshHostGuard.ts";
 import * as MeshChannels from "./mesh/MeshChannels.ts";
 import * as MeshIdentity from "./mesh/MeshIdentity.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
@@ -1074,6 +1075,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
   Layer.provide(ProviderMaintenanceRunner.layer),
   Layer.provide(layerCommandReadiness),
+  Layer.provide(MeshHostGuard.layer),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
 );
