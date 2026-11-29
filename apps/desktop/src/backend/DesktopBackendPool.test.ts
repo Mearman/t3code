@@ -126,17 +126,23 @@ function layerPool(
     readonly withoutRecoveryWorker?: boolean;
   } = {},
 ): Layer.Layer<DesktopBackendPool.DesktopBackendPool | DesktopState.DesktopState> {
-  return DesktopBackendPool.layer.pipe(
+  const poolLayer =
+    options.withoutRecoveryWorker === true
+      ? DesktopBackendPool.layerWithRecoveryWorker.pipe(
+          Layer.provide(Layer.succeed(DesktopBackendPool.DesktopBackendRecoveryWorker, undefined)),
+        )
+      : DesktopBackendPool.layer;
+  return poolLayer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         DesktopEnvironment.layer({
           dirname: "/repo/apps/desktop/src",
           homeDirectory: "/test-home",
-          platform: options.withoutRecoveryWorker === true ? "darwin" : "linux",
+          platform: "linux",
           processArch: "x64",
           appVersion: "1.2.3",
           appPath: "/repo",
-          isPackaged: options.withoutRecoveryWorker !== true,
+          isPackaged: true,
           resourcesPath: "/missing/resources",
           runningUnderArm64Translation: false,
         }).pipe(
