@@ -257,6 +257,36 @@ describe("a fault after the channel is handed over", () => {
 });
 
 describe("what the responder sends", () => {
+  it("is read as a ticket only after the notice's separator", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const heard = initiatorHooks();
+    let refusals = 0;
+    let bothRefused: () => void = () => {};
+    const refused = new Promise<void>((resolve) => {
+      bothRefused = resolve;
+    });
+    const counting = {
+      ...silentStream,
+      reset: () => {
+        refusals += 1;
+        if (refusals === 2) bothRefused();
+      },
+    };
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        served.channel.open("control", encoder.encode("ticketabc"), counting);
+        served.channel.open("control", encoder.encode("ticket abc"), counting);
+      },
+    });
+    await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
+    await refused;
+    await heard.ticket;
+    expect(heard.heard.tickets).toEqual(["abc"]);
+  });
+
   it("is read as a notice only on a control stream", async () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();
@@ -367,12 +397,30 @@ describe("a responder that floods the initiator with streams", () => {
         }
       },
     });
-    const channel = await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard })
+    // Each write the initiator makes after the handshake is counted, and the wait ends at the close or at one write past the bound, whichever comes first, so a missing bound fails on the count, not on the test timeout.
+    let writes = 0;
+    let open = false;
+    let overrun: () => void = () => {};
+    const pastBound = new Promise<void>((resolve) => {
+      overrun = resolve;
+    });
+    const counting: MeshRecordTransport = {
+      read: () => a.transport.read(),
+      write: (data) => {
+        if (open) {
+          writes += 1;
+          if (writes > MESH_MAX_REFUSED_STREAMS) overrun();
+        }
+        return a.transport.write(data);
+      },
+      reset: (reason) => a.transport.reset(reason),
+    };
+    const channel = await openInitiator(counting, pinned.identity.publicKey, { hooks: heard })
       .opening;
-    const atOpen = a.written.length;
-    await heard.closed;
+    open = true;
+    await Promise.race([heard.closed, pastBound]);
     expect({
-      refusals: a.written.length - atOpen,
+      refusals: writes,
       closed: channel.closed,
       resets: a.resets,
       violation: heard.heard.closes[0],
