@@ -29,6 +29,10 @@ export class MeshWebSocketTransportError extends Schema.TaggedError<MeshWebSocke
   { reason: MeshWebSocketTransportReason, detail: Schema.String },
 ) {}
 
+// An ordinary browser page (one not cross-origin isolated) and Hermes have no SharedArrayBuffer global, so naming it unguarded throws.
+const isSharedArrayBuffer = (data: unknown): data is SharedArrayBuffer =>
+  typeof SharedArrayBuffer !== "undefined" && data instanceof SharedArrayBuffer;
+
 /** What the transport needs of a WebSocket; the DOM's and React Native's both have it. */
 export interface MeshWebSocketPort {
   /** Set to `"arraybuffer"` by the transport: a Blob, the browser default, can be read only asynchronously, out of order with later messages. */
@@ -109,7 +113,7 @@ export function meshWebSocketTransport(socket: MeshWebSocketPort): {
     message(data) {
       if (failure !== undefined || ended) return;
       const bytes =
-        data instanceof ArrayBuffer || data instanceof SharedArrayBuffer
+        data instanceof ArrayBuffer || isSharedArrayBuffer(data)
           ? new Uint8Array(data)
           : ArrayBuffer.isView(data)
             ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
