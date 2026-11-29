@@ -278,6 +278,147 @@ describe("resolveBoundEndpoints", () => {
   });
 });
 
+const ipv6Entry = (address: string, mac = "aa:bb:cc:dd:ee:ff", scopeid = 4) => ({
+  address,
+  netmask: "ffff:ffff:ffff:ffff::",
+  family: "IPv6" as const,
+  mac,
+  internal: false,
+  cidr: `${address}/64`,
+  scopeid,
+});
+
+const WITH_ULA = {
+  ...INTERFACES,
+  en0: [
+    ...(INTERFACES.en0 ?? []),
+    ipv6Entry("fd00:1::10"),
+    // A global address and a link-local one: neither is announced.
+    ipv6Entry("2001:db8::10"),
+  ],
+};
+
+describe("resolveBoundEndpoints over IPv6", () => {
+  const wildcard = { platform: "linux", host: "::", port: 3773 } as const;
+
+  it("lists each interface's own unique-local addresses for a wildcard bind, bracketed", () => {
+    const interfaces = {
+      ...WITH_ULA,
+      en5: [
+        {
+          address: "10.0.0.7",
+          netmask: "255.255.255.0",
+          family: "IPv4" as const,
+          mac: "aa:bb:cc:dd:ee:05",
+          internal: false,
+          cidr: "10.0.0.7/24",
+        },
+        ipv6Entry("fd00:2::7", "aa:bb:cc:dd:ee:05", 6),
+      ],
+    };
+    expect(resolveBoundEndpoints({ ...wildcard, interfaces })).toEqual([
+      { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+      { kind: "tailnet", httpBaseUrl: "http://100.101.102.103:3773/" },
+      { kind: "lan", httpBaseUrl: "http://10.0.0.7:3773/" },
+      { kind: "lan", httpBaseUrl: "http://[fd00:1::10]:3773/" },
+      { kind: "lan", httpBaseUrl: "http://[fd00:2::7]:3773/" },
+    ]);
+  });
+
+  it("lists no IPv6 address for an IPv4 wildcard bind, which accepts no IPv6 connection", () => {
+    const urls = resolveBoundEndpoints({
+      platform: "linux",
+      host: "0.0.0.0",
+      port: 3773,
+      interfaces: WITH_ULA,
+    }).map((endpoint) => endpoint.httpBaseUrl);
+    expect(urls.some((url) => url.includes("["))).toBe(false);
+  });
+
+  it("never lists a global, link-local or loopback IPv6 address", () => {
+    const urls = resolveBoundEndpoints({ ...wildcard, interfaces: WITH_ULA }).map(
+      (endpoint) => endpoint.httpBaseUrl,
+    );
+    expect(urls).not.toContain("http://[2001:db8::10]:3773/");
+    expect(urls.some((url) => url.includes("fe80") || url.includes("[::1]"))).toBe(false);
+  });
+
+  it("skips container and VM networks and isolated bridges", () => {
+    const interfaces = {
+      ...WITH_ULA,
+      docker0: [ipv6Entry("fd00:3::1", "02:42:ac:11:00:01")],
+      isolated0: [ipv6Entry("fd00:4::1", "02:42:ac:11:00:02")],
+      awdl0: [ipv6Entry("fd00:5::1")],
+    };
+    const urls = resolveBoundEndpoints({
+      ...wildcard,
+      interfaces,
+      isolatedBridges: new Set(["isolated0"]),
+    }).map((endpoint) => endpoint.httpBaseUrl);
+    expect(urls.filter((url) => url.includes("["))).toEqual(["http://[fd00:1::10]:3773/"]);
+  });
+
+  it("skips a tunnel's IPv6 addresses on every platform, and keeps its IPv4 address", () => {
+    const interfaces = {
+      en0: WITH_ULA.en0,
+      tailscale0: [
+        ...vpnInterface("100.70.1.2"),
+        ipv6Entry("fd7a:115c:a1e0::9", "00:00:00:00:00:00"),
+      ],
+      tun0: [ipv6Entry("fd00:6::1")],
+      corp: [ipv6Entry("fd00:7::1", "00:00:00:00:00:00")],
+    };
+    for (const platform of ["linux", "darwin", "win32"] as const) {
+      const urls = resolveBoundEndpoints({ ...wildcard, platform, interfaces }).map(
+        (endpoint) => endpoint.httpBaseUrl,
+      );
+      expect(urls.filter((url) => url.includes("["))).toEqual(["http://[fd00:1::10]:3773/"]);
+      expect(urls).toContain("http://100.70.1.2:3773/");
+    }
+  });
+
+  it("skips Windows host-only adapters", () => {
+    const interfaces = {
+      ...WITH_ULA,
+      "VirtualBox-Host-Only-Netzwerk": [ipv6Entry("fd00:8::1", "0A:00:27:00:01:01")],
+    };
+    const urls = resolveBoundEndpoints({ ...wildcard, platform: "win32", interfaces }).map(
+      (endpoint) => endpoint.httpBaseUrl,
+    );
+    expect(urls.filter((url) => url.includes("["))).toEqual(["http://[fd00:1::10]:3773/"]);
+  });
+
+  it("reports no unique-local address on a cloud VM, whose private network no client shares", () => {
+    expect(resolveBoundEndpoints({ ...wildcard, interfaces: WITH_ULA, onCloudVm: true })).toEqual([
+      { kind: "tailnet", httpBaseUrl: "http://100.101.102.103:3773/" },
+    ]);
+  });
+
+  it("reports an explicit unique-local bind only while an interface holds the address", () => {
+    expect(
+      resolveBoundEndpoints({ ...wildcard, host: "fd00:1::10", interfaces: WITH_ULA }),
+    ).toEqual([{ kind: "lan", httpBaseUrl: "http://[fd00:1::10]:3773/" }]);
+    // The address was removed from the interface after the bind was configured.
+    expect(
+      resolveBoundEndpoints({ ...wildcard, host: "fd00:1::99", interfaces: WITH_ULA }),
+    ).toEqual([]);
+    // Held only by a tunnel or a container network.
+    const held = {
+      docker0: [ipv6Entry("fd00:3::1", "02:42:ac:11:00:01")],
+      tun0: [ipv6Entry("fd00:6::1")],
+    };
+    for (const host of ["fd00:3::1", "fd00:6::1"]) {
+      expect(resolveBoundEndpoints({ ...wildcard, host, interfaces: held })).toEqual([]);
+    }
+  });
+
+  it("never reports an explicit global or link-local bind", () => {
+    for (const host of ["2001:db8::10", "fe80::1"]) {
+      expect(resolveBoundEndpoints({ ...wildcard, host, interfaces: WITH_ULA })).toEqual([]);
+    }
+  });
+});
+
 describe("readIsolatedLinuxBridges", () => {
   effectIt.effect("finds bridges whose ports never reach a NIC, under any name", () =>
     Effect.gen(function* () {
