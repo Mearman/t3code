@@ -1035,7 +1035,8 @@ both(
         if (waiting.channel === undefined) return yield* Effect.die("no channel");
         yield* requestOver(waiting.channel, GET("/test/authenticated", bearer));
         expect(waiting.notices.filter((notice) => notice.startsWith("ticket "))).toEqual([]);
-        holder.socket.destroy();
+        // Ended rather than destroyed, so it closes only once the responder has closed its side, which it does after freeing the holder's slot: the next credentialed request finds room.
+        holder.socket.end();
         yield* Effect.promise(() => holder.closed);
         yield* requestOver(waiting.channel, GET("/test/authenticated", bearer));
         expect((yield* ticketOf(waiting)).length).toBeGreaterThan(0);
