@@ -62,6 +62,10 @@ describe("isMeshUrl", () => {
     `http://${FINGERPRINT}.t3-mesh\uFF0Einvalid/`,
     `http://${FINGERPRINT}.t3-mesh.invalid:80../`,
     `http://[${FINGERPRINT}.t3-mesh.invalid]/`,
+    // Each needs one reading: fullwidth letters only the parser maps, a refused URL only the written authority reads.
+    `http://${FINGERPRINT}.\uFF54\uFF13-mesh.invalid../`,
+    `http://[${FINGERPRINT}.t3-mesh%2Einvalid]/`,
+    `http://user@[${FINGERPRINT}.t3-mesh.invalid]/`,
     `ws://${FINGERPRINT}.t3-mesh.invalid../ws`,
     "http://t3-mesh.invalid/",
     "http://not-a-fingerprint.t3-mesh.invalid:80/",

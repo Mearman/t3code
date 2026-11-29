@@ -87,6 +87,8 @@ export interface HttpAnswer {
   readonly status: number;
   readonly headers?: HttpHeaders;
   readonly body?: Uint8Array;
+  /** The server ends its side only once this settles, after the whole response is out. */
+  readonly endAfter?: Promise<void>;
 }
 
 /** A served channel, with the knobs a test turns. */
@@ -220,6 +222,7 @@ async function serveStream(
     }),
   );
   if (!bodiless && replyBody.length > 0) await stream.write(replyBody);
+  await reply.endAfter;
   await stream.end().catch(() => {});
 }
 
@@ -280,8 +283,8 @@ export function fakeMeshNetwork(
     body: encoder.encode("ok"),
   }),
   behaviour: {
-    /** Every channel refuses every stream, as a responder that is always draining does. */
-    readonly refuseStreams?: boolean;
+    /** Channels that refuse every stream, as a draining responder does: all of them, or those whose index (in serving order) passes. */
+    readonly refuseStreams?: boolean | ((channelIndex: number) => boolean);
     /** A ticket notice each channel sends as soon as its handshake is done. */
     readonly ticketOnOpen?: string;
   } = {},
@@ -327,7 +330,10 @@ export function fakeMeshNetwork(
         entry = {
           channel: responder,
           protocols: socket.protocols,
-          refuseStreams: behaviour.refuseStreams === true,
+          refuseStreams:
+            typeof behaviour.refuseStreams === "function"
+              ? behaviour.refuseStreams(served.length)
+              : behaviour.refuseStreams === true,
           notice: (text) =>
             void responder.open("control", encoder.encode(text), {
               data: () => {},

@@ -20,6 +20,7 @@ import {
 import {
   createMeshClientTransport,
   MESH_CHANNEL_OPEN_TIMEOUT_MS,
+  MESH_QUEUED_STREAMS_MAX,
   MESH_SOCKET_CLOSE_TIMEOUT_MS,
   type MeshClientTransportOptions,
 } from "./transport.ts";
@@ -410,6 +411,78 @@ describe("mesh channels", () => {
     expect(responses.every((response) => response.status === 200)).toBe(true);
     expect(network.heard).toHaveLength(40);
     expect(network.sockets).toHaveLength(1);
+  });
+
+  // One request waits while 32 are held; releasing one frees one slot, which needs the stream to close at both ends.
+  it.each([
+    ["this side ends last", false],
+    ["the server ends last", true],
+  ])("starts a queued request once one slot frees, when %s", async (_name, serverLast) => {
+    let releaseFirst: () => void = () => {};
+    const first = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let endFirst: () => void = () => {};
+    const ended = new Promise<void>((resolve) => {
+      endFirst = resolve;
+    });
+    const { machine, network, transport } = setup({
+      answer: async ({ head }) => {
+        if (head.target !== "/0") {
+          if (head.target !== "/32") await new Promise<never>(() => {});
+          return { status: 200 };
+        }
+        await first;
+        return { status: 200, ...(serverLast ? { endAfter: ended } : {}) };
+      },
+    });
+    const requests = Array.from({ length: 33 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`),
+    );
+    while (network.heard.length < 32) await settle(1);
+    releaseFirst();
+    expect((await requests[0])?.status).toBe(200);
+    await settle();
+    endFirst();
+    expect((await requests[32])?.status).toBe(200);
+  });
+
+  it("refuses a request once the queue for a stream is full", async () => {
+    const { machine, network, transport } = setup({ answer: () => new Promise<never>(() => {}) });
+    const requests = Array.from({ length: 32 + MESH_QUEUED_STREAMS_MAX }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`).catch(() => undefined),
+    );
+    while (network.heard.length < 32) await settle(1);
+    expect(await failureOf(transport.fetch(`${machine.origin}/over`))).toBe("queue_full");
+    transport.close();
+    await Promise.all(requests);
+  });
+
+  it("sends a queued request to a fresh channel when its channel closes", async () => {
+    const { machine, network, transport } = setup({
+      answer: ({ head }) =>
+        head.target === "/queued" ? { status: 200 } : new Promise<never>(() => {}),
+    });
+    const held = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`).catch(() => undefined),
+    );
+    const queued = transport.fetch(`${machine.origin}/queued`);
+    while (network.heard.length < 32) await settle(1);
+    network.served[0]?.channel.close();
+    expect((await queued).status).toBe(200);
+    expect(network.sockets).toHaveLength(2);
+    await Promise.all(held);
+  });
+
+  it("drops a closed channel from the pool, so a refusal on the next one still has its retry", async () => {
+    const { machine, network, transport } = setup({
+      served: { refuseStreams: (channelIndex) => channelIndex === 1 },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.channel.close();
+    await settle();
+    expect((await transport.fetch(`${machine.origin}/`)).status).toBe(200);
+    expect(network.sockets).toHaveLength(3);
   });
 
   it("closes a channel that finishes opening after the transport closed", async () => {

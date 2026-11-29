@@ -205,15 +205,8 @@ export function createMeshClientTransport(
         failed("unreachable", `The platform refused to open ${route}: ${String(error)}`),
       );
     }
-    if ("binaryType" in socket) {
-      socket.binaryType = "arraybuffer";
-      if (socket.binaryType !== "arraybuffer") {
-        socket.close(MeshWebSocketCloseCode.normal, "");
-        return Promise.resolve(
-          failed("unsupported_socket", "The platform's WebSocket gives no ArrayBuffer messages."),
-        );
-      }
-    }
+    // A platform that ignores this delivers text or Blobs, which the channel transport closes with 4003, reported below as unsupported_socket.
+    if ("binaryType" in socket) socket.binaryType = "arraybuffer";
     // The code this side closed with, which says whose fault the end was.
     let ownClose: number | undefined;
     const wire = meshWebSocketTransport({
@@ -223,12 +216,8 @@ export function createMeshClientTransport(
         socket.close(code, reason);
       },
     });
-    let socketOpened = false;
     let closeCode: number | undefined;
     let timedOut = false;
-    socket.addEventListener("open", () => {
-      socketOpened = true;
-    });
     socket.addEventListener("message", (event) => wire.message(event.data));
     socket.addEventListener("close", (event) => {
       closeCode = event.code;
@@ -275,7 +264,6 @@ export function createMeshClientTransport(
             return failed(error.failure, error.detail);
           case "closed":
             if (timedOut) return failed("unreachable", `${route} did not open a channel in time.`);
-            if (!socketOpened) return failed("unreachable", `${route} did not open.`);
             if (ownClose === MeshWebSocketCloseCode.textMessage) {
               return failed("unsupported_socket", "The platform's WebSocket delivered text.");
             }
