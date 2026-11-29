@@ -23,6 +23,7 @@ const LOCAL_REFUSALS = [
   "credit_exceeded",
   "stream_limit",
   "stream_ids_exhausted",
+  "channel_closed",
 ] as const;
 
 const MeshProtocolErrorReason = Schema.Literals([...PEER_VIOLATIONS, ...LOCAL_REFUSALS]);
