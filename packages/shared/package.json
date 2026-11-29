@@ -758,6 +758,14 @@
     "./mesh/httpClient": {
       "types": "./src/mesh/httpClient.ts",
       "import": "./src/mesh/httpClient.ts"
+    },
+    "./mesh/webSocket": {
+      "types": "./src/mesh/webSocket.ts",
+      "import": "./src/mesh/webSocket.ts"
+    },
+    "./mesh/webSocketClient": {
+      "types": "./src/mesh/webSocketClient.ts",
+      "import": "./src/mesh/webSocketClient.ts"
     }
   },
   "scripts": {
