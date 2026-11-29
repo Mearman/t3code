@@ -94,6 +94,10 @@ export const PeerLinkMeshMigrationOutcome = Schema.Literals([
   "not_heard",
   "identity_mismatch",
   "verification_failed",
+  /** Checked, but the link changed or was unlinked before it could be moved. */
+  "changed",
+  /** Checked, but saving the move failed. */
+  "write_failed",
 ]);
 export type PeerLinkMeshMigrationOutcome = typeof PeerLinkMeshMigrationOutcome.Type;
 

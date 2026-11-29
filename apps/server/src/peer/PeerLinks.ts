@@ -102,6 +102,8 @@ export interface ResolvedPeerLink {
 /** A link resolved at the mesh origin of the identity its machine proved. */
 export interface MeshResolvedPeerLink extends ResolvedPeerLink {
   readonly identityKey: string;
+  /** Where its token is kept: a new link in the meantime keeps its token under another name. */
+  readonly secretName: string;
 }
 
 /**
@@ -185,15 +187,17 @@ export class PeerLinks extends Context.Service<
      */
     readonly linkIdentity: (environmentId: EnvironmentId) => Effect.Effect<string, PeerLinkError>;
     /**
-     * The link ready to call at the mesh origin of `linkIdentity`, after the machine answered as
-     * itself and proved that identity inside the channel. Nothing about the link is changed.
+     * The link ready to call at the mesh origin of `identityKey`, from `linkIdentity`, once the
+     * machine answered there as itself. Nothing about the link is changed.
      */
     readonly resolveAtMesh: (
       environmentId: EnvironmentId,
+      identityKey: string,
     ) => Effect.Effect<MeshResolvedPeerLink, PeerLinkError>;
     /**
      * Moves a link resolved by `resolveAtMesh` onto its mesh origin, dropping its tunnel addresses
-     * and keeping its token, access and dates. Refused if the link changed since it was resolved.
+     * and keeping its token, access and dates. Refused with `unknown_link` if the link was changed,
+     * linked again or pinned to another key since it was resolved; `storage` if the write failed.
      */
     readonly adoptMeshRoute: (
       resolved: MeshResolvedPeerLink,
@@ -1075,7 +1079,11 @@ const make = Effect.gen(function* () {
         message: `The link to ${link.label} lost its credential. Link it again.`,
       });
     }
-    return { link, token: new TextDecoder().decode(stored.value) };
+    return {
+      link,
+      token: new TextDecoder().decode(stored.value),
+      secretName: row.value.secret_name,
+    };
   });
 
   const linkIdentity: PeerLinks["Service"]["linkIdentity"] = Effect.fn("PeerLinks.linkIdentity")(
@@ -1104,9 +1112,8 @@ const make = Effect.gen(function* () {
   );
 
   const resolveAtMesh: PeerLinks["Service"]["resolveAtMesh"] = Effect.fn("PeerLinks.resolveAtMesh")(
-    function* (environmentId) {
-      const identityKey = yield* linkIdentity(environmentId);
-      const { link, token } = yield* usableLink(environmentId);
+    function* (environmentId, identityKey) {
+      const { link, token, secretName } = yield* usableLink(environmentId);
       const key = decodeMeshIdentityKey(identityKey);
       if (key === undefined) return yield* failStorage("a stored mesh identity key is unreadable");
       const fingerprint = meshIdentityFingerprint(key);
@@ -1118,17 +1125,14 @@ const make = Effect.gen(function* () {
           message: `The identity ${fingerprint} answered as another environment, ${printableText(peer.label)}.`,
         });
       }
-      // The channel already ends at that identity; asking again keeps one rule for every route.
-      if ((yield* provenIdentity(origin, peer, fingerprint)) !== identityKey) {
-        return yield* identityRefused(origin, peer.label);
-      }
+      // No second proof: a mesh origin is reached only through a channel that ends at that key.
       if (!linkLimitsHold(peer)) {
         return yield* new PeerLinkError({
           reason: "incompatible",
           message: `${link.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
         });
       }
-      return { link, url: origin, token, capabilities: peer.capabilities, identityKey };
+      return { link, url: origin, token, capabilities: peer.capabilities, identityKey, secretName };
     },
   );
 
@@ -1154,6 +1158,7 @@ const make = Effect.gen(function* () {
         WHERE environment_id = ${link.environmentId}
           AND urls_json = ${expectedJson}
           AND linked_at = ${DateTime.formatIso(link.linkedAt)}
+          AND secret_name = ${resolved.secretName}
           AND NOT EXISTS (
             SELECT 1 FROM fork_peer_link_mesh_identity
             WHERE environment_id = ${link.environmentId} AND mesh_identity_key != ${identityKey}
@@ -1167,7 +1172,6 @@ const make = Effect.gen(function* () {
         ON CONFLICT (environment_id) DO UPDATE SET mesh_urls_json = excluded.mesh_urls_json
       `;
     }).pipe(sql.withTransaction, Effect.catchTags({ SqlError: failStorage }));
-    yield* rememberRoute(link.environmentId, identityKey, meshUrlsJson);
     return { ...link, urls: route.urls, meshIdentityKey: identityKey } satisfies PeerLink;
   });
 

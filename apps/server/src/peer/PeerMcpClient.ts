@@ -49,14 +49,20 @@ export class PeerMcpClient extends Context.Service<
     ) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
     /**
      * Calls as `call` does, at an address resolved by the caller, and records no outcome on the
-     * link: a check of a route the link does not use yet says nothing about the link's own.
+     * link: a check of a route the link does not use yet says nothing about the link's own. A
+     * connection that dropped is `PeerCallDropped`, apart from an answer that refused.
      */
     readonly callAt: <S extends Schema.Decoder<unknown>>(
       resolved: PeerLinks.ResolvedPeerLink,
       input: PeerCallInput<S>,
-    ) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    ) => Effect.Effect<S["Type"], OrchestratorMcpFailure | PeerCallDropped>;
   }
 >()("t3/peer/PeerMcpClient") {}
+
+/** The connection carrying a call ended or timed out before the peer answered. */
+export class PeerCallDropped extends Schema.TaggedError<PeerCallDropped>()("PeerCallDropped", {
+  message: Schema.String,
+}) {}
 
 export interface PeerCallInput<S extends Schema.Decoder<unknown>> {
   readonly tool: string;
@@ -355,7 +361,14 @@ const make = Effect.gen(function* () {
   );
 
   const callAt: PeerMcpClient["Service"]["callAt"] = (resolved, input) =>
-    settled(callResolved(resolved, input));
+    callResolved(resolved, input).pipe(
+      Effect.catchTags({
+        HttpClientError: () =>
+          Effect.fail(new PeerCallDropped({ message: stoppedAnswering.message })),
+        TimeoutError: () => Effect.fail(new PeerCallDropped({ message: stoppedAnswering.message })),
+      }),
+      Effect.flatMap(Effect.fromResult),
+    );
 
   return PeerMcpClient.of({ call, callAt });
 });
