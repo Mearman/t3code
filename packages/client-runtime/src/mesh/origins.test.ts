@@ -118,6 +118,9 @@ const MESH_SPELLINGS: ReadonlyArray<string> = [
   `http://user@[${F}.t3-mesh.invalid]/`,
   `//[${F}.t3-mesh.invalid]/`,
   ` http://[${F}.t3-mesh.invalid]/`,
+  // Refused by the parser, so only the written authority reads them: a backslash scheme-less form, and one slash after the scheme.
+  `\\\\${F}.t3-mesh.invalid:99999\\`,
+  `http:/${F}.t3-mesh.invalid:99999/`,
   `\thttp://[${F}.t3-mesh.inv\talid]/`,
   `http://[${F}.t3-mesh.invalid..]:80/`,
   `http://[${F}.t3-mesh.invalid]:80../`,
