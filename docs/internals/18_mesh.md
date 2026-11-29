@@ -70,10 +70,15 @@ so a signature for one never verifies as another.
   discovery off, logged, and retried at the next interval, never the server down. A host with no
   IPv6 stack carries on with IPv4 alone. The `meshDiscovery` capability says the server can do this,
   so clients can offer the switch; the setting says whether it is on.
-- **Known limit.** What is announced is what the direct endpoints resolve, and those are private
-  IPv4 addresses (plus a tailnet IPv6 address), so on a network with no IPv4 a machine is heard and
-  listed but names no address to link at
-  ([#80](https://github.com/Mearman/t3code/issues/80)).
+- **Announced IPv6 addresses.** The addresses announced are those the server's direct endpoints
+  list, and for IPv6 those are unique-local addresses (`fc00::/7`) an interface holds, listed only
+  when the server is bound to `::` or to that address, since an IPv4 wildcard socket takes no IPv6
+  connection. Global addresses are never listed, as public IPv4 ones are not: the credential travels
+  over plain http. Tunnel, container and peer-to-peer interfaces contribute no IPv6 address. Node
+  does not report which addresses are temporary (privacy) ones, so a held temporary unique-local
+  address can be announced; it leaves the announcement once the interface drops it. A network that
+  has only global IPv6 addresses is still heard and listed but announces no address, since reaching
+  one would send the credential over plain http beyond the local network.
 
 ## Trust
 

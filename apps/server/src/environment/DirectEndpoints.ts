@@ -28,6 +28,7 @@ import * as ServerEnvironment from "./ServerEnvironment.ts";
 import {
   isLoopbackHost,
   isPrivateNetworkAddress,
+  isTunnelInterface,
   isVirtualInterface,
   WINDOWS_HOST_ADAPTER_MAC,
 } from "../startupAccess.ts";
@@ -46,9 +47,16 @@ export class DirectEndpoints extends Context.Service<
 >()("t3/environment/DirectEndpoints") {}
 
 // Credentials travel over HTTP; public IPs leak them and hostnames can resolve differently per client.
-// Wildcard binds stay IPv4: the private-network listener check accepts only IPv4 peers.
 const isAdvertisableAddress = (address: string): boolean =>
   NodeNet.isIPv4(address) && !address.startsWith("127.") && isPrivateNetworkAddress(address);
+
+/**
+ * A unique-local IPv6 address (fc00::/7): private like an IPv4 LAN address. Global addresses are
+ * never advertised, as public IPv4 ones are not, and a link-local one needs a zone no client has.
+ * Node does not say whether an address is a temporary (privacy) one, so a held one is listed.
+ */
+const isAdvertisableIpv6Address = (address: string): boolean =>
+  NodeNet.isIPv6(address) && (Number.parseInt(address.split(":")[0] ?? "", 16) & 0xfe00) === 0xfc00;
 
 // macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
 const isTailscaleInterface = (
@@ -73,24 +81,39 @@ export function resolveBoundEndpoints(input: {
       isTailscaleInterface(name, entries) ? entries.map((entry) => entry.address) : [],
     ),
   );
-  const addresses = isWildcardHost(input.host)
-    ? Object.entries(input.interfaces)
-        .flatMap(([name, entries]) =>
-          isVirtualInterface(name, input.platform) || input.isolatedBridges?.has(name)
-            ? []
-            : (entries ?? []),
-        )
-        .filter(
+  const eligible = Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
+    isVirtualInterface(name, input.platform) || input.isolatedBridges?.has(name)
+      ? []
+      : [{ entries, tunnel: isTunnelInterface(name, entries) }],
+  );
+  const usable = (entry: NodeOS.NetworkInterfaceInfo) =>
+    !entry.internal && !(input.platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac));
+  // A tunnel has no link: only its IPv4 address (a tailnet) is advertised, never its IPv6 ones.
+  const ipv6Held = eligible.flatMap(({ entries, tunnel }) =>
+    tunnel
+      ? []
+      : entries.filter(
           (entry) =>
-            !entry.internal &&
-            entry.family === "IPv4" &&
-            isAdvertisableAddress(entry.address) &&
-            !(input.platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)),
-        )
-        .map((entry) => entry.address)
+            entry.family === "IPv6" && usable(entry) && isAdvertisableIpv6Address(entry.address),
+        ),
+  );
+  const listensOnIpv6 = input.host === "::" || input.host === "[::]";
+  const addresses = isWildcardHost(input.host)
+    ? [
+        ...eligible
+          .flatMap(({ entries }) => entries)
+          .filter(
+            (entry) =>
+              entry.family === "IPv4" && usable(entry) && isAdvertisableAddress(entry.address),
+          ),
+        // An IPv4 wildcard socket takes no IPv6 connection, so only a `::` bind lists them.
+        ...(listensOnIpv6 ? ipv6Held : []),
+      ].map((entry) => entry.address)
     : [input.host!].filter(
         (address) =>
-          isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
+          isAdvertisableAddress(address) ||
+          (NodeNet.isIPv6(address) && isTailnetHost(address)) ||
+          ipv6Held.some((entry) => entry.address === address),
       );
   return [...new Set(addresses)]
     .filter((address) => !input.onCloudVm || tailscaleAddresses.has(address))

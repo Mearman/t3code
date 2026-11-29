@@ -529,6 +529,31 @@ it.effect("announces on an IPv6 interface only the addresses it holds", () =>
   ),
 );
 
+it.effect("announces each IPv6 address only on the interface that holds it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const bus = yield* makeMemoryBus;
+      const second = { ...LINK6, address: "fe80::20", zone: "en1", held: ["fd00:2::7"] };
+      yield* discovering(laptop, bus.layer([LINK6, second]), {
+        endpoints: endpointsOf(() =>
+          Effect.succeed([
+            { kind: "lan", httpBaseUrl: "http://[fd00:1::10]:3773/" },
+            { kind: "lan", httpBaseUrl: "http://[fd00:2::7]:3773/" },
+          ]),
+        ),
+      });
+      const sent = yield* presencesFrom(bus, laptop.environmentId);
+      expect(sent.find((presence) => presence.source === LINK6.address)?.urls).toEqual([
+        "http://[fd00:1::10]:3773/",
+      ]);
+      expect(sent.find((presence) => presence.source === second.address)?.urls).toEqual([
+        "http://[fd00:2::7]:3773/",
+      ]);
+    }),
+  ),
+);
+
 it.effect("lists a machine heard over IPv6 and holds its source to the per-source cap", () =>
   Effect.scoped(
     Effect.gen(function* () {
