@@ -1346,3 +1346,36 @@ both("a wall clock stepped backwards never stops a source's admissions past one 
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "a WebSocket offering a ticket both ways redeems the subprotocol's and leaves the header's",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* machine({
+          limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
+        });
+        const bearer = yield* linkBearer(b);
+        const headers = yield* earnedTicket(
+          (target, options) => rawChannel(target.url, target.identity, box.environmentId, options),
+          b,
+          bearer,
+        );
+        // The anonymous pool is full, so only a redeemed ticket admits anyone.
+        expect((yield* rawChannel(b.url, b.identity, box.environmentId)).channel).toBeDefined();
+        // A ticket this machine never issued as the subprotocol, the valid one as the header.
+        const twoWays = yield* rawChannel(b.url, b.identity, box.environmentId, {
+          transport: "websocket",
+          protocols: "t3-mesh, t3-mesh-ticket.not-a-ticket",
+          headers,
+        });
+        expect(twoWays.status).toContain(" 503 ");
+        // The header's ticket was never claimed, so it still admits.
+        const byHeader = yield* rawChannel(b.url, b.identity, box.environmentId, {
+          transport: "websocket",
+          headers,
+        });
+        expect(byHeader.channel).toBeDefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

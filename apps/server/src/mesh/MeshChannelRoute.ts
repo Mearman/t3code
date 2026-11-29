@@ -601,9 +601,7 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   if (yield* refusesPage(state, request, connection)) {
     return HttpServerResponse.text("Forbidden", { status: 403 });
   }
-  // A ticket this attempt alone has claimed goes to the authenticated pool; an offer of a ticket
-  // another attempt holds counts as no ticket. A page offers it as a subprotocol, which it can set;
-  // anything else may send the header.
+  // A ticket this attempt alone has claimed goes to the authenticated pool; an offer of a ticket another attempt holds counts as no ticket. A page offers it as a subprotocol, which it can set; anything else may send the header. A handshake carrying both redeems the subprotocol's.
   const offered = offer?.ticket ?? request.headers[TICKET_HEADER];
   const slot = acquireSlot(state, clientAddress, offered);
   const release = slot?.release;
