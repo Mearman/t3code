@@ -634,6 +634,28 @@ describe("the size of what a message is delivered in", () => {
     },
   );
 
+  it("keeps a middle fragment's doubling within the bound, so the delivered backing stays within it", () => {
+    // 300 then 300 hold 600; a third 300 would double that to 1200, past a bound of 1000.
+    const reader = createWebSocketFrameReader({ role: "client", maxMessageBytes: 1000 });
+    for (const [fin, opcode, size] of [
+      [false, "binary", 300],
+      [false, "continuation", 300],
+      [false, "continuation", 300],
+    ] as const) {
+      reader.push(encodeWebSocketFrame({ fin, opcode, payload: new Uint8Array(size).fill(1) }));
+    }
+    const [message] = reader.push(
+      encodeWebSocketFrame({
+        fin: true,
+        opcode: "continuation",
+        payload: new Uint8Array(100).fill(2),
+      }),
+    );
+    if (message?.type !== "binary") throw new Error("no message");
+    expect(message.data.length).toBe(1000);
+    expect(message.data.buffer.byteLength).toBeLessThanOrEqual(1000);
+  });
+
   it("keeps a fragment's growth within the bound even when doubling would pass it", () => {
     // 600 bytes would double to 1024, past a bound of 1000.
     const reader = createWebSocketFrameReader({ role: "client", maxMessageBytes: 1000 });
