@@ -9,7 +9,7 @@ import {
   httpHeaderValues,
   type HttpRequestHead,
 } from "./http1.ts";
-import { meshChannelPair } from "./meshStreams.testkit.ts";
+import { meshChannelPair, readAll } from "./meshStreams.testkit.ts";
 import { meshOriginFor } from "./origin.ts";
 import {
   createWebSocketFrameReader,
@@ -97,8 +97,11 @@ function server(far: ByteStream) {
     /** How the client left the stream: ended, or reset. */
     async outcome() {
       try {
-        while ((await far.read()) !== undefined);
-        return "ended";
+        while (true) {
+          const chunk = await far.read();
+          if (chunk === undefined) return "ended";
+          frames.push(chunk);
+        }
       } catch (error) {
         return isMeshByteStreamError(error) ? error.reason : error;
       }
@@ -413,4 +416,169 @@ describe("what the design asks of a page's channel socket", () => {
       closeCode: 1009,
     });
   });
+});
+
+/** A random source that works until `breakFrom` draws have been made, then throws or misbehaves. */
+function breakingRandom(how: "throw" | "short") {
+  const source = countingRandom();
+  const state = { breakFrom: Number.POSITIVE_INFINITY };
+  return {
+    state,
+    random: (length: number) => {
+      if (source.draws.length >= state.breakFrom) {
+        if (how === "throw") throw new Error("no entropy");
+        return new Uint8Array(length - 1);
+      }
+      return source.random(length);
+    },
+    draws: source.draws,
+  };
+}
+
+async function connectWith(
+  random: (length: number) => Uint8Array,
+  options: { readonly fragmentBytes?: number } = {},
+) {
+  const link = meshChannelPair();
+  const { stream } = link.open();
+  const far = link.accepted().then(server);
+  void far.then((end) => end.handshake());
+  const socket = await connectMeshWebSocket(stream, { url: URL_, random, ...options });
+  return { socket, far: await far };
+}
+
+describe("what the inspection found in the WebSocket client", () => {
+  it.each(["throw", "short"] as const)(
+    "fails the connection, with nothing of the message on the wire, when the random source fails (%s) mid-message",
+    async (how) => {
+      const source = breakingRandom(how);
+      const { socket, far } = await connectWith(source.random, { fragmentBytes: 1 });
+      source.state.breakFrom = source.draws.length + 2;
+      expect(await failureOf(socket.send("abcd"))).toEqual({
+        reason: "random_failed",
+        closeCode: undefined,
+      });
+      expect(await failureOf(socket.send("z"))).toEqual({
+        reason: "invalid_input",
+        closeCode: undefined,
+      });
+      expect(await far.outcome()).toBe("reset_by_peer");
+      expect(far.frames).toEqual([]);
+    },
+  );
+
+  it("fails the connection when the random source fails on a pong", async () => {
+    const source = breakingRandom("throw");
+    const { socket, far } = await connectWith(source.random);
+    source.state.breakFrom = source.draws.length;
+    await far.send({ fin: true, opcode: "ping", payload: Uint8Array.of(1) });
+    expect(await failureOf(socket.receive())).toEqual({
+      reason: "random_failed",
+      closeCode: undefined,
+    });
+    expect(await far.outcome()).toBe("reset_by_peer");
+  });
+
+  it("resets the stream on a protocol failure even when the close frame cannot be masked", async () => {
+    const source = breakingRandom("throw");
+    const { socket, far } = await connectWith(source.random);
+    source.state.breakFrom = source.draws.length;
+    await far.send({ fin: true, opcode: "text", payload: Uint8Array.of(0xff) });
+    expect(await failureOf(socket.receive())).toEqual({
+      reason: "invalid_payload",
+      closeCode: 1007,
+    });
+    expect(await far.outcome()).toBe("reset_by_peer");
+  });
+
+  it("bounds a close the server never answers by the signal it is given", async () => {
+    const { socket, far } = await connected();
+    const controller = new AbortController();
+    const closing = socket.close(1000, "", { signal: controller.signal });
+    expect(await far.next()).toMatchObject({ type: "close", code: 1000 });
+    controller.abort();
+    expect(await closing).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+    expect(await far.outcome()).toBe("reset_by_peer");
+  });
+
+  it("resolves a close when the stream ends without the server's close", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const farStream = link.accepted();
+    const far = farStream.then(server);
+    void far.then((end) => end.handshake());
+    const socket = await connectMeshWebSocket(stream, {
+      url: URL_,
+      random: countingRandom().random,
+    });
+    const closing = socket.close(1000, "");
+    const end = await far;
+    expect(await end.next()).toMatchObject({ type: "close" });
+    await (await farStream).end();
+    expect(await closing).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+  });
+
+  it("takes its abort listener off the signal when the server refuses the upgrade", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link.accepted().then(async (far) => {
+      await server(far).handshake(() =>
+        encoder.encode("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno"),
+      );
+      await far.end();
+    });
+    const listeners = new Set<() => void>();
+    const signal = {
+      aborted: false,
+      addEventListener: (_type: "abort", listener: () => void) => listeners.add(listener),
+      removeEventListener: (_type: "abort", listener: () => void) => listeners.delete(listener),
+    };
+    expect(
+      await failureOf(
+        connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random, signal }),
+      ),
+    ).toEqual({
+      reason: "handshake_failed",
+      closeCode: undefined,
+    });
+    expect(listeners.size).toBe(0);
+  });
+
+  it("refuses a close reason past 123 bytes without closing, and takes one of 123", async () => {
+    const { socket, far } = await connected();
+    expect(await failureOf(socket.close(1000, "x".repeat(124)))).toEqual({
+      reason: "invalid_input",
+      closeCode: undefined,
+    });
+    await socket.send("still open");
+    expect(await far.next()).toEqual({ type: "text", data: "still open" });
+    const closing = socket.close(1000, "y".repeat(123));
+    expect(await far.next()).toEqual({ type: "close", code: 1000, reason: "y".repeat(123) });
+    await far.send({ fin: true, opcode: "close", payload: Uint8Array.of(0x03, 0xe8) });
+    expect(await closing).toMatchObject({ clean: true });
+  });
+
+  it.each([
+    ["maxFrameBytes", 1.5],
+    ["maxMessageBytes", Number.NaN],
+  ])(
+    "refuses %s of %d before anything is sent, leaving the stream the caller's",
+    async (name, value) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      expect(
+        await failureOf(
+          connectMeshWebSocket(stream, {
+            url: URL_,
+            random: countingRandom().random,
+            [name]: value,
+          }),
+        ),
+      ).toEqual({ reason: "invalid_input", closeCode: undefined });
+      await stream.write(encoder.encode("mine"));
+      await stream.end();
+      const far = await link.accepted();
+      expect(new TextDecoder().decode(await readAll(far))).toBe("mine");
+    },
+  );
 });

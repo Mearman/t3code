@@ -25,7 +25,7 @@ export interface MeshWebSocketOptions {
   readonly headers?: HttpHeaders;
   /** Subprotocols offered, in preference order. */
   readonly protocols?: ReadonlyArray<string>;
-  /** Bounds on what the server sends, in place of the reader's default bounds. */
+  /** Bounds on what the server sends, in place of the reader's default bounds; whole numbers of bytes. */
   readonly maxFrameBytes?: number;
   readonly maxMessageBytes?: number;
   /** Messages longer than this go as fragments of at most this many bytes; unset, one frame each. */
@@ -60,9 +60,13 @@ export interface MeshWebSocket {
   /** The next message or pong, or how the connection closed (repeated once closed). */
   receive(): Promise<MeshWebSocketEvent>;
   /**
-   * Starts the closing handshake with `code` (1000, or 3000 to 4999 as the WebSocket API allows) and resolves once the server's close arrives and the stream has ended. Messages still arriving meanwhile are passed over.
+   * Starts the closing handshake with `code` (1000, or 3000 to 4999 as the WebSocket API allows) and resolves when the server's close arrives (`clean`) or the stream ends without one (1006). Messages still arriving meanwhile are passed over. A server that never answers is bounded by `signal`: aborting it resets the stream and resolves with 1006. The client holds no timer of its own, so the caller's clock sets the bound.
    */
-  close(code?: number, reason?: string): Promise<MeshWebSocketClose>;
+  close(
+    code?: number,
+    reason?: string,
+    options?: { readonly signal?: MeshAbortSignal },
+  ): Promise<MeshWebSocketClose>;
 }
 
 const isMeshHttpError = Schema.is(MeshHttpError);
@@ -74,6 +78,14 @@ const encoder = new TextEncoder();
 const invalidInput = (detail: string) =>
   new MeshWebSocketError({ reason: "invalid_input", detail });
 
+/** The reader bounds the caller set, and only those. */
+function bounds(options: MeshWebSocketOptions) {
+  return {
+    ...(options.maxFrameBytes === undefined ? {} : { maxFrameBytes: options.maxFrameBytes }),
+    ...(options.maxMessageBytes === undefined ? {} : { maxMessageBytes: options.maxMessageBytes }),
+  };
+}
+
 function closePayload(code: number, reason: Uint8Array = EMPTY): Uint8Array {
   const out = new Uint8Array(2 + reason.length);
   new DataView(out.buffer).setUint16(0, code);
@@ -81,7 +93,9 @@ function closePayload(code: number, reason: Uint8Array = EMPTY): Uint8Array {
   return out;
 }
 
-/** Opens a WebSocket over `stream` with the RFC 6455 handshake; any failure resets the stream. */
+/**
+ * Opens a WebSocket over `stream` with the RFC 6455 handshake. A refusal of the caller's own options (`invalid_input`) comes before anything is sent and leaves the stream the caller's, as `sendMeshHttpRequest` does; every other failure resets it.
+ */
 export async function connectMeshWebSocket(
   stream: ByteStream,
   options: MeshWebSocketOptions,
@@ -103,7 +117,16 @@ export async function connectMeshWebSocket(
   if (fragmentBytes !== undefined && (!Number.isSafeInteger(fragmentBytes) || fragmentBytes < 1)) {
     throw invalidInput("fragmentBytes is a whole number of at least 1.");
   }
-  const key = createWebSocketKey(options.random);
+  // The reader checks its bounds when it is made, so making one here refuses bad ones up front.
+  createWebSocketFrameReader({ role: "client", ...bounds(options) });
+  let key: string;
+  try {
+    key = createWebSocketKey(options.random);
+  } catch (error) {
+    throw isMeshWebSocketError(error)
+      ? error
+      : new MeshWebSocketError({ reason: "random_failed", detail: String(error) });
+  }
   const upgraded = await upgradeMeshHttp(stream, {
     url: options.url,
     protocol: "websocket",
@@ -125,7 +148,8 @@ export async function connectMeshWebSocket(
       : error;
   });
   if (!upgraded.upgraded) {
-    stream.reset();
+    // Cancelling the refusal resets the stream and takes the abort listener off the signal.
+    upgraded.response.cancel();
     throw new MeshWebSocketError({
       reason: "handshake_failed",
       detail: `The server answered ${upgraded.response.status}.`,
@@ -146,11 +170,7 @@ function openSocket(
   protocol: string | undefined,
   options: MeshWebSocketOptions,
 ): MeshWebSocket {
-  const reader = createWebSocketFrameReader({
-    role: "client",
-    ...(options.maxFrameBytes === undefined ? {} : { maxFrameBytes: options.maxFrameBytes }),
-    ...(options.maxMessageBytes === undefined ? {} : { maxMessageBytes: options.maxMessageBytes }),
-  });
+  const reader = createWebSocketFrameReader({ role: "client", ...bounds(options) });
   const queue: Array<WebSocketEvent> = [];
   let closeSent = false;
   let closed: MeshWebSocketClose | undefined;
@@ -160,16 +180,44 @@ function openSocket(
   // One pull at a time, so `receive` and `close` never read the stream at once.
   let reading: Promise<unknown> = Promise.resolve();
 
-  const frame = (opcode: WebSocketOpcode, payload: Uint8Array, fin = true) => {
-    const mask = options.random(WEBSOCKET_MASK_BYTES);
-    if (mask.length !== WEBSOCKET_MASK_BYTES)
-      throw invalidInput("The random source gave the wrong length.");
-    const bytes = encodeWebSocketFrame({ fin, opcode, payload, mask });
-    const written = writes.then(() => stream.write(bytes));
+  /** A fresh mask per frame; a source that throws or gives the wrong length is `random_failed`. */
+  const drawMask = (): Uint8Array => {
+    let mask: Uint8Array;
+    try {
+      mask = options.random(WEBSOCKET_MASK_BYTES);
+    } catch (error) {
+      throw new MeshWebSocketError({ reason: "random_failed", detail: String(error) });
+    }
+    if (mask.length !== WEBSOCKET_MASK_BYTES) {
+      throw new MeshWebSocketError({
+        reason: "random_failed",
+        detail: "The random source gave the wrong length.",
+      });
+    }
+    return mask;
+  };
+
+  /** Queues frames already built, in order and whole, whoever writes them. */
+  const enqueue = (frames: ReadonlyArray<Uint8Array>) => {
+    const written = writes.then(async () => {
+      for (const bytes of frames) await stream.write(bytes);
+    });
     writes = written.catch(() => {});
     return written.catch((error: unknown) => {
       throw new MeshWebSocketError({ reason: "stream_failed", detail: String(error) });
     });
+  };
+
+  /** Masks every frame first, so a failing source leaves nothing of them on the wire. */
+  const frames = (
+    parts: ReadonlyArray<{
+      readonly opcode: WebSocketOpcode;
+      readonly payload: Uint8Array;
+      readonly fin: boolean;
+    }>,
+  ) => {
+    const masked = parts.map((part) => ({ ...part, mask: drawMask() }));
+    return enqueue(masked.map(encodeWebSocketFrame));
   };
 
   const finish = (close: MeshWebSocketClose) => {
@@ -178,14 +226,31 @@ function openSocket(
     return close;
   };
 
+  /** Fails the connection: its close code goes out if a frame can still be masked, then the stream is reset. */
   const fail = (error: MeshWebSocketError): never => {
     failure = error;
     if (!closeSent && error.closeCode !== undefined) {
       closeSent = true;
-      void frame("close", closePayload(error.closeCode)).catch(() => {});
+      try {
+        void frames([{ opcode: "close", payload: closePayload(error.closeCode), fin: true }]).catch(
+          () => {},
+        );
+      } catch {
+        // No mask for the close frame: the reset alone ends the connection.
+      }
     }
     void writes.then(() => stream.reset());
     throw error;
+  };
+
+  /** Runs a send of the caller's; a random source failing there fails the connection. */
+  const sending = async (run: () => Promise<void>): Promise<void> => {
+    try {
+      await run();
+    } catch (error) {
+      if (isMeshWebSocketError(error) && error.reason === "random_failed") fail(error);
+      throw error;
+    }
   };
 
   const pull = async (): Promise<MeshWebSocketEvent> => {
@@ -216,15 +281,28 @@ function openSocket(
         try {
           queue.push(...reader.push(chunk));
         } catch (error) {
-          if (isMeshWebSocketError(error)) fail(error);
-          throw error;
+          fail(
+            isMeshWebSocketError(error)
+              ? error
+              : new MeshWebSocketError({
+                  reason: "protocol_error",
+                  detail: String(error),
+                  closeCode: WebSocketCloseCode.protocolError,
+                }),
+          );
         }
         continue;
       }
       switch (event.type) {
         case "ping":
-          // A failed pong is the stream failing, which the next read reports.
-          if (!closeSent) await frame("pong", event.data).catch(() => {});
+          if (closeSent) continue;
+          try {
+            // A failed write is the stream failing, which the next read reports.
+            await frames([{ opcode: "pong", payload: event.data, fin: true }]).catch(() => {});
+          } catch (error) {
+            if (isMeshWebSocketError(error)) fail(error);
+            throw error;
+          }
           continue;
         case "text":
         case "binary":
@@ -233,9 +311,17 @@ function openSocket(
         case "close":
           if (!closeSent) {
             closeSent = true;
-            await frame("close", event.code === undefined ? EMPTY : closePayload(event.code)).catch(
-              () => {},
-            );
+            try {
+              await frames([
+                {
+                  opcode: "close",
+                  payload: event.code === undefined ? EMPTY : closePayload(event.code),
+                  fin: true,
+                },
+              ]).catch(() => {});
+            } catch {
+              // No mask for the echo: the server's close stands, and the stream ends below.
+            }
           }
           return finish({
             type: "close",
@@ -261,30 +347,32 @@ function openSocket(
 
   return {
     protocol,
-    async send(data) {
-      writable();
-      const text = typeof data === "string";
-      const payload = text ? encoder.encode(data) : data;
-      const size = options.fragmentBytes ?? Math.max(payload.length, 1);
-      // Every fragment is queued now, so another message cannot land between them.
-      const written: Array<Promise<void>> = [];
-      for (let offset = 0; offset === 0 || offset < payload.length; offset += size) {
-        written.push(
-          frame(
-            offset === 0 ? (text ? "text" : "binary") : "continuation",
-            payload.subarray(offset, offset + size),
-            offset + size >= payload.length,
-          ),
-        );
-      }
-      await Promise.all(written);
+    send(data) {
+      return sending(async () => {
+        writable();
+        const text = typeof data === "string";
+        const payload = text ? encoder.encode(data) : data;
+        const size = options.fragmentBytes ?? Math.max(payload.length, 1);
+        const parts: Array<{ opcode: WebSocketOpcode; payload: Uint8Array; fin: boolean }> = [];
+        for (let offset = 0; offset === 0 || offset < payload.length; offset += size) {
+          parts.push({
+            opcode: offset === 0 ? (text ? "text" : "binary") : "continuation",
+            payload: payload.subarray(offset, offset + size),
+            fin: offset + size >= payload.length,
+          });
+        }
+        // Every fragment is queued at once, so another message cannot land between them.
+        await frames(parts);
+      });
     },
-    async ping(data = EMPTY) {
-      writable();
-      await frame("ping", data);
+    ping(data = EMPTY) {
+      return sending(async () => {
+        writable();
+        await frames([{ opcode: "ping", payload: data, fin: true }]);
+      });
     },
     receive: next,
-    async close(code = WebSocketCloseCode.normal, reason = "") {
+    async close(code = WebSocketCloseCode.normal, reason = "", closeOptions = {}) {
       const reasonBytes = encoder.encode(reason);
       if (code !== WebSocketCloseCode.normal && (code < 3000 || code > 4999)) {
         throw invalidInput("A client closes with 1000 or a code from 3000 to 4999.");
@@ -293,12 +381,36 @@ function openSocket(
         throw invalidInput("A close reason is at most 123 bytes.");
       }
       if (!closeSent && closed === undefined && failure === undefined) {
+        const sent = sending(() =>
+          frames([{ opcode: "close", payload: closePayload(code, reasonBytes), fin: true }]),
+        );
+        // Set before the write settles, so no message is sent after the close.
         closeSent = true;
-        await frame("close", closePayload(code, reasonBytes));
+        await sent;
       }
-      while (true) {
-        const event = await next();
-        if (event.type === "close") return event;
+      const { signal } = closeOptions;
+      let abandon: () => void = () => {};
+      const abandoned = new Promise<MeshWebSocketClose>((resolve) => {
+        abandon = () => {
+          if (closed !== undefined) return resolve(closed);
+          stream.reset();
+          resolve(
+            finish({ type: "close", code: WebSocketCloseCode.abnormal, reason: "", clean: false }),
+          );
+        };
+      });
+      if (signal?.aborted === true) abandon();
+      signal?.addEventListener("abort", abandon);
+      const answered = (async () => {
+        while (true) {
+          const event = await next();
+          if (event.type === "close") return event;
+        }
+      })();
+      try {
+        return await Promise.race([answered, abandoned]);
+      } finally {
+        signal?.removeEventListener("abort", abandon);
       }
     },
   };
