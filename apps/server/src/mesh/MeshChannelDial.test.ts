@@ -47,6 +47,7 @@ const upgradeThen = (then: (socket: NodeNet.Socket) => void) =>
         new Promise<{
           readonly url: string;
           readonly server: NodeNet.Server;
+          readonly sockets: Set<NodeNet.Socket>;
           readonly closed: Promise<void>;
         }>((resolve) => {
           let dialClosed: () => void = () => {};
@@ -65,18 +66,25 @@ const upgradeThen = (then: (socket: NodeNet.Socket) => void) =>
               then(socket);
             });
           });
-          server.on("close", () => {
-            for (const socket of sockets) socket.destroy();
-          });
           server.listen(0, "127.0.0.1", () => {
             const address = server.address();
             const port = typeof address === "object" && address !== null ? address.port : 0;
-            resolve({ url: `http://127.0.0.1:${port}/`, server, closed });
+            resolve({ url: `http://127.0.0.1:${port}/`, server, sockets, closed });
           });
         }),
     ),
-    ({ server }) => Effect.sync(() => server.close()),
+    releaseListener,
   );
+
+/** Ends every connection, then the listener: Node closes a server only once its connections have ended, so a connection a dialler left open would otherwise keep the release waiting. */
+const releaseListener = (listener: {
+  readonly server: NodeNet.Server;
+  readonly sockets: Set<NodeNet.Socket>;
+}) =>
+  Effect.sync(() => {
+    for (const socket of listener.sockets) socket.destroy();
+    listener.server.close();
+  });
 
 const openAt = (url: string) =>
   Effect.gen(function* () {
@@ -94,6 +102,7 @@ const neverAnswers = Effect.acquireRelease(
       new Promise<{
         readonly url: string;
         readonly server: NodeNet.Server;
+        readonly sockets: Set<NodeNet.Socket>;
         readonly connected: Promise<void>;
         readonly closed: Promise<void>;
       }>((resolve) => {
@@ -114,17 +123,14 @@ const neverAnswers = Effect.acquireRelease(
           socket.resume();
           dialConnected();
         });
-        server.on("close", () => {
-          for (const socket of sockets) socket.destroy();
-        });
         server.listen(0, "127.0.0.1", () => {
           const address = server.address();
           const port = typeof address === "object" && address !== null ? address.port : 0;
-          resolve({ url: `http://127.0.0.1:${port}/`, server, connected, closed });
+          resolve({ url: `http://127.0.0.1:${port}/`, server, sockets, connected, closed });
         });
       }),
   ),
-  ({ server }) => Effect.sync(() => server.close()),
+  releaseListener,
 );
 
 it.effect(
