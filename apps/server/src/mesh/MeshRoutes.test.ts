@@ -918,14 +918,16 @@ it.effect("reuses the open channel when the chosen route fails, instead of openi
       // other route the choice; that route goes dark as the handshake starts, so the same round's
       // handshake to it fails and no channel over it is adopted.
       first.slowNew(10 * EQUAL_PATH_MS);
-      let slowHandshakes = 0;
+      let slow = 0;
       first.onConnection(() => {
-        slowHandshakes += 1;
-        if (slowHandshakes === 2) other.goDark();
+        slow += 1;
+        if (slow === 2) other.goDark();
       });
+      // Read through a call: the count changes in the callback, out of the loop's sight.
+      const slowHandshakes = () => slow;
       const rounds = 3 * Math.ceil(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS);
-      for (let round = 0; round < rounds && slowHandshakes < 2; round++) yield* nextRound(a);
-      expect(slowHandshakes).toBe(2);
+      for (let round = 0; round < rounds && slowHandshakes() < 2; round++) yield* nextRound(a);
+      expect(slowHandshakes()).toBe(2);
       // The next request dials the chosen route, fails, and is answered on the channel already
       // open, not over a second channel to the first route.
       const opened = first.connections();
