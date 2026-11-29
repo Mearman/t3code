@@ -29,7 +29,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import { MeshChannelError, type MeshRoute } from "./MeshChannels.ts";
 import * as MeshChannels from "./MeshChannels.ts";
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
-import { MeshStreamSocket } from "./MeshStreamSocket.ts";
+import { meshChannelFull, meshStreamFreed, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 /** Bounds the inner handshake to the target, once the relay has handed over its stream. */
 const MESH_RELAY_HANDSHAKE_TIMEOUT = Duration.seconds(15);
@@ -66,15 +66,30 @@ export interface MeshRelayStream {
   readonly head: Uint8Array;
 }
 
-/** Sends the relay request as one HTTP upgrade inside `channel`, and hands back the stream. */
-export const upgradeInside = (
+/**
+ * Sends the relay request as one HTTP upgrade inside `channel` once it has room under the stream
+ * cap, and hands back the stream.
+ */
+export const upgradeInside = async (
   channel: MeshChannel,
   host: string,
   headers: Record<string, string>,
   /** Given up on: the request goes, and a stream handed over after is closed unread. */
   signal?: AbortSignal,
+) => {
+  // A full channel is waited on, as a request on it is, never met with its cap.
+  while (meshChannelFull(channel)) await meshStreamFreed(channel);
+  return upgradeWithRoom(channel, host, headers, signal);
+};
+
+const upgradeWithRoom = (
+  channel: MeshChannel,
+  host: string,
+  headers: Record<string, string>,
+  signal: AbortSignal | undefined,
 ) =>
   new Promise<MeshRelayStream>((resolve, reject) => {
+    if (channel.closed || signal?.aborted === true) return reject(refused("unreachable"));
     const stream = new MeshStreamSocket(channel);
     // A reset reaches whoever reads the stream; unread, it must not crash the process.
     stream.on("error", () => {});

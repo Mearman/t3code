@@ -10,11 +10,7 @@ import {
   PeerLinkError,
   printableText,
 } from "@t3tools/contracts";
-import {
-  MESH_MAX_STREAMS,
-  type MeshChannel,
-  type MeshChannelStreamHandlers,
-} from "@t3tools/shared/mesh/channel";
+import type { MeshChannel, MeshChannelStreamHandlers } from "@t3tools/shared/mesh/channel";
 import {
   isMeshInitiatorError,
   type MeshInitiatorFailure,
@@ -40,7 +36,13 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
-import { type MeshStreamAddresses, MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
+import {
+  type MeshStreamAddresses,
+  meshChannelFull,
+  meshStreamFreed,
+  MeshStreamReset,
+  MeshStreamSocket,
+} from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
 
@@ -498,25 +500,12 @@ const makeMeshChannels = (options: {
 
   // Channels told to drain: each is closed by this side once its last stream ends.
   const draining = new WeakSet<MeshChannel>();
-  // Requests waiting for one of a full channel's streams to end.
-  const waiting = new WeakMap<MeshChannel, Array<() => void>>();
-  const wake = (channel: MeshChannel) => {
-    const waiters = waiting.get(channel) ?? [];
-    waiting.delete(channel);
-    for (const resume of waiters) resume();
-  };
   const sendOn = async (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) => {
     // At the cap both sides share, a request waits for a stream to end rather than fail, so this
-    // side never meets the responder's cap and a refusal it gets always means a drain.
-    while (!channel.closed && channel.streams >= MESH_MAX_STREAMS) {
-      await new Promise<void>((resume) => {
-        waiting.set(channel, [...(waiting.get(channel) ?? []), resume]);
-      });
-    }
-    // A request waits only while every stream is taken, and each of those wakes it as it closes,
-    // the channel closing included.
+    // side never meets the responder's cap and a refusal it gets always means a drain. Every
+    // stream's socket wakes it as it goes, the channel closing included.
+    while (meshChannelFull(channel)) await meshStreamFreed(channel);
     return send(channel, outgoing, body, () => {
-      wake(channel);
       if (draining.has(channel) && channel.streams === 0) channel.close();
     });
   };
