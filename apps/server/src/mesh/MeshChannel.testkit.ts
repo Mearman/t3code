@@ -401,6 +401,13 @@ export const rawChannel = (
           const target = new URL(url);
           const webSocket = options.transport === "websocket";
           const socket = NodeNet.connect(Number(target.port), target.hostname);
+          // A responder that never finishes the handshake ends the attempt, closed.
+          // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
+          const unanswered = NodeTimers.setTimeout(
+            () => socket.destroy(),
+            ANSWER_WITHIN_MS,
+          ).unref();
+          socket.once("close", () => NodeTimers.clearTimeout(unanswered));
           const closed = new Promise<void>((settle) => socket.once("close", () => settle()));
           let closeCode: number | undefined;
           const closeCodeSeen = closed.then(() => closeCode);
@@ -448,7 +455,8 @@ export const rawChannel = (
               | "receivedAtLeast"
               | "head"
             >,
-          ) =>
+          ) => {
+            NodeTimers.clearTimeout(unanswered);
             resolve({
               ...result,
               head,
@@ -461,6 +469,7 @@ export const rawChannel = (
               notices,
               noticed,
             });
+          };
           let pending = Buffer.alloc(0);
           let headDone = false;
           const split = createMeshRecordReader();
@@ -593,6 +602,19 @@ export const rawChannel = (
   );
 
 /** Whether the connection closed within `ms` of real time, whatever the test clock says. */
+/** Real time a test waits for an answer that a broken responder never gives, so it fails on its assertion. */
+export const ANSWER_WITHIN_MS = 5_000;
+
+/** `promise`, or `fallback` once `ms` of real time have passed. */
+export const settlesWithin = <A>(promise: Promise<A>, ms: number, fallback: A) =>
+  Promise.race([
+    promise,
+    new Promise<A>((settle) =>
+      // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
+      NodeTimers.setTimeout(() => settle(fallback), ms).unref(),
+    ),
+  ]);
+
 export const closesWithin = (raw: RawChannel, ms: number) =>
   Effect.promise(() =>
     Promise.race([
