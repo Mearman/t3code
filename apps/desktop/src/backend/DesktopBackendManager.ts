@@ -24,6 +24,7 @@ import {
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
+  DESKTOP_ATTACHED_SERVER_PROBE_INTERVAL_MS,
   DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
   DesktopTelemetryControlMessage,
   type DesktopTelemetryControlMessage as DesktopTelemetryControlMessageValue,
@@ -60,7 +61,7 @@ const BACKEND_READINESS_PATH = "/.well-known/t3/environment";
 // Three restarts without readiness is about 2 s of backoff: past a blip, early enough to help.
 const STARTUP_FAILURE_RESTART_ATTEMPTS = 3;
 const STARTUP_FAILURE_OUTPUT_CHARS = 4_000;
-const ATTACHED_SERVER_PROBE_INTERVAL = Duration.seconds(2);
+const ATTACHED_SERVER_PROBE_INTERVAL = Duration.millis(DESKTOP_ATTACHED_SERVER_PROBE_INTERVAL_MS);
 const { logWarning: logBackendProcessWarning } =
   DesktopObservability.makeComponentLogger("desktop-backend-process");
 

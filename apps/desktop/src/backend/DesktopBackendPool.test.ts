@@ -1,5 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
-import { DESKTOP_UPDATE_IN_PROGRESS_TTL_MS } from "@t3tools/contracts";
+import {
+  DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
+  DESKTOP_UPDATE_IN_PROGRESS_TTL_MS,
+} from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -546,6 +549,66 @@ describe("DesktopBackendPool", () => {
             httpClient: HttpClient.make((request) =>
               Effect.succeed(
                 HttpClientResponse.fromWeb(request, new Response(null, { status: 200 })),
+              ),
+            ),
+            onMainContentsCommand: (command) => Effect.sync(() => void events.push(command)),
+            onReady: Effect.sync(() => void events.push("ready")).pipe(
+              Effect.andThen(Deferred.succeed(ready, undefined)),
+              Effect.asVoid,
+            ),
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect("reloads a main window that loaded while the primary was failing to start", () =>
+    Effect.gen(function* () {
+      const events: string[] = [];
+      let answering = false;
+      const ready = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const primary = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
+        yield* primary.start;
+        // Past the readiness bound, so startup is reported failing before the server answers.
+        yield* TestClock.adjust(Duration.millis(DESKTOP_BACKEND_READINESS_TIMEOUT_MS + 1_000));
+        answering = true;
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* Deferred.await(ready);
+
+        assert.deepEqual(events, ["reload", "ready"]);
+      }).pipe(
+        Effect.provide(
+          layerPool(Ref.makeUnsafe("Local"), {
+            config: runningConfig,
+            spawner: ChildProcessSpawner.make(() =>
+              Effect.gen(function* () {
+                const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+                const exit = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
+                  Effect.asVoid,
+                );
+                yield* Effect.addFinalizer(() => exit);
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(123),
+                  stdout: Stream.empty,
+                  stderr: Stream.empty,
+                  all: Stream.empty,
+                  exitCode: Deferred.await(exited),
+                  isRunning: Effect.succeed(true),
+                  kill: () => exit,
+                  stdin: Sink.drain,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                  unref: Effect.succeed(Effect.void),
+                });
+              }),
+            ),
+            httpClient: HttpClient.make((request) =>
+              Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response(null, { status: answering ? 200 : 503 }),
+                ),
               ),
             ),
             onMainContentsCommand: (command) => Effect.sync(() => void events.push(command)),

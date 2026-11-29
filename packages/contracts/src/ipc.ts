@@ -385,6 +385,21 @@ export const PRIMARY_LOCAL_ENVIRONMENT_ID = "primary";
 /** How long the desktop app waits for its local server to answer before calling startup failed. */
 export const DESKTOP_BACKEND_READINESS_TIMEOUT_MS = 180_000;
 
+/** How often the desktop app probes a server that already owns its T3 home. */
+export const DESKTOP_ATTACHED_SERVER_PROBE_INTERVAL_MS = 2_000;
+
+/** How long one request to that server may take before the desktop app treats it as unanswered. */
+export const DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS = 5_000;
+
+/**
+ * How long a desktop window waits for the local environment's address. The main process's clock
+ * starts at its first unanswered probe and is read after each probe, so this adds one probe cycle.
+ */
+export const DESKTOP_PRIMARY_ADDRESS_WAIT_MS =
+  DESKTOP_BACKEND_READINESS_TIMEOUT_MS +
+  DESKTOP_ATTACHED_SERVER_PROBE_INTERVAL_MS +
+  DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS;
+
 export interface DesktopEnvironmentBootstrap {
   // Stable backend identity used to reopen routed projects.
   id: string;

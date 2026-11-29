@@ -2,6 +2,7 @@ import {
   AuthAdministrativeClientScopes,
   AuthRevokeClientSessionInput,
   AuthSessionId,
+  DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS,
   SERVER_EXIT_CODE_SCHEMA_BEHIND,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -39,8 +40,8 @@ const ATTACHED_SESSION_TTL = "30d";
 const ATTACHED_SESSION_LABEL = `${PRODUCT_NAME} Desktop`;
 // The CLI opens the home's database and secrets; that takes moments, not minutes.
 const CLI_TIMEOUT = Duration.seconds(30);
-// The watcher probes every 2 s while holding the session lock, so a stalled request must not hold it.
-const HTTP_TIMEOUT = Duration.seconds(5);
+// The watcher holds the session lock while it probes, so a stalled request must not hold it.
+const HTTP_TIMEOUT = Duration.millis(DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS);
 const RETRY_INITIAL_DELAY = Duration.seconds(2);
 const RETRY_MAX_DELAY = Duration.minutes(5);
 // A session issued by an attempt whose CLI never answered is found again by this subject.
