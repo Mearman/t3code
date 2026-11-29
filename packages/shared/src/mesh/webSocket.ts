@@ -311,7 +311,7 @@ export function createWebSocketFrameReader(options: {
   };
 
   /**
-   * Room in the message buffer for `needed` bytes: at least `needed`, and twice what it held when that is more, so a message built from many small fragments costs each byte at most two copies in all and the buffer never holds more than twice the bytes that arrived. While the final frame arrives the message's length is known exactly, so growth stops there and a whole frame is delivered in a buffer of its own size; before then it stops at the message bound. Growth follows the bytes that arrive, so a header alone allocates nothing.
+   * Room in the message buffer for `needed` bytes: at least `needed`, and twice what it held when that is more, so a message built from many small fragments costs each byte under three copies in all (once in, and under twice across the growths, since each copies what was held and what is held at least doubles) and the buffer never holds more than twice the bytes that arrived. While the final frame arrives the message's length is known exactly, so growth stops there and a whole frame is delivered in a buffer of its own size; before then it stops at the message bound. Growth follows the bytes that arrive, so a header alone allocates nothing.
    */
   const reserve = (whole: NonNullable<typeof message>, needed: number, final: boolean) => {
     if (needed <= whole.buffer.length) return;

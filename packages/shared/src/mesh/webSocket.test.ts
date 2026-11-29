@@ -404,6 +404,18 @@ describe("opcodes", () => {
   });
 });
 
+/** A 64-bit frame length field, big-endian, for a length below 2 ** 32. */
+const lengthField = (length: number) => [
+  0,
+  0,
+  0,
+  0,
+  (length >>> 24) & 0xff,
+  (length >>> 16) & 0xff,
+  (length >>> 8) & 0xff,
+  length & 0xff,
+];
+
 describe("what a server can make the frame reader hold", () => {
   it("holds no more than the bytes that have arrived, whatever length a header declares", () => {
     const reader = createWebSocketFrameReader({ role: "client" });
@@ -413,14 +425,14 @@ describe("what a server can make the frame reader hold", () => {
     expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(1024 * 1024);
   });
 
-  it("copies a fragmented message's payload in once, plus at most once more across its growth", () => {
+  it("copies three equal fragments' payload in once, and once more across the two growths they take", () => {
     const part = new Uint8Array(10_000).fill(5);
     const input = joined(
       serverFrame({ opcode: 2, fin: false, payload: part }),
       serverFrame({ opcode: 0, fin: false, payload: part }),
       serverFrame({ opcode: 0, payload: part }),
     );
-    // In once as each piece arrives; each growth at least doubles, so what the growths copy sums to at most the payload; the frame headers add a few bytes each.
+    // In once as each piece arrives; the second fragment's growth copies the first, and the final one's copies the first two, so the growths copy the payload once more; the frame headers add a few bytes each.
     const { result: events } = countCopies(2 * 3 * part.length + 64, () =>
       createWebSocketFrameReader({ role: "client" }).push(input),
     );
@@ -500,32 +512,33 @@ describe("how much the frame reader holds for a message", () => {
     ["one frame read a byte at a time", false],
     ["one-byte fragments", true],
   ])(
-    "grows the message buffer by doubling for %s, copying each byte in once plus at most once more",
+    "grows the message buffer by doubling for %s, copying each byte under three times",
     (_name, fragmented) => {
       const reader = createWebSocketFrameReader({ role: "client" });
-      const total = 64 * 1024;
-      // The header bytes go through `set` too, two to ten per frame; the payload goes in once, and each growth at least doubles, so what the growths copy sums to at most the payload.
+      // One past a power of two is the worst case: the last growth copies just under the whole payload and the doublings before it as much again, so a copy more per byte cannot hide under the bound.
+      const total = 64 * 1024 + 1;
+      // The header bytes go through `set` too, two to ten per frame; the payload goes in once, and each growth copies what was held, which at least doubles each time, so the growths copy under twice the payload.
       const headers = fragmented ? 2 * total : 10;
-      countCopies(headers + 2 * total, () => {
+      countCopies(headers + 3 * total, () => {
         if (fragmented) {
           reader.push(Uint8Array.of(0x02, 1, 0));
           for (let index = 1; index < total - 1; index += 1)
             reader.push(Uint8Array.of(0x00, 1, index & 0xff));
           expect(reader.push(Uint8Array.of(0x80, 1, 0))).toMatchObject([{ type: "binary" }]);
         } else {
-          reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0));
+          reader.push(Uint8Array.of(0x82, 127, ...lengthField(total)));
           for (let index = 0; index < total; index += 1) reader.push(Uint8Array.of(index & 0xff));
         }
       });
     },
   );
 
-  it("grows the message buffer by doubling, copying each byte a bounded number of times", () => {
+  it("grows the message buffer by doubling, copying each byte under three times at a larger size", () => {
     const reader = createWebSocketFrameReader({ role: "client" });
-    const total = 256 * 1024;
-    reader.push(Uint8Array.of(0x82, 127, 0, 0, 0, 0, 0, 4, 0, 0));
-    // One copy in as each byte arrives, plus at most one more per byte across all the doublings.
-    countCopies(2 * total + 64 * 20, () => {
+    const total = 256 * 1024 + 1;
+    reader.push(Uint8Array.of(0x82, 127, ...lengthField(total)));
+    // One copy in as each byte arrives, plus under two more per byte across all the doublings.
+    countCopies(3 * total + 64, () => {
       for (let index = 0; index < total; index += 1) reader.push(Uint8Array.of(index & 0xff));
     });
   });
