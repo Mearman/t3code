@@ -214,16 +214,19 @@ export const layer = Layer.effect(
 
     // The main window loads during startup and reads the primary endpoint once; a Windows fallback
     // before the first readiness, or a ready primary at a new address, replaces the one it read.
+    // A window that loaded while startup was failing may have stopped waiting for the primary.
     let primaryReadyUrl: string | undefined;
     let reloadMainOnReady = false;
-    const reloadStaleMain = (httpBaseUrl: URL) =>
-      Effect.suspend(() => {
-        const moved = primaryReadyUrl !== undefined && primaryReadyUrl !== httpBaseUrl.href;
-        primaryReadyUrl = httpBaseUrl.href;
-        if (!reloadMainOnReady && !moved) return Effect.void;
-        reloadMainOnReady = false;
-        return desktopWindow.runMainContentsCommand("reload");
-      });
+    const reloadStaleMain = Effect.fn("desktop.backendPool.reloadStaleMain")(function* (
+      httpBaseUrl: URL,
+    ) {
+      const recovered = (yield* SubscriptionRef.get(primaryBackendStartup))._tag === "Failing";
+      const moved = primaryReadyUrl !== undefined && primaryReadyUrl !== httpBaseUrl.href;
+      primaryReadyUrl = httpBaseUrl.href;
+      if (!reloadMainOnReady && !moved && !recovered) return;
+      reloadMainOnReady = false;
+      yield* desktopWindow.runMainContentsCommand("reload");
+    });
 
     // Persist fatal Windows fallbacks; transient transport failures must preserve the user's WSL preference.
     const handlePrimaryPreflightFailure = Effect.fn("desktop.backendPool.primaryPreflightFailed")(
