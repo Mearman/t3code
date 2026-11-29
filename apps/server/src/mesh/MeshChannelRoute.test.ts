@@ -5,16 +5,16 @@ import { NodeHttpServer } from "@effect/platform-node";
 import {
   acceptMeshInitiator,
   createMeshChannel,
+  decodeMeshFeatures,
   MESH_MAX_REFUSED_STREAMS,
   MESH_SUPPORTED_FEATURES,
   type MeshChannel,
   meshRecord,
-  startMeshInitiator,
 } from "@t3tools/shared/mesh/channel";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
+import { createNkInitiatorWith, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
 import { expect, it } from "@effect/vitest";
-import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -283,16 +283,14 @@ const channelPair = (server: NodeHttp.Server) =>
   Effect.gen(function* () {
     const identity = generateMeshIdentityKeyPair();
     const key = yield* MeshChannelKey.makeCertified(identity, box.environmentId);
-    const started = startMeshInitiator({
-      certificateRecord: (yield* key.certificateRecord).slice(2),
-      identityPublicKey: identity.publicKey,
-      environmentId: box.environmentId,
-      nowSeconds: Math.floor((yield* Clock.currentTimeMillis) / 1000),
+    // The certificate is the shared initiator's concern; this pair needs only the handshake.
+    const nk = createNkInitiatorWith({
+      responderStaticPublicKey: key.staticKey.publicKey,
+      ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
     });
-    if (!started.ok) return yield* Effect.die(started.reason);
     const accepted = acceptMeshInitiator({
       staticKey: key.staticKey,
-      first: started.first.slice(2),
+      first: nk.writeFirst(),
       features: MESH_SUPPORTED_FEATURES,
     });
     let initiator: MeshChannel | undefined;
@@ -309,10 +307,10 @@ const channelPair = (server: NodeHttp.Server) =>
       },
       onClose: () => {},
     });
-    const handshake = started.finish(accepted.reply.slice(2));
+    const established = nk.readSecond(accepted.reply.slice(2));
     initiator = createMeshChannel({
-      transport: handshake.transport,
-      features: handshake.features,
+      transport: established.transport,
+      features: decodeMeshFeatures(established.payload),
       role: "initiator",
       write: (record) => queueMicrotask(() => responder.receive(record.slice(2))),
       onClose: () => {},

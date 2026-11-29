@@ -32,19 +32,7 @@ export interface NkInitiator {
 }
 
 /**
- * Starts `Noise_NK_25519_ChaChaPoly_SHA256` towards a pinned responder key, with a fresh ephemeral key. Out-of-order calls are refused harmlessly; a failed `readSecond` ends it.
- */
-export function createNkInitiator(options: {
-  readonly responderStaticPublicKey: Uint8Array;
-}): NkInitiator {
-  return createNkInitiatorWith({
-    responderStaticPublicKey: options.responderStaticPublicKey,
-    ephemeralPrivateKey: randomNoisePrivateKey(),
-  });
-}
-
-/**
- * `createNkInitiator` with its ephemeral private key given, drawn by the caller from the platform's random-bytes function, and its primitives given, so nothing in the handshake reads a global.
+ * Starts `Noise_NK_25519_ChaChaPoly_SHA256` towards a pinned responder key. The fresh ephemeral private key is the caller's, drawn from the platform's random-bytes function, and so are the primitives, so nothing in the handshake reads a global. Out-of-order calls are refused harmlessly; a failed `readSecond` ends it.
  */
 export function createNkInitiatorWith(options: {
   readonly responderStaticPublicKey: Uint8Array;
@@ -66,7 +54,7 @@ export interface NkResponder {
   };
 }
 
-/** The responder half of `createNkInitiator`, with the same contract for `readFirst`. */
+/** The responder half of `createNkInitiatorWith`, with the same contract for `readFirst`. */
 export function createNkResponder(options: { readonly staticKey: NoiseKeyPair }): NkResponder {
   const core = createNkResponderCore({
     prologue: MESH_NOISE_PROLOGUE,

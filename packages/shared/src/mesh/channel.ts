@@ -1,8 +1,6 @@
-import type { EnvironmentId } from "@t3tools/contracts";
-
 import { MeshProtocolError } from "./errors.ts";
 import { createMeshKeepalive } from "./keepalive.ts";
-import { type MeshStaticKeyCertificate, verifyMeshStaticKeyCertificate } from "./identity.ts";
+import type { MeshStaticKeyCertificate } from "./identity.ts";
 import {
   createMeshMux,
   type MeshMuxEvent,
@@ -10,7 +8,6 @@ import {
   type MeshStreamKind,
 } from "./mux.ts";
 import {
-  createNkInitiator,
   createNkResponder,
   NOISE_MAX_MESSAGE_BYTES,
   type NoiseKeyPair,
@@ -129,30 +126,6 @@ function decodeFeatures(payload: Uint8Array): number {
   return new DataView(payload.buffer, payload.byteOffset).getUint32(0) & MESH_SUPPORTED_FEATURES;
 }
 
-/** A finished handshake: the transport, and the features both sides may use on it. */
-export interface MeshHandshake {
-  readonly transport: NoiseTransport;
-  readonly features: number;
-}
-
-export type MeshInitiatorStart =
-  | {
-      readonly ok: true;
-      /** The first handshake message, framed. */
-      readonly first: Uint8Array;
-      /** Reads the responder's reply; throws `MeshProtocolError` when it does not authenticate. */
-      readonly finish: (second: Uint8Array) => MeshHandshake;
-    }
-  | {
-      readonly ok: false;
-      readonly reason:
-        | "malformed"
-        | "environment_mismatch"
-        | "expired"
-        | "invalid_signature"
-        | "invalid_input";
-    };
-
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 function parseCertificate(record: Uint8Array): unknown {
@@ -162,35 +135,6 @@ function parseCertificate(record: Uint8Array): unknown {
   } catch {
     return undefined;
   }
-}
-
-/**
- * Starts the channel towards the environment whose identity key is pinned here. The responder's
- * first record is its certificate; only a static key that the pinned identity key certified for
- * that environment is used, so a server that copied the public key, the certificate or the
- * announcement cannot complete the handshake, and a relay sees only ciphertext.
- */
-export function startMeshInitiator(input: {
-  readonly certificateRecord: Uint8Array;
-  readonly identityPublicKey: Uint8Array;
-  readonly environmentId: EnvironmentId;
-  readonly nowSeconds: number;
-}): MeshInitiatorStart {
-  const verified = verifyMeshStaticKeyCertificate(parseCertificate(input.certificateRecord), {
-    identityPublicKey: input.identityPublicKey,
-    environmentId: input.environmentId,
-    nowSeconds: input.nowSeconds,
-  });
-  if (!verified.ok) return verified;
-  const initiator = createNkInitiator({ responderStaticPublicKey: verified.staticPublicKey });
-  return {
-    ok: true,
-    first: meshRecord(initiator.writeFirst()),
-    finish: (second) => {
-      const { payload, transport } = initiator.readSecond(second);
-      return { transport, features: decodeFeatures(payload) };
-    },
-  };
 }
 
 /**
