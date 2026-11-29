@@ -265,24 +265,31 @@ describe("what the responder sends", () => {
     });
   });
 
-  it.each([1, 2, 3])("offers nothing in a reply payload of %i bytes", async (length) => {
-    const pinned = pinnedResponder();
-    const { a, b } = memoryTransportPair();
-    void b.transport.write(pinned.certificate);
-    void (async () => {
-      const chunk = await b.transport.read();
-      const [first] = createMeshRecordReader().push(chunk ?? EMPTY);
-      if (first === undefined) return;
-      const responder = createNkResponder({ staticKey: pinned.staticKey });
-      responder.readFirst(first);
-      void b.transport.write(
-        meshRecord(responder.writeSecond(new Uint8Array(length).fill(0xff)).message),
+  it.each([0, 1, 2, 3])(
+    "refuses a reply of %i payload bytes from the certified key as malformed, not as an impostor",
+    async (length) => {
+      const pinned = pinnedResponder();
+      const { a, b } = memoryTransportPair();
+      void b.transport.write(pinned.certificate);
+      void (async () => {
+        const chunk = await b.transport.read();
+        const [first] = createMeshRecordReader().push(chunk ?? EMPTY);
+        if (first === undefined) return;
+        const responder = createNkResponder({ staticKey: pinned.staticKey });
+        responder.readFirst(first);
+        void b.transport.write(
+          meshRecord(responder.writeSecond(new Uint8Array(length).fill(0xff)).message),
+        );
+      })();
+      const failure = await failureOf(
+        openInitiator(a.transport, pinned.identity.publicKey).opening,
       );
-    })();
-    const { opening, heard } = openInitiator(a.transport, pinned.identity.publicKey);
-    await opening;
-    expect(heard.heard.timers).toEqual([]);
-  });
+      expect({ failure, resets: a.resets }).toEqual({
+        failure: "malformed_reply",
+        resets: ["violation"],
+      });
+    },
+  );
 });
 
 describe("closing the channel here", () => {

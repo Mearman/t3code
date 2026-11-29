@@ -8,8 +8,14 @@ import {
   meshIdentityFingerprint,
   signMeshStaticKeyCertificate,
 } from "@t3tools/shared/mesh/identity";
-import { generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
+import {
+  createMeshRecordReader,
+  meshCertificateRecord,
+  meshRecord,
+} from "@t3tools/shared/mesh/channel";
+import { createNkResponder, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import { expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -101,6 +107,46 @@ it.effect(
         expect(refused.message).toMatch(/did not answer at any address/u);
         // The dialler gave the connection up rather than leaving it open with the handshake unfinished.
         yield* Effect.promise(() => silent.closed);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "the approved identity replying with no feature list is reported as offering no channel",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const identity = generateMeshIdentityKeyPair();
+        const staticKey = generateNoiseKeyPair();
+        const nowSeconds = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        // An authentic reply from the certified key whose payload predates feature lists.
+        const featureless = yield* upgradeThen((socket) => {
+          socket.write(
+            meshCertificateRecord(
+              signMeshStaticKeyCertificate({
+                identityPrivateKey: identity.privateKey,
+                environmentId: box.environmentId,
+                staticPublicKey: staticKey.publicKey,
+                notAfter: nowSeconds + 60,
+              }),
+            ),
+          );
+          const records = createMeshRecordReader();
+          socket.on("data", (chunk: Buffer) => {
+            for (const record of records.push(chunk)) {
+              const responder = createNkResponder({ staticKey });
+              responder.readFirst(record);
+              socket.write(meshRecord(responder.writeSecond().message));
+            }
+          });
+        });
+        const a = yield* linking(laptop);
+        const entry = yield* entryFor(box, identity, featureless.url);
+        yield* a.channels.setRoutes(() => [entry]);
+        const refused = yield* Effect.flip(
+          a.channels.open(meshIdentityFingerprint(identity.publicKey), "Box"),
+        );
+        expect(refused).toMatchObject({ reason: "needs_encrypted_channel" });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

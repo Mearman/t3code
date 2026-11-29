@@ -120,12 +120,14 @@ export interface MeshRouteFailure {
   readonly url: string;
 }
 
-// An impostor and a certificate past its date both mean the approved identity was not reached.
+// An impostor and a certificate past its date both mean the approved identity was not reached; the identity's own reply without a feature list is a build whose channel this one cannot use.
 const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFailure => {
   switch (failure) {
     case "identity_refused":
     case "certificate_expired":
       return "identity_refused";
+    case "malformed_reply":
+      return "no_channel";
     case "closed":
     case "random_failed":
     case "internal":
