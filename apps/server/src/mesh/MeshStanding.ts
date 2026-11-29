@@ -101,11 +101,9 @@ interface Kept {
 }
 
 /**
- * Keeps one outbound channel to each machine this one pinned that says it relays, so it can open
- * streams down the channel when it has no route here. Each channel names this machine with a
- * hello bound to its handshake; streams the relay opens are served as this server's own, from the
- * ends of the connection the channel runs on. The relay's idle close and lifetime apply, and this
- * machine opens a fresh channel after.
+ * Keeps a channel to each pinned machine that says it relays, so it can open streams down it when
+ * it has no route here. A hello bound to the handshake names this machine; streams opened in it
+ * are served here as from that connection's ends. Closed, it is reopened after a backoff.
  */
 const keepChannels = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
@@ -228,9 +226,7 @@ const keepChannels = Effect.gen(function* () {
     const due = [...kept.values()]
       .filter((state) => state.relays === true && state.channel === undefined)
       .map((state) => state.retryAtMillis - now());
-    return Duration.millis(
-      Math.max(0, Math.min(Duration.toMillis(limits.checkEvery), ...due)),
-    );
+    return Duration.millis(Math.max(0, Math.min(Duration.toMillis(limits.checkEvery), ...due)));
   };
   yield* Effect.gen(function* () {
     for (let round = 0; ; round += 1) {

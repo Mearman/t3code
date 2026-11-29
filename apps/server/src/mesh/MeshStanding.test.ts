@@ -63,9 +63,7 @@ const behindNat = (options: {
     });
     const b = yield* machine("b", {
       relayEnabled: options.relayEnabled ?? true,
-      ...(options.bIdleLimit === undefined
-        ? {}
-        : { channelLimits: idleIn(options.bIdleLimit) }),
+      ...(options.bIdleLimit === undefined ? {} : { channelLimits: idleIn(options.bIdleLimit) }),
     });
     const toC = yield* cuttableTo(c.served.url);
     const toB = yield* countingTo(b.served.url);

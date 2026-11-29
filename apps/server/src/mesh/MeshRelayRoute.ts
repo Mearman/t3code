@@ -179,7 +179,9 @@ const handler = Effect.fn("MeshRelay.handle")(function* (deps: {
       const ended = Effect.raceFirst(
         deps.sessions.awaitInvalidation(sessionId).pipe(Effect.ignore),
         deps.settings.streamChanges.pipe(
-          Stream.filter((changed) => !changed.linkedEnvironmentsEnabled || !changed.meshRelayEnabled),
+          Stream.filter(
+            (changed) => !changed.linkedEnvironmentsEnabled || !changed.meshRelayEnabled,
+          ),
           Stream.take(1),
           Stream.runDrain,
         ),

@@ -178,7 +178,9 @@ it.live("a relay refuses a request past the hop limit, and one from inside a rel
       // from inside it, whatever it says of its hops.
       yield* trust(a, c, NO_ROUTE);
       expect(yield* refusal(a, c, b)).toBe("unreachable");
-      const atC = yield* a.links.resolve(c.descriptor.environmentId).pipe(Effect.provide(a.context));
+      const atC = yield* a.links
+        .resolve(c.descriptor.environmentId)
+        .pipe(Effect.provide(a.context));
       expect(yield* askInChannel(a, c, b, `Bearer ${atC.token}`, true)).toBe("nested");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -309,18 +311,20 @@ it.live("a relay route answers nothing outside a mesh channel, even with a linke
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.live("a private-network machine serves a relayed channel that came over its private network", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const c = yield* machine("c", { privateNetworkOnly: true, relayEnabled: true });
-      const b = yield* machine("b", { relayEnabled: true });
-      const a = yield* machine("a");
-      yield* trust(b, c);
-      yield* trust(a, b);
-      yield* trust(a, c, NO_ROUTE);
-      expect(yield* linkedLabels(c)).toBe(2);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+it.live(
+  "a private-network machine serves a relayed channel that came over its private network",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const c = yield* machine("c", { privateNetworkOnly: true, relayEnabled: true });
+        const b = yield* machine("b", { relayEnabled: true });
+        const a = yield* machine("a");
+        yield* trust(b, c);
+        yield* trust(a, b);
+        yield* trust(a, c, NO_ROUTE);
+        expect(yield* linkedLabels(c)).toBe(2);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.live("a relay that never answers gives way to the next one within the deadline", () =>

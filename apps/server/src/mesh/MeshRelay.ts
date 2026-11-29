@@ -201,7 +201,10 @@ const make = Effect.gen(function* () {
 
   const openStream: MeshRelay["Service"]["openStream"] = (input) =>
     ask(input).pipe(
-      Effect.timeoutOrElse({ duration: deadline, orElse: () => Effect.fail(refused("unreachable")) }),
+      Effect.timeoutOrElse({
+        duration: deadline,
+        orElse: () => Effect.fail(refused("unreachable")),
+      }),
     );
 
   return MeshRelay.of({ pinned, openStream });
