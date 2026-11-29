@@ -72,6 +72,8 @@ export const machine = (
     readonly privateNetworkOnly?: boolean;
     readonly relayClient?: (real: RelayClient) => RelayClient;
     readonly keepsRelays?: Partial<typeof MeshStanding.MeshStandingLimits.Service>;
+    /** Decides the hellos of channels kept here, in place of the server's own. */
+    readonly inbound?: typeof MeshChannelRoute.MeshInbound.Service;
     readonly channelLimits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>;
     readonly environmentId?: EnvironmentId;
     /** How long it waits for a relay to answer before trying the next. */
@@ -206,7 +208,11 @@ export const machine = (
       ),
       keeper,
     ).pipe(
-      Layer.provide(MeshStanding.layerInbound),
+      Layer.provide(
+        options.inbound === undefined
+          ? MeshStanding.layerInbound
+          : Layer.succeed(MeshChannelRoute.MeshInbound, options.inbound),
+      ),
       Layer.provide(linkSide),
       Layer.provide(
         Layer.mergeAll(

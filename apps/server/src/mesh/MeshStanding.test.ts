@@ -397,12 +397,35 @@ it.live("a relay that refuses gives its place to the next one that relays", () =
       expect(yield* reaches(b, c)).toBe(true);
       // The refusal stands: A0 is neither asked again nor given B's place.
       const asked = toA0.connections();
+      // And the channel A0 refused is closed, not left open on A0's anonymous pool.
+      while ((yield* Queue.take(toA0.closed)) !== asked) continue;
       yield* c.runCheck;
       expect(toA0.connections()).toBe(asked);
       expect(yield* reaches(b, c)).toBe(true);
       // A refused channel was never kept, so its close is no kept channel closing: B's channel
       // is the one kept, and nothing closed.
       expect(yield* Queue.takeAll(c.keeperEvents)).toEqual(["kept"]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relay that never answers a hello gives its place to the next within the deadline", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c", {
+        keepsRelays: { ...KEEPS, maxRelays: 1, answerDeadline: Duration.millis(300) },
+      });
+      // A0 takes C's channel and never decides its hello.
+      const a0 = yield* machine("a0", { relayEnabled: true, inbound: { hello: () => Effect.never } });
+      const b = yield* machine("b", { relayEnabled: true });
+      const toC = yield* cuttableTo(c.served.url);
+      yield* trust(b, c, toC.url);
+      yield* trust(c, a0);
+      yield* trust(c, b);
+      toC.cut();
+      // One check: A0's silence costs the deadline, not every check after it.
+      yield* c.runCheck;
+      expect(yield* reaches(b, c)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
