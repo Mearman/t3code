@@ -1146,3 +1146,27 @@ both("a refused page spends no ticket, and a full pool spends no admission", (op
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+both("a ticket that finds the authenticated pool full takes no unrated anonymous slot", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // One authenticated slot, and one anonymous admission, which the trusted channel spends.
+      const b = yield* machine({
+        limits: {
+          anonymous: { ...DEFAULTS.anonymous, admissionBurst: 1 },
+          authenticated: { ...DEFAULTS.authenticated, maxOpen: 1, maxPerSource: 1 },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      const trusted = yield* open(b);
+      if (trusted.channel === undefined) return yield* Effect.die("no channel");
+      yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
+      yield* Effect.promise(() => trusted.noticed("ticket "));
+      const ticket = trusted.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
+      // The anonymous pool has room, but this source has no admission left to spend on it.
+      expect((yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` })).status).toContain(
+        " 503 ",
+      );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
