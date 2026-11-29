@@ -37,8 +37,8 @@ export const MESH_ROUTE_SWITCH_DWELL_MS = 60_000;
 /** How often an open route, otherwise only checked for liveness, is priced by a handshake again. */
 export const MESH_ROUTE_REPRICE_MS = 4 * MESH_ROUTE_PROBE_INTERVAL_MS;
 /**
- * Handshakes a route's price is the median of, so one slow or fast sample never moves it: a new
- * figure takes two agreeing samples, in steady state and after a network change alike.
+ * Handshakes a route's price is the median of, so one slow or fast sample never moves it, and the
+ * fewest that back a price before it is compared: a switch waits until both routes have them.
  */
 const MESH_ROUTE_PRICE_SAMPLES = 3;
 
@@ -96,6 +96,11 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    * route. False when the budget is spent, and then the request dials nothing more.
    */
   dialing(key: string, nowMs: number): boolean;
+  /**
+   * Spends one measurement from the budget `dueProbes` draws on, for a handshake asked for apart
+   * from it, as pricing a route already checked for free. False when the budget is spent.
+   */
+  spendProbe(nowMs: number): boolean;
   /** A measurement over `key` completed after `rttMs`. */
   succeeded(key: string, rttMs: number, nowMs: number): void;
   /**
@@ -104,8 +109,9 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    */
   alive(key: string, nowMs: number): void;
   /**
-   * Whether `key`'s price needs a handshake now rather than a liveness check: it predates the last
-   * network change, or is older than the re-pricing interval.
+   * Whether `key`'s price needs a handshake now rather than a liveness check: it is backed by fewer
+   * handshakes than the price takes, predates the last network change, or is older than the
+   * re-pricing interval.
    */
   needsHandshake(key: string, nowMs: number): boolean;
   /** A measurement over `key` did not complete. */
@@ -167,6 +173,10 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       return;
     }
     if (best === undefined || best === active) return;
+    // A price is compared only once a full window of handshakes backs it: a lone first sample, as
+    // a request's dial made under load, would otherwise count as three.
+    const confirmed = (route: RouteState<C>) => route.samples.length >= MESH_ROUTE_PRICE_SAMPLES;
+    if (!confirmed(active) || !confirmed(best)) return;
     const clearlyCheaper =
       cost(best) <= cost(active) * MESH_ROUTE_SWITCH_RATIO &&
       cost(active) - cost(best) >= MESH_ROUTE_SWITCH_MARGIN_MS;
@@ -260,6 +270,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       }
       return picked;
     },
+    spendProbe: (nowMs) => probes.take(nowMs),
     dialPlan(nowMs) {
       const all = order();
       const ready = all.filter(
@@ -306,6 +317,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       if (route === undefined) return false;
       return (
         route.stale ||
+        route.samples.length < MESH_ROUTE_PRICE_SAMPLES ||
         route.pricedAtMs === undefined ||
         nowMs - route.pricedAtMs >= MESH_ROUTE_REPRICE_MS
       );
@@ -331,7 +343,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       // Anything can answer busy at an address, so only a few in a row count as reaching it;
       // only a completed measurement resets the count.
       if (route.busy > MESH_ROUTE_BUSY_LIMIT) return fail(route, nowMs);
-      route.failures = 0;
+      // It shows only that the address answers, so failures another check counted stand.
       choose(nowMs);
     },
     networkChanged() {

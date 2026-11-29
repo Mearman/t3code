@@ -23,19 +23,32 @@ const keys = (routes: ReadonlyArray<MeshRouteCandidate>) =>
   routes.map((candidate) => candidate.key);
 const router = () => createMeshRouter<Direct>({ kindCostMs: MESH_ROUTE_KIND_COST_MS });
 
-/** A router whose active route is `active` at `activeRtt`, with `other` measured at `otherRtt`. */
+/** Handshakes that back a route's price before it is compared, as the router requires. */
+const PRICE_SAMPLES = 3;
+
+/** Prices `key` by a full window of handshakes at `rtt`, all at `nowMs`. */
+const price = (routes: ReturnType<typeof router>, key: string, rtt: number, nowMs: number) => {
+  for (let sample = 0; sample < PRICE_SAMPLES; sample++) routes.succeeded(key, rtt, nowMs);
+};
+
+/**
+ * A router whose active route is `active` at `activeRtt`, with `other` measured at `otherRtt`,
+ * each priced by a full window of handshakes.
+ */
 const settled = (activeRtt: number, otherRtt: number) => {
   const routes = router();
   routes.update([route("active"), route("other")], 0);
-  routes.succeeded("active", activeRtt, 0);
-  routes.succeeded("other", otherRtt, 0);
+  for (let sample = 0; sample < PRICE_SAMPLES; sample++) {
+    routes.succeeded("active", activeRtt, 0);
+    routes.succeeded("other", otherRtt, 0);
+  }
   return routes;
 };
 
 /**
  * One measuring round as the channel manager drives it, with `open` the route under the open
- * channel: it is checked for free unless its price needs a handshake; every other due route is
- * handshaken, at the round trip `rtt` gives.
+ * channel: it is checked for free, and handshaken too when its price needs one; every other due
+ * route is handshaken, at the round trip `rtt` gives.
  */
 const round = (
   routes: ReturnType<typeof router>,
@@ -43,13 +56,18 @@ const round = (
   open: string | undefined,
   rtt: (key: string) => number,
 ) => {
-  const free = new Set(open === undefined || routes.needsHandshake(open, nowMs) ? [] : [open]);
+  const free = new Set(open === undefined ? [] : [open]);
   for (const probe of routes.dueProbes(nowMs, free)) {
-    if (free.has(probe.key)) routes.alive(probe.key, nowMs);
-    else routes.succeeded(probe.key, rtt(probe.key), nowMs);
+    if (!free.has(probe.key)) {
+      routes.succeeded(probe.key, rtt(probe.key), nowMs);
+      continue;
+    }
+    routes.alive(probe.key, nowMs);
+    if (routes.needsHandshake(probe.key, nowMs) && routes.spendProbe(nowMs)) {
+      routes.succeeded(probe.key, rtt(probe.key), nowMs);
+    }
   }
 };
-
 const failUntilDown = (routes: ReturnType<typeof router>, key: string, nowMs: number) => {
   for (let attempt = 0; attempt < MESH_ROUTE_DOWN_AFTER_FAILURES; attempt++) {
     routes.failed(key, nowMs);
@@ -102,14 +120,14 @@ describe("mesh route choice", () => {
   it("moves to a clearly cheaper route found after the interfaces change", () => {
     const routes = router();
     routes.update([route("wifi"), route("ethernet")], 0);
-    routes.succeeded("wifi", 50, 0);
+    price(routes, "wifi", 50, 0);
     failUntilDown(routes, "ethernet", 0);
     expect(routes.active?.key).toBe("wifi");
 
     // A cable goes in: every figure is suspect, and every route is measured again at once.
     routes.networkChanged();
     expect(keys(routes.dueProbes(1_000)).toSorted()).toEqual(["ethernet", "wifi"]);
-    routes.succeeded("ethernet", 3, 1_000);
+    price(routes, "ethernet", 3, 1_000);
     expect(routes.active?.key).toBe("ethernet");
   });
 
@@ -132,9 +150,9 @@ describe("mesh route choice", () => {
   it("takes a much cheaper route at once after a network change, even after a failover", () => {
     const routes = router();
     routes.update([route("a"), route("b"), route("c")], 0);
-    routes.succeeded("a", 5, 0);
-    routes.succeeded("b", 40, 0);
-    routes.succeeded("c", 100, 0);
+    price(routes, "a", 5, 0);
+    price(routes, "b", 40, 0);
+    price(routes, "c", 100, 0);
     routes.networkChanged();
     routes.failed("a", 1_000);
     expect(routes.active?.key).toBe("b");
@@ -173,6 +191,23 @@ describe("mesh route choice", () => {
     expect(routes.active?.key).toBe("active");
     routes.succeeded("other", 5, MESH_ROUTE_SWITCH_DWELL_MS + 1);
     expect(routes.active?.key).toBe("other");
+  });
+
+  it("does not move away from a route priced only by one slow first handshake", () => {
+    const routes = router();
+    routes.update([route("active"), route("other")], 0);
+    // The request's opening dial was slow; the other route is then measured at its real cost.
+    routes.succeeded("active", 300, 0);
+    for (let sample = 1; sample <= 3; sample++) {
+      routes.succeeded("other", 180, sample * MESH_ROUTE_SWITCH_DWELL_MS);
+    }
+    expect(routes.active?.key).toBe("active");
+    // Its price needs handshakes before it can be compared, and those show the routes are equal.
+    expect(routes.needsHandshake("active", 4 * MESH_ROUTE_SWITCH_DWELL_MS)).toBe(true);
+    routes.succeeded("active", 180, 4 * MESH_ROUTE_SWITCH_DWELL_MS);
+    routes.succeeded("active", 180, 5 * MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(routes.active?.key).toBe("active");
+    expect(routes.needsHandshake("active", 5 * MESH_ROUTE_SWITCH_DWELL_MS)).toBe(false);
   });
 
   it("does not move on one slow handshake of the active route", () => {
@@ -287,9 +322,9 @@ describe("mesh route choice", () => {
   it("holds the next switch for the dwell after a deliberate one", () => {
     const routes = router();
     routes.update([route("a"), route("b"), route("c")], 0);
-    routes.succeeded("a", 100, 0);
-    routes.succeeded("b", 60, 0);
-    routes.succeeded("c", 200, 0);
+    price(routes, "a", 100, 0);
+    price(routes, "b", 60, 0);
+    price(routes, "c", 200, 0);
     // Past the first dwell b, clearly cheaper, takes over...
     routes.succeeded("b", 60, MESH_ROUTE_SWITCH_DWELL_MS);
     expect(routes.active?.key).toBe("b");
@@ -304,8 +339,8 @@ describe("mesh route choice", () => {
   it("moves to a much cheaper route only once the last switch has settled", () => {
     const routes = router();
     routes.update([route("slow"), route("fast")], 0);
-    routes.succeeded("slow", 200, 0);
-    routes.succeeded("fast", 5, 1);
+    price(routes, "slow", 200, 0);
+    price(routes, "fast", 5, 1);
     expect(routes.active?.key).toBe("slow");
     routes.succeeded("fast", 5, MESH_ROUTE_SWITCH_DWELL_MS);
     expect(routes.active?.key).toBe("fast");
@@ -321,8 +356,10 @@ describe("mesh route choice", () => {
       ],
       0,
     );
-    routes.succeeded("relayed", 10, 0);
-    routes.succeeded("direct", 30, 0);
+    for (let sample = 0; sample < PRICE_SAMPLES; sample++) {
+      routes.succeeded("relayed", 10, 0);
+      routes.succeeded("direct", 30, 0);
+    }
     // 30 is three times 10, but the relay's standing cost makes the direct route cheaper.
     expect(routes.standby?.key).toBe("direct");
     routes.succeeded("direct", 30, MESH_ROUTE_SWITCH_DWELL_MS);
