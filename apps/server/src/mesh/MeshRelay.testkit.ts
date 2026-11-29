@@ -2,6 +2,7 @@
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
+import * as NodeTimers from "node:timers";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import {
@@ -89,10 +90,33 @@ export const machine = (
       options.relayDeadline === undefined
         ? Layer.empty
         : Layer.succeed(MeshRelay.MeshRelayDeadline, options.relayDeadline);
+    // The keepalive clocks of the channels it dials through relays: each tick, run by the test.
+    const relayedTicks: Array<() => void> = [];
+    const relayedClock = Layer.effect(
+      MeshChannels.MeshChannelPaths,
+      MeshChannels.MeshChannelPaths.pipe(
+        Effect.map((paths) => ({
+          ...paths,
+          setRelay: (dialer: MeshChannels.MeshRelayDialer) =>
+            paths.setRelay((fingerprint, heard, onClosed, keepalive) =>
+              dialer(fingerprint, heard, onClosed, {
+                ...keepalive,
+                every: (_ms, tick) => {
+                  relayedTicks.push(tick);
+                  return () => {
+                    relayedTicks.splice(relayedTicks.indexOf(tick), 1);
+                  };
+                },
+              }),
+            ),
+        })),
+      ),
+    );
     const services = yield* Layer.build(
       Layer.fresh(
         MeshRelay.layer.pipe(
           Layer.provide(deadline),
+          Layer.provide(relayedClock),
           Layer.provideMerge(layerLinkingEnvironment(descriptor)),
         ),
       ),
@@ -214,6 +238,8 @@ export const machine = (
       relay,
       served,
       runCheck,
+      /** The keepalive tick of each channel it holds through a relay, open now. */
+      relayedTicks,
       advanceKeeperClock,
       /** Each time a channel it keeps opens or closes. */
       keeperEvents,
@@ -502,3 +528,36 @@ export const askInChannel = (
 
 const isRelayError = Schema.is(MeshRelay.MeshRelayError);
 const meshOriginHost = (fingerprint: string) => new URL(meshOriginFor(fingerprint)).hostname;
+
+/**
+ * Chunks a relay carries, with `nextWithin(ms)`: true once another is carried, false if none is
+ * within `ms` of real time.
+ */
+export const watchedChunks = () => {
+  const chunks: Array<Uint8Array> = [];
+  const waiting = new Set<() => void>();
+  const push = chunks.push.bind(chunks);
+  chunks.push = (...items) => {
+    const length = push(...items);
+    for (const wake of waiting) wake();
+    waiting.clear();
+    return length;
+  };
+  const nextWithin = (ms: number) =>
+    Effect.promise(
+      () =>
+        new Promise<boolean>((resolve) => {
+          const wake = () => {
+            NodeTimers.clearTimeout(timer);
+            resolve(true);
+          };
+          // @effect-diagnostics-next-line globalTimers:off - real time the relay has to carry it.
+          const timer = NodeTimers.setTimeout(() => {
+            waiting.delete(wake);
+            resolve(false);
+          }, ms);
+          waiting.add(wake);
+        }),
+    );
+  return { chunks, nextWithin };
+};

@@ -37,6 +37,7 @@ import {
   relayingThrough,
   text,
   trust,
+  watchedChunks,
 } from "./MeshRelay.testkit.ts";
 
 it.live("a machine with no route to another reaches it through a machine both trust", () =>
@@ -589,6 +590,30 @@ it.live("callers named behind a relay share its slots, and none holds more than 
       expect(yield* asks("x2")).toBe("taken");
       // However many callers it names, the session holds no more than its share.
       expect(yield* asks("x3")).toBe("limit");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a channel through a relay keeps alive as a direct one does", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const watched = watchedChunks();
+      const c = yield* machine("c");
+      const b = yield* machine("b", {
+        relayEnabled: true,
+        relayClient: relayingThrough(watched.chunks),
+      });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      yield* trust(a, c, NO_ROUTE);
+      // C offered keepalives, so A's channel through B ticks. The first tick only marks the
+      // linking traffic as heard; the next, on a quiet channel, sends a PING across B.
+      expect(a.relayedTicks.length).toBe(1);
+      for (const tick of a.relayedTicks) tick();
+      const quiet = watched.nextWithin(2_000);
+      for (const tick of a.relayedTicks) tick();
+      expect(yield* quiet).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
