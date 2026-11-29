@@ -33,16 +33,25 @@ const settle = Effect.gen(function* () {
   }
 });
 
-/** A listener that answers the upgrade with a 101 and then does `then` with the socket. */
+/** A listener that answers the upgrade with a 101 and then does `then` with the socket; `closed` settles when the dialler's end goes. */
 const upgradeThen = (then: (socket: NodeNet.Socket) => void) =>
   Effect.acquireRelease(
     Effect.promise(
       () =>
-        new Promise<{ readonly url: string; readonly server: NodeNet.Server }>((resolve) => {
+        new Promise<{
+          readonly url: string;
+          readonly server: NodeNet.Server;
+          readonly closed: Promise<void>;
+        }>((resolve) => {
+          let dialClosed: () => void = () => {};
+          const closed = new Promise<void>((settle) => {
+            dialClosed = settle;
+          });
           const sockets = new Set<NodeNet.Socket>();
           const server = NodeNet.createServer((socket) => {
             sockets.add(socket);
             socket.on("error", () => {});
+            socket.on("close", () => dialClosed());
             socket.once("data", () => {
               socket.write(
                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: t3-mesh\r\n\r\n",
@@ -56,7 +65,7 @@ const upgradeThen = (then: (socket: NodeNet.Socket) => void) =>
           server.listen(0, "127.0.0.1", () => {
             const address = server.address();
             const port = typeof address === "object" && address !== null ? address.port : 0;
-            resolve({ url: `http://127.0.0.1:${port}/`, server });
+            resolve({ url: `http://127.0.0.1:${port}/`, server, closed });
           });
         }),
     ),
@@ -90,6 +99,8 @@ it.effect(
         expect(opening.pollUnsafe()).toBeDefined();
         const refused = yield* Fiber.join(opening);
         expect(refused.message).toMatch(/did not answer at any address/u);
+        // The dialler gave the connection up rather than leaving it open with the handshake unfinished.
+        yield* Effect.promise(() => silent.closed);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
