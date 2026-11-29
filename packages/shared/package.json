@@ -715,6 +715,10 @@
       "types": "./src/mesh/channel.ts",
       "import": "./src/mesh/channel.ts"
     },
+    "./mesh/channelWebSocket": {
+      "types": "./src/mesh/channelWebSocket.ts",
+      "import": "./src/mesh/channelWebSocket.ts"
+    },
     "./mesh/crypto": {
       "types": "./src/mesh/crypto.ts",
       "import": "./src/mesh/crypto.ts"
