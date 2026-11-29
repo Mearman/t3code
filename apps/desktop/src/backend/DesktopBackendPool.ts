@@ -152,7 +152,8 @@ export const layer = Layer.effect(
     const electronDialog = yield* ElectronDialog.ElectronDialog;
     const electronApp = yield* ElectronApp.ElectronApp;
     const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
-    const { primaryBackendStartup, databaseMigrationProgress } = yield* DesktopState.DesktopState;
+    const { primaryBackendStartup, databaseMigrationProgress, mainShowsPrimaryUnavailable } =
+      yield* DesktopState.DesktopState;
     const recovery = yield* makeRecovery;
     // Parent instance scopes to the pool so shutdown runs stop finalizers before the OS kills backends.
     const layerScope = yield* Scope.Scope;
@@ -214,16 +215,16 @@ export const layer = Layer.effect(
 
     // The main window loads during startup and reads the primary endpoint once; a Windows fallback
     // before the first readiness, or a ready primary at a new address, replaces the one it read.
-    // A window that loaded while startup was failing may have stopped waiting for the primary.
+    // A main window that gave up waiting for the primary loads again once it is ready.
     let primaryReadyUrl: string | undefined;
     let reloadMainOnReady = false;
     const reloadStaleMain = Effect.fn("desktop.backendPool.reloadStaleMain")(function* (
       httpBaseUrl: URL,
     ) {
-      const recovered = (yield* SubscriptionRef.get(primaryBackendStartup))._tag === "Failing";
+      const showsUnavailable = yield* Ref.getAndSet(mainShowsPrimaryUnavailable, false);
       const moved = primaryReadyUrl !== undefined && primaryReadyUrl !== httpBaseUrl.href;
       primaryReadyUrl = httpBaseUrl.href;
-      if (!reloadMainOnReady && !moved && !recovered) return;
+      if (!reloadMainOnReady && !moved && !showsUnavailable) return;
       reloadMainOnReady = false;
       yield* desktopWindow.runMainContentsCommand("reload");
     });

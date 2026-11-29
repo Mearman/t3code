@@ -1,5 +1,5 @@
 import {
-  DESKTOP_PRIMARY_ADDRESS_WAIT_MS,
+  DESKTOP_PRIMARY_ADDRESS_SAFETY_CAP_MS,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopEnvironmentBootstrap,
 } from "@t3tools/contracts";
@@ -86,7 +86,8 @@ export class DesktopPrimaryEnvironmentPendingError extends Schema.TaggedError<De
 export class DesktopPrimaryEnvironmentUnavailableError extends Schema.TaggedError<DesktopPrimaryEnvironmentUnavailableError>()(
   "DesktopPrimaryEnvironmentUnavailableError",
   {
-    timeoutMs: Schema.Number,
+    elapsedMs: Schema.Number,
+    reportedFailing: Schema.Boolean,
     attached: Schema.Boolean,
   },
 ) {
@@ -355,7 +356,8 @@ export function readPrimaryEnvironmentTarget(): PrimaryEnvironmentTarget | null 
 
 /**
  * Reads the primary target, waiting while a desktop app has not yet published its address.
- * Rejects with DesktopPrimaryEnvironmentUnavailableError once DESKTOP_PRIMARY_ADDRESS_WAIT_MS passes.
+ * Rejects with DesktopPrimaryEnvironmentUnavailableError once the main process reports the primary
+ * failing, or after DESKTOP_PRIMARY_ADDRESS_SAFETY_CAP_MS if it never does.
  */
 export async function waitForPrimaryEnvironmentTarget(): Promise<PrimaryEnvironmentTarget | null> {
   const startedAt = Date.now();
@@ -364,9 +366,12 @@ export async function waitForPrimaryEnvironmentTarget(): Promise<PrimaryEnvironm
       return readPrimaryEnvironmentTarget();
     } catch (error) {
       if (!isDesktopPrimaryEnvironmentPendingError(error)) throw error;
-      if (Date.now() - startedAt >= DESKTOP_PRIMARY_ADDRESS_WAIT_MS) {
+      const elapsedMs = Date.now() - startedAt;
+      const reportedFailing = window.desktopBridge?.getPrimaryStartupFailing() === true;
+      if (reportedFailing || elapsedMs >= DESKTOP_PRIMARY_ADDRESS_SAFETY_CAP_MS) {
         throw new DesktopPrimaryEnvironmentUnavailableError({
-          timeoutMs: DESKTOP_PRIMARY_ADDRESS_WAIT_MS,
+          elapsedMs,
+          reportedFailing,
           attached: isDesktopPrimaryAttached(),
         });
       }
