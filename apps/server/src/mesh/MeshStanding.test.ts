@@ -33,6 +33,15 @@ import {
 // Checks run when a test asks for one, so a channel that closes may be reopened at the next.
 const KEEPS = { backoffFirst: Duration.zero };
 
+/** Channel limits where no channel closes for being idle within any test's run. */
+const neverIdle = (() => {
+  const defaults = MeshChannelRoute.MeshChannelLimits.defaultValue();
+  return {
+    anonymous: { ...defaults.anonymous, idleLimit: Duration.days(1) },
+    authenticated: { ...defaults.authenticated, idleLimit: Duration.days(1) },
+  };
+})();
+
 /** Channel limits where either pool closes a channel idle for `idleLimit`. */
 const idleIn = (idleLimit: Duration.Duration) => {
   const defaults = MeshChannelRoute.MeshChannelLimits.defaultValue();
@@ -485,8 +494,9 @@ it.live("a relay that refuses gives its place to the next one that relays", () =
   Effect.scoped(
     Effect.gen(function* () {
       const c = yield* machine("c", { keepsRelays: { ...KEEPS, maxRelays: 1 } });
-      // A0 relays but never pinned C, so it refuses C's hello.
-      const a0 = yield* machine("a0", { relayEnabled: true });
+      // A0 relays but never pinned C, so it refuses C's hello. It never closes an idle channel
+      // itself, so only C's keeper can close the one A0 refused.
+      const a0 = yield* machine("a0", { relayEnabled: true, channelLimits: neverIdle });
       const b = yield* machine("b", { relayEnabled: true });
       const toC = yield* cuttableTo(c.served.url);
       const toA0 = yield* countingTo(a0.served.url);
@@ -516,10 +526,12 @@ it.live("a relay that never answers a hello gives its place to the next within t
       const c = yield* machine("c", {
         keepsRelays: { ...KEEPS, maxRelays: 1, answerDeadline: Duration.millis(300) },
       });
-      // A0 takes C's channel and never decides its hello.
+      // A0 takes C's channel and never decides its hello, nor closes it for being idle, so only
+      // C's deadline moves on from it.
       const a0 = yield* machine("a0", {
         relayEnabled: true,
         inbound: { hello: () => Effect.never },
+        channelLimits: neverIdle,
       });
       const b = yield* machine("b", { relayEnabled: true });
       const toC = yield* cuttableTo(c.served.url);
