@@ -139,7 +139,7 @@ export const makeChannelAdmissions = (limits: Pick<PoolLimits, "maxOpen" | "maxP
 export const MAX_RATED_SOURCES = 4096;
 
 /**
- * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through.
+ * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through. While a sender keeps the table full of sources still refilling, a new or forgotten legitimate source shares that one bucket with the sender: the bound on key agreements is kept at the cost of such sources' first channels.
  */
 export const makeAdmissionRate = (
   limits: { readonly admissionBurst: number; readonly admissionRefill: Duration.Duration },
@@ -150,11 +150,12 @@ export const makeAdmissionRate = (
   const buckets = new Map<string, Bucket>();
   let untracked: Bucket = { tokens: limits.admissionBurst, at: now() };
   const refillMillis = Duration.toMillis(limits.admissionRefill);
+  // The clock may step backwards (an NTP correction, a resumed machine): time that seems to run backwards refills nothing and drains nothing, and a bucket's time only moves forwards.
   const tokensAt = (bucket: Bucket, t: number) =>
-    Math.min(limits.admissionBurst, bucket.tokens + (t - bucket.at) / refillMillis);
+    Math.min(limits.admissionBurst, bucket.tokens + Math.max(0, t - bucket.at) / refillMillis);
   /** Spends one token if the bucket holds one, and records it as of `t`. */
-  const spend = (tokens: number, t: number): [boolean, Bucket] =>
-    tokens >= 1 ? [true, { tokens: tokens - 1, at: t }] : [false, { tokens, at: t }];
+  const spend = (tokens: number, at: number): [boolean, Bucket] =>
+    tokens >= 1 ? [true, { tokens: tokens - 1, at }] : [false, { tokens, at }];
   return {
     take(address: string) {
       const source = sourceOf(address);
@@ -166,17 +167,17 @@ export const makeAdmissionRate = (
           leastRecent.done !== true &&
           tokensAt(leastRecent.value[1], t) < limits.admissionBurst
         ) {
-          const [admitted, next] = spend(tokensAt(untracked, t), t);
+          const [admitted, next] = spend(tokensAt(untracked, t), Math.max(untracked.at, t));
           untracked = next;
           return admitted;
         }
         if (leastRecent.done !== true) buckets.delete(leastRecent.value[0]);
       }
       buckets.delete(source);
-      const [admitted, next] = spend(
-        bucket === undefined ? limits.admissionBurst : tokensAt(bucket, t),
-        t,
-      );
+      const [admitted, next] =
+        bucket === undefined
+          ? spend(limits.admissionBurst, t)
+          : spend(tokensAt(bucket, t), Math.max(bucket.at, t));
       buckets.set(source, next);
       return admitted;
     },
