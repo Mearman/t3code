@@ -132,6 +132,7 @@ export async function installEnvironmentHttpTest(scenario: EnvironmentHttpTestSc
 
   return {
     calls,
+    client,
     run,
     async dispose() {
       __setPrimaryHttpRunnerForTests();

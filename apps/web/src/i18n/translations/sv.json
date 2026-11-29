@@ -1,4 +1,5 @@
 {
+  "c70e460142bc2acf": "T3-servern som appen är ansluten till svarade inte i tid. Starta om den servern (bakgrundstjänsten eller `t3 serve`) och försök sedan igen.",
   "b5f0ee99764fefa8": "Den lokala servern blev inte redo i tid. Försök igen, eller starta om appen om det fortsätter att hända.",
   "6c6e16b9488f8b91": "Scrolla för att läsa allt.",
   "035aab5e99159bd8": "{count, plural, one {… {hidden} tecken i mitten visas inte.} other {… {hidden} tecken i mitten visas inte.}} Texten slutar med:",

@@ -1,4 +1,5 @@
 {
+  "c70e460142bc2acf": "Der T3-Server, mit dem diese App verbunden ist, hat nicht rechtzeitig geantwortet. Starte diesen Server neu (den Hintergrunddienst oder `t3 serve`) und versuche es dann erneut.",
   "b5f0ee99764fefa8": "Der lokale Server ist nicht rechtzeitig bereit geworden. Versuche es erneut oder starte die App neu, falls das weiter passiert.",
   "6c6e16b9488f8b91": "Scrolle, um alles zu lesen.",
   "035aab5e99159bd8": "{count, plural, one {… {hidden} Zeichen in der Mitte wird nicht angezeigt.} other {… {hidden} Zeichen in der Mitte werden nicht angezeigt.}} Der Text endet mit:",

@@ -1,5 +1,5 @@
 import {
-  DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
+  DESKTOP_PRIMARY_ADDRESS_WAIT_MS,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopEnvironmentBootstrap,
 } from "@t3tools/contracts";
@@ -87,14 +87,22 @@ export class DesktopPrimaryEnvironmentUnavailableError extends Schema.TaggedErro
   "DesktopPrimaryEnvironmentUnavailableError",
   {
     timeoutMs: Schema.Number,
+    attached: Schema.Boolean,
   },
 ) {
   override get message(): string {
-    return m(
-      msg(
-        "The local server did not become ready in time. Try again, or restart the app if this keeps happening.",
-      ),
-    );
+    // Restarting the app would attach to the same server again, so name the server instead.
+    return this.attached
+      ? m(
+          msg(
+            "The T3 server this app is attached to did not answer in time. Restart that server (the background service or `t3 serve`), then try again.",
+          ),
+        )
+      : m(
+          msg(
+            "The local server did not become ready in time. Try again, or restart the app if this keeps happening.",
+          ),
+        );
   }
 }
 
@@ -347,7 +355,7 @@ export function readPrimaryEnvironmentTarget(): PrimaryEnvironmentTarget | null 
 
 /**
  * Reads the primary target, waiting while a desktop app has not yet published its address.
- * Rejects with DesktopPrimaryEnvironmentUnavailableError once the desktop readiness timeout passes.
+ * Rejects with DesktopPrimaryEnvironmentUnavailableError once DESKTOP_PRIMARY_ADDRESS_WAIT_MS passes.
  */
 export async function waitForPrimaryEnvironmentTarget(): Promise<PrimaryEnvironmentTarget | null> {
   const startedAt = Date.now();
@@ -356,9 +364,10 @@ export async function waitForPrimaryEnvironmentTarget(): Promise<PrimaryEnvironm
       return readPrimaryEnvironmentTarget();
     } catch (error) {
       if (!isDesktopPrimaryEnvironmentPendingError(error)) throw error;
-      if (Date.now() - startedAt >= DESKTOP_BACKEND_READINESS_TIMEOUT_MS) {
+      if (Date.now() - startedAt >= DESKTOP_PRIMARY_ADDRESS_WAIT_MS) {
         throw new DesktopPrimaryEnvironmentUnavailableError({
-          timeoutMs: DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
+          timeoutMs: DESKTOP_PRIMARY_ADDRESS_WAIT_MS,
+          attached: isDesktopPrimaryAttached(),
         });
       }
       await new Promise((resolve) => setTimeout(resolve, DESKTOP_PRIMARY_ENVIRONMENT_POLL_MS));

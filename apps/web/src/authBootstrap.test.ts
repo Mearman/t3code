@@ -5,7 +5,7 @@ import {
   type AuthSessionState,
   type DesktopBridge,
   type DesktopEnvironmentBootstrap,
-  DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
+  DESKTOP_PRIMARY_ADDRESS_WAIT_MS,
 } from "@t3tools/contracts";
 import { createBrowserHistory } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
@@ -14,7 +14,7 @@ import { HttpClientError, HttpClientRequest } from "effect/http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { installEnvironmentHttpTest } from "../test/environmentHttpTest";
-import { __setPrimaryHttpRunnerForTests } from "./lib/runtime";
+import { __setPrimaryHttpRunnerForTests, makePrimaryHttpRunner } from "./lib/runtime";
 
 type TestWindow = {
   location: URL;
@@ -126,16 +126,42 @@ async function installAuthApi(input: {
   return testApi;
 }
 
-// Like the live client, which resolves the primary URL whenever it builds a request.
-async function installTargetResolvingAuthApi() {
+// The live runner and client layer, with the test API as the client the layer builds.
+async function installLivePrimaryRunner() {
   const testApi = await installAuthApi({ session: () => authenticatedSession(DESKTOP_AUTH) });
-  const { resolvePrimaryEnvironmentHttpUrl } = await import("./environments/primary");
-  const requestedUrls: string[] = [];
-  __setPrimaryHttpRunnerForTests((effect) => {
-    requestedUrls.push(resolvePrimaryEnvironmentHttpUrl("/"));
-    return testApi.run(effect);
-  });
-  return requestedUrls;
+  const { layerWith } = await import("./environments/primary/httpClient");
+  const builtForUrls: string[] = [];
+  __setPrimaryHttpRunnerForTests(
+    makePrimaryHttpRunner(
+      layerWith((baseUrl) => {
+        builtForUrls.push(baseUrl);
+        return Effect.succeed(testApi.client);
+      }),
+    ),
+  );
+  return builtForUrls;
+}
+
+const PENDING_ATTACHED_PRIMARY: DesktopEnvironmentBootstrap = {
+  id: "primary",
+  label: "Local",
+  httpBaseUrl: null,
+  wsBaseUrl: null,
+  attached: true,
+};
+const READY_ATTACHED_PRIMARY: DesktopEnvironmentBootstrap = {
+  ...PENDING_ATTACHED_PRIMARY,
+  httpBaseUrl: "http://127.0.0.1:3773/",
+  wsBaseUrl: "ws://127.0.0.1:3773/",
+};
+
+function trackSettlement(promise: Promise<unknown>) {
+  let state: "pending" | "resolved" | "rejected" = "pending";
+  void promise.then(
+    () => (state = "resolved"),
+    () => (state = "rejected"),
+  );
+  return () => state;
 }
 
 describe("resolveInitialServerAuthGateState", () => {
@@ -238,12 +264,9 @@ describe("resolveInitialServerAuthGateState", () => {
   });
 
   it("waits for a desktop window's primary address instead of using its custom-scheme origin", async () => {
-    const requestedUrls = await installTargetResolvingAuthApi();
+    const builtForUrls = await installLivePrimaryRunner();
     const { resolveInitialServerAuthGateState } = await import("./environments/primary");
-    // An attach run publishes the primary without an address until its first probe answers.
-    let bootstraps: DesktopEnvironmentBootstrap[] = [
-      { id: "primary", label: "Local", httpBaseUrl: null, wsBaseUrl: null, attached: true },
-    ];
+    let bootstraps = [PENDING_ATTACHED_PRIMARY];
     const testWindow = installDesktopSchemeBrowser();
     testWindow.desktopBridge = {
       getLocalEnvironmentEnabled: () => true,
@@ -253,46 +276,134 @@ describe("resolveInitialServerAuthGateState", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
     const gateState = resolveInitialServerAuthGateState();
     await vi.advanceTimersByTimeAsync(5_000);
-    bootstraps = [
-      {
-        id: "primary",
-        label: "Local",
-        httpBaseUrl: "http://127.0.0.1:3773/",
-        wsBaseUrl: "ws://127.0.0.1:3773/",
-        attached: true,
-      },
-    ];
+    bootstraps = [READY_ATTACHED_PRIMARY];
     await Promise.all([
       expect(gateState).resolves.toEqual({ status: "authenticated" }),
       vi.advanceTimersByTimeAsync(1_000),
     ]);
-    expect(requestedUrls).toEqual(["http://127.0.0.1:3773/"]);
+    expect(builtForUrls).toEqual(["http://127.0.0.1:3773/"]);
   });
 
-  it("fails with what to do once a desktop window's primary never gets an address", async () => {
-    await installTargetResolvingAuthApi();
+  it("keeps the primary client usable when a request starts before the address exists", async () => {
+    const builtForUrls = await installLivePrimaryRunner();
+    const { fetchSessionState } = await import("./environments/primary/auth");
+    let bootstraps = [PENDING_ATTACHED_PRIMARY];
     const testWindow = installDesktopSchemeBrowser();
+    testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => bootstraps,
+    };
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const early = fetchSessionState();
+    await vi.advanceTimersByTimeAsync(5_000);
+    bootstraps = [READY_ATTACHED_PRIMARY];
+    await Promise.all([
+      expect(early).resolves.toMatchObject({ authenticated: true }),
+      vi.advanceTimersByTimeAsync(1_000),
+    ]);
+    await expect(fetchSessionState()).resolves.toMatchObject({ authenticated: true });
+    expect(builtForUrls).toEqual(["http://127.0.0.1:3773/"]);
+  });
+
+  it("builds the primary client again after a build that gave up waiting", async () => {
+    await installLivePrimaryRunner();
+    const { fetchSessionState } = await import("./environments/primary/auth");
+    let bootstraps = [PENDING_ATTACHED_PRIMARY];
+    const testWindow = installDesktopSchemeBrowser();
+    testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => bootstraps,
+    };
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    await Promise.all([
+      expect(fetchSessionState()).rejects.toThrow(),
+      vi.advanceTimersByTimeAsync(DESKTOP_PRIMARY_ADDRESS_WAIT_MS + 1_000),
+    ]);
+    bootstraps = [READY_ATTACHED_PRIMARY];
+    await expect(fetchSessionState()).resolves.toMatchObject({ authenticated: true });
+  });
+
+  it("waits for an attached owner that answers after the main process's own bound", async () => {
+    await installLivePrimaryRunner();
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+    let bootstraps = [PENDING_ATTACHED_PRIMARY];
+    const testWindow = installDesktopSchemeBrowser();
+    testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => bootstraps,
+    };
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const gateState = resolveInitialServerAuthGateState();
+    await vi.advanceTimersByTimeAsync(182_000);
+    bootstraps = [READY_ATTACHED_PRIMARY];
+    await Promise.all([
+      expect(gateState).resolves.toEqual({ status: "authenticated" }),
+      vi.advanceTimersByTimeAsync(1_000),
+    ]);
+  });
+
+  it.each([
+    { attached: true, advice: "t3 serve" },
+    { attached: false, advice: "restart the app" },
+  ])(
+    "fails with what to do once the primary never gets an address (attached: $attached)",
+    async ({ attached, advice }) => {
+      await installLivePrimaryRunner();
+      const testWindow = installDesktopSchemeBrowser();
+      testWindow.desktopBridge = {
+        getLocalEnvironmentEnabled: () => true,
+        getLocalEnvironmentBootstraps: () => (attached ? [PENDING_ATTACHED_PRIMARY] : []),
+      };
+      const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+      const gateState = resolveInitialServerAuthGateState();
+      const settlement = trackSettlement(gateState);
+      await vi.advanceTimersByTimeAsync(DESKTOP_PRIMARY_ADDRESS_WAIT_MS - 1_000);
+      expect(settlement()).toBe("pending");
+      await Promise.all([
+        expect(gateState).rejects.toMatchObject({
+          _tag: "DesktopPrimaryEnvironmentUnavailableError",
+          message: expect.stringContaining(advice),
+        }),
+        vi.advanceTimersByTimeAsync(2_000),
+      ]);
+    },
+  );
+
+  it("rejects at once when the desktop bootstrap address cannot be parsed", async () => {
+    const testWindow = installDesktopSchemeBrowser();
+    testWindow.desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [
+        { ...READY_ATTACHED_PRIMARY, httpBaseUrl: "http://[", wsBaseUrl: "ws://[" },
+      ],
+    };
+    const { waitForPrimaryEnvironmentTarget } = await import("./environments/primary");
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const target = waitForPrimaryEnvironmentTarget();
+    const settlement = trackSettlement(target);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settlement()).toBe("rejected");
+    await expect(target).rejects.toMatchObject({ _tag: "PrimaryEnvironmentUrlInvalidError" });
+  });
+
+  it("uses an https desktop window's origin when no bootstrap exists", async () => {
+    const testWindow = installTestBrowser("https://app.example.test/");
     testWindow.desktopBridge = {
       getLocalEnvironmentEnabled: () => true,
       getLocalEnvironmentBootstraps: () => [],
     };
-    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+    const { readPrimaryEnvironmentTarget } = await import("./environments/primary");
 
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
-    const gateState = resolveInitialServerAuthGateState();
-    const settled = gateState.then(
-      () => "resolved",
-      () => "rejected",
-    );
-    await vi.advanceTimersByTimeAsync(DESKTOP_BACKEND_READINESS_TIMEOUT_MS - 1_000);
-    expect(await Promise.race([settled, Promise.resolve("pending")])).toBe("pending");
-    await Promise.all([
-      expect(gateState).rejects.toMatchObject({
-        _tag: "DesktopPrimaryEnvironmentUnavailableError",
-        message: expect.stringContaining("restart"),
-      }),
-      vi.advanceTimersByTimeAsync(2_000),
-    ]);
+    expect(readPrimaryEnvironmentTarget()).toEqual({
+      source: "window-origin",
+      target: { httpBaseUrl: "https://app.example.test/", wsBaseUrl: "wss://app.example.test/" },
+    });
   });
 
   it("does not wait for a primary address when the local environment is disabled", async () => {
