@@ -181,11 +181,13 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
 - **Measured by reaching the identity.** A route is measured by opening the channel over it,
   certificate check and Noise handshake included, then closing it. A ping or an open port says
   nothing about whether the pinned identity answers there; a completed handshake says exactly that.
-  The route under the open channel is measured instead by one small request inside that channel,
+  The route under the open channel is checked instead by one small request inside that channel,
   which takes no handshake and no slot at the machine, and which a route gone dark under an open
-  connection fails. The round trip is smoothed as TCP's is, and each kind of route can add a
-  standing cost, which is how a relay route ([#67](https://github.com/Mearman/t3code/issues/67))
-  joins as another kind.
+  connection fails. That check says only that the route works: its time includes the machine
+  answering, so every route is priced by handshakes alone, and after a network change the open
+  channel's route is measured by a handshake again. The round trip is smoothed as TCP's is, and each
+  kind of route can add a standing cost, which is how a relay route
+  ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
 - **Busy answers.** A machine that answers that it is full was reached, but anything that holds the
   address can answer that, so only a few busy answers in a row count as reaching it; after that each
   counts as a failure.
@@ -195,8 +197,12 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
 - **A dead route.** Consecutive failed measurements mark a route down. The best other working route
   takes new requests at once, and a channel over the down route is closed, so requests stuck on it
   fail rather than hang. A down route is measured or dialled again only after a longer wait.
-- **Channels end.** The machine closes every channel at its lifetime or idle limit. Measuring never
-  opens a channel to keep; the next request opens one at the best route.
+- **Channels end.** The machine closes an idle channel, and at an anonymous channel's lifetime it
+  drains it: no new streams, a grace for open ones, then close. A drain is not a failed route: the
+  draining channel stops taking requests, the ones on it finish, and the next request opens a new
+  channel at the best route. Measuring never opens a channel to keep. Only a request's dial presents
+  a resumption ticket; a measurement never spends one, so measuring cannot move a channel between
+  the machine's pools.
 - **Network changes.** When discovery sees the interfaces change, each in-use machine is measured
   again at once, the switch delay is lifted, and one failed measurement marks a route down. With
   discovery off, a dead route is found by the periodic measurement, later.
