@@ -46,8 +46,11 @@ describe("makeAdmissionRate", () => {
     // An NTP correction or a resumed machine: the clock goes back an hour.
     t -= Duration.toMillis(Duration.hours(1));
     expect(takes(() => rate.take("192.168.1.5"), 10)).toBe(limits.admissionBurst - 1);
-    // A refill after the step still refills, measured from the latest time seen.
-    t += Duration.toMillis(Duration.hours(1)) + Duration.toMillis(limits.admissionRefill);
+    // Back where it was, no time has passed since the last take, so nothing has refilled.
+    t += Duration.toMillis(Duration.hours(1));
+    expect(rate.take("192.168.1.5")).toBe(false);
+    // A refill after the latest time seen refills one token.
+    t += Duration.toMillis(limits.admissionRefill);
     expect(rate.take("192.168.1.5")).toBe(true);
     // A newcomer after the step has its whole burst.
     expect(takes(() => rate.take("192.168.1.9"), 10)).toBe(limits.admissionBurst);
@@ -142,8 +145,11 @@ describe("a full table of sources", () => {
     t -= Duration.toMillis(Duration.hours(1));
     expect(rate.take("192.0.2.2")).toBe(true);
     expect(rate.take("192.0.2.3")).toBe(false);
-    t += Duration.toMillis(Duration.hours(1)) + Duration.toMillis(Duration.seconds(2));
-    expect(rate.take("192.0.2.4")).toBe(true);
+    // Back where it was, no time has passed, so the shared bucket is still empty.
+    t += Duration.toMillis(Duration.hours(1));
+    expect(rate.take("192.0.2.4")).toBe(false);
+    t += Duration.toMillis(Duration.seconds(2));
+    expect(rate.take("192.0.2.5")).toBe(true);
   });
 
   it("refills the shared bucket while the tracked sources still refill", () => {
