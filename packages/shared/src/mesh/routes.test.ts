@@ -11,6 +11,7 @@ import {
   MESH_ROUTE_PROBE_BURST,
   MESH_ROUTE_PROBE_INTERVAL_MS,
   MESH_ROUTE_PROBE_REFILL_MS,
+  MESH_ROUTE_REPRICE_MS,
   MESH_ROUTE_SWITCH_DWELL_MS,
   type MeshRouteCandidate,
   type MeshRouteKind,
@@ -29,6 +30,24 @@ const settled = (activeRtt: number, otherRtt: number) => {
   routes.succeeded("active", activeRtt, 0);
   routes.succeeded("other", otherRtt, 0);
   return routes;
+};
+
+/**
+ * One measuring round as the channel manager drives it, with `open` the route under the open
+ * channel: it is checked for free unless its price needs a handshake; every other due route is
+ * handshaken, at the round trip `rtt` gives.
+ */
+const round = (
+  routes: ReturnType<typeof router>,
+  nowMs: number,
+  open: string | undefined,
+  rtt: (key: string) => number,
+) => {
+  const free = new Set(open === undefined || routes.needsHandshake(open, nowMs) ? [] : [open]);
+  for (const probe of routes.dueProbes(nowMs, free)) {
+    if (free.has(probe.key)) routes.alive(probe.key, nowMs);
+    else routes.succeeded(probe.key, rtt(probe.key), nowMs);
+  }
 };
 
 const failUntilDown = (routes: ReturnType<typeof router>, key: string, nowMs: number) => {
@@ -102,6 +121,37 @@ describe("mesh route choice", () => {
     expect(routes.isWorking("active")).toBe(false);
   });
 
+  it("marks a route down on its first failure after a network change, even after a busy answer", () => {
+    const routes = settled(2, 30);
+    routes.networkChanged();
+    routes.busy("active", 1_000);
+    routes.failed("active", 2_000);
+    expect(routes.isWorking("active")).toBe(false);
+  });
+
+  it("takes a much cheaper route at once after a network change, even after a failover", () => {
+    const routes = router();
+    routes.update([route("a"), route("b"), route("c")], 0);
+    routes.succeeded("a", 5, 0);
+    routes.succeeded("b", 40, 0);
+    routes.succeeded("c", 100, 0);
+    routes.networkChanged();
+    routes.failed("a", 1_000);
+    expect(routes.active?.key).toBe("b");
+    routes.succeeded("c", 3, 2_000);
+    routes.succeeded("c", 3, 2_001);
+    expect(routes.active?.key).toBe("c");
+  });
+
+  it("switches at exactly the ratio and exactly the margin, both inclusive", () => {
+    const ratio = settled(100, 70);
+    ratio.succeeded("other", 70, MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(ratio.active?.key).toBe("other");
+    const margin = settled(20, 10);
+    margin.succeeded("other", 10, MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(margin.active?.key).toBe("other");
+  });
+
   it("marks a route down on its first failure after the interfaces change", () => {
     const routes = settled(2, 30);
     routes.networkChanged();
@@ -109,18 +159,62 @@ describe("mesh route choice", () => {
     expect(routes.active?.key).toBe("other");
   });
 
-  it("lets a cheaper route take over at once after a network change, without the dwell", () => {
+  it("lets a cheaper route take over without the dwell once a network change is confirmed", () => {
     const routes = settled(50, 60);
     routes.networkChanged();
     routes.succeeded("other", 5, 1);
+    routes.succeeded("other", 5, 2);
     expect(routes.active?.key).toBe("other");
   });
 
-  it("replaces a figure measured before a network change instead of smoothing it", () => {
+  it("adopts a new figure after two agreeing samples, not after one", () => {
     const routes = settled(20, 100);
-    routes.networkChanged();
     routes.succeeded("other", 5, MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(routes.active?.key).toBe("active");
+    routes.succeeded("other", 5, MESH_ROUTE_SWITCH_DWELL_MS + 1);
     expect(routes.active?.key).toBe("other");
+  });
+
+  it("does not move on one slow handshake of the active route", () => {
+    const routes = settled(5, 40);
+    routes.succeeded("active", 500, MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(routes.active?.key).toBe("active");
+  });
+
+  it("does not move on one slow handshake just after a network change", () => {
+    const routes = settled(5, 40);
+    routes.networkChanged();
+    routes.succeeded("active", 500, 1_000);
+    routes.succeeded("other", 40, 1_000);
+    expect(routes.active?.key).toBe("active");
+  });
+
+  it("leaves an open route whose path degrades, though only checked for liveness in between", () => {
+    const routes = settled(5, 40);
+    let movedAtMs: number | undefined;
+    const spanMs = 60 * 60_000;
+    for (let nowMs = 10_000; nowMs <= spanMs && movedAtMs === undefined; nowMs += 10_000) {
+      round(routes, nowMs, routes.active?.key, (key) => (key === "active" ? 300 : 40));
+      if (routes.active?.key === "other") movedAtMs = nowMs;
+    }
+    expect(movedAtMs).toBeDefined();
+    // Two re-pricing handshakes confirm the new figure; the dwell may add at most its own length.
+    const bound = 3 * MESH_ROUTE_REPRICE_MS + MESH_ROUTE_SWITCH_DWELL_MS;
+    expect(movedAtMs ?? spanMs).toBeLessThanOrEqual(bound);
+  });
+
+  it("re-prices an open route by a handshake only every re-pricing interval", () => {
+    const routes = settled(5, 40);
+    const handshakes: Array<number> = [];
+    for (let nowMs = 10_000; nowMs <= 10 * MESH_ROUTE_REPRICE_MS; nowMs += 10_000) {
+      round(routes, nowMs, "active", (key) => {
+        if (key === "active") handshakes.push(nowMs);
+        return key === "active" ? 5 : 40;
+      });
+    }
+    const gaps = handshakes.slice(1).map((time, index) => time - (handshakes[index] ?? 0));
+    expect(handshakes.length).toBeGreaterThan(0);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(MESH_ROUTE_REPRICE_MS);
   });
 
   it("keeps a route working on a liveness check, without changing its round trip", () => {
@@ -137,13 +231,15 @@ describe("mesh route choice", () => {
 
   it("asks for a handshake again for a route whose figure predates a network change", () => {
     const routes = settled(20, 18);
-    expect(routes.isStale("active")).toBe(false);
+    expect(routes.needsHandshake("active", 1)).toBe(false);
     routes.networkChanged();
-    expect(routes.isStale("active")).toBe(true);
+    expect(routes.needsHandshake("active", 1)).toBe(true);
     routes.alive("active", 1);
-    expect(routes.isStale("active")).toBe(true);
+    expect(routes.needsHandshake("active", 1)).toBe(true);
     routes.succeeded("active", 20, 2);
-    expect(routes.isStale("active")).toBe(false);
+    expect(routes.needsHandshake("active", 2)).toBe(false);
+    // And again once its price is older than the re-pricing interval.
+    expect(routes.needsHandshake("active", 2 + MESH_ROUTE_REPRICE_MS)).toBe(true);
   });
 
   it("smooths the round trip, so one fast reading does not move the active route", () => {
@@ -186,6 +282,23 @@ describe("mesh route choice", () => {
     const routes = settled(100, 60);
     routes.succeeded("other", 60, MESH_ROUTE_SWITCH_DWELL_MS);
     expect(routes.active?.key).toBe("other");
+  });
+
+  it("holds the next switch for the dwell after a deliberate one", () => {
+    const routes = router();
+    routes.update([route("a"), route("b"), route("c")], 0);
+    routes.succeeded("a", 100, 0);
+    routes.succeeded("b", 60, 0);
+    routes.succeeded("c", 200, 0);
+    // Past the first dwell b, clearly cheaper, takes over...
+    routes.succeeded("b", 60, MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(routes.active?.key).toBe("b");
+    // ...and c, now clearly cheaper than b, waits out a full dwell from that switch.
+    routes.succeeded("c", 10, MESH_ROUTE_SWITCH_DWELL_MS + 1);
+    routes.succeeded("c", 10, MESH_ROUTE_SWITCH_DWELL_MS + 2);
+    expect(routes.active?.key).toBe("b");
+    routes.succeeded("c", 10, 2 * MESH_ROUTE_SWITCH_DWELL_MS);
+    expect(routes.active?.key).toBe("c");
   });
 
   it("moves to a much cheaper route only once the last switch has settled", () => {

@@ -34,12 +34,20 @@ const MESH_ROUTE_SWITCH_RATIO = 0.7;
 /** ...and at least this much less, and not within this long of the last switch. */
 const MESH_ROUTE_SWITCH_MARGIN_MS = 10;
 export const MESH_ROUTE_SWITCH_DWELL_MS = 60_000;
-// Smoothing gain for the round trip, as TCP's (RFC 6298).
-const RTT_GAIN = 1 / 8;
+/** How often an open route, otherwise only checked for liveness, is priced by a handshake again. */
+export const MESH_ROUTE_REPRICE_MS = 4 * MESH_ROUTE_PROBE_INTERVAL_MS;
+/**
+ * Handshakes a route's price is the median of, so one slow or fast sample never moves it: a new
+ * figure takes two agreeing samples, in steady state and after a network change alike.
+ */
+const MESH_ROUTE_PRICE_SAMPLES = 3;
 
 interface RouteState<C extends MeshRouteCandidate> {
   readonly candidate: C;
-  rttMs: number | undefined;
+  /** The latest handshake round trips, oldest first, at most `MESH_ROUTE_PRICE_SAMPLES`. */
+  samples: ReadonlyArray<number>;
+  /** When a handshake last priced it. */
+  pricedAtMs: number | undefined;
   failures: number;
   busy: number;
   askedAtMs: number | undefined;
@@ -95,8 +103,11 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    * inside its open channel): it keeps the route working but leaves its round trip as it was.
    */
   alive(key: string, nowMs: number): void;
-  /** Whether `key`'s round trip predates the last network change, so needs a handshake again. */
-  isStale(key: string): boolean;
+  /**
+   * Whether `key`'s price needs a handshake now rather than a liveness check: it predates the last
+   * network change, or is older than the re-pricing interval.
+   */
+  needsHandshake(key: string, nowMs: number): boolean;
   /** A measurement over `key` did not complete. */
   failed(key: string, nowMs: number): void;
   /** `key` stopped carrying traffic, as a channel's missed keepalives show: it is down now. */
@@ -119,6 +130,8 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
   let routes = new Map<string, RouteState<C>>();
   let activeKey: string | undefined;
   let switchedAtMs = Number.NEGATIVE_INFINITY;
+  // Set by a network change and cleared by the next deliberate switch: until then no dwell holds.
+  let dwellLifted = false;
   const probes = makeBucket(MESH_ROUTE_PROBE_BURST, MESH_ROUTE_PROBE_REFILL_MS);
   const dials = makeBucket(MESH_ROUTE_DIAL_BURST, MESH_ROUTE_DIAL_REFILL_MS);
   const kindCost = (candidate: C): number => {
@@ -127,9 +140,17 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
   };
 
   const isDown = (route: RouteState<C>) => route.failures >= MESH_ROUTE_DOWN_AFTER_FAILURES;
-  const isUp = (route: RouteState<C>) => route.rttMs !== undefined && !isDown(route);
+  /** The median of the samples, the oldest standing in for any not yet taken. */
+  const price = (route: RouteState<C>) => {
+    const oldest = route.samples[0];
+    if (oldest === undefined) return undefined;
+    const padded = [...route.samples];
+    while (padded.length < MESH_ROUTE_PRICE_SAMPLES) padded.unshift(oldest);
+    return padded.sort((a, b) => a - b)[Math.floor(MESH_ROUTE_PRICE_SAMPLES / 2)];
+  };
+  const isUp = (route: RouteState<C>) => route.samples.length > 0 && !isDown(route);
   const cost = (route: RouteState<C>) =>
-    (route.rttMs ?? Number.POSITIVE_INFINITY) + kindCost(route.candidate);
+    (price(route) ?? Number.POSITIVE_INFINITY) + kindCost(route.candidate);
   const byCost = (a: RouteState<C>, b: RouteState<C>) => cost(a) - cost(b);
   const working = () => [...routes.values()].filter(isUp).sort(byCost);
 
@@ -139,18 +160,20 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     const active = activeKey === undefined ? undefined : routes.get(activeKey);
     const best = working()[0];
     if (active === undefined || !isUp(active)) {
-      // Failing over is never held back: the active route no longer carries anything.
+      // Failing over is never held back: the active route no longer carries anything. It arms
+      // the dwell like any change of route, unless a network change lifted it.
       activeKey = best?.candidate.key;
-      switchedAtMs = nowMs;
+      if (!dwellLifted) switchedAtMs = nowMs;
       return;
     }
     if (best === undefined || best === active) return;
     const clearlyCheaper =
       cost(best) <= cost(active) * MESH_ROUTE_SWITCH_RATIO &&
       cost(active) - cost(best) >= MESH_ROUTE_SWITCH_MARGIN_MS;
-    if (clearlyCheaper && nowMs - switchedAtMs >= MESH_ROUTE_SWITCH_DWELL_MS) {
+    if (clearlyCheaper && (dwellLifted || nowMs - switchedAtMs >= MESH_ROUTE_SWITCH_DWELL_MS)) {
       activeKey = best.candidate.key;
       switchedAtMs = nowMs;
+      dwellLifted = false;
     }
   };
 
@@ -166,7 +189,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     const active = activeKey === undefined ? undefined : routes.get(activeKey);
     const standby = standbyRoute();
     const rest = working().filter((route) => route !== active && route !== standby);
-    const untried = all.filter((route) => route.rttMs === undefined && !isDown(route));
+    const untried = all.filter((route) => route.samples.length === 0 && !isDown(route));
     const down = all.filter(isDown);
     return [active, standby, ...rest, ...untried, ...down].filter(
       (route): route is RouteState<C> => route !== undefined,
@@ -196,7 +219,8 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
           known === undefined
             ? {
                 candidate,
-                rttMs: undefined,
+                samples: [],
+                pricedAtMs: undefined,
                 failures: 0,
                 busy: 0,
                 askedAtMs: undefined,
@@ -263,11 +287,8 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     succeeded(key, rttMs, nowMs) {
       const route = routes.get(key);
       if (route === undefined) return;
-      // A figure from before a network change describes another path, so it is replaced.
-      route.rttMs =
-        route.rttMs === undefined || route.stale
-          ? rttMs
-          : route.rttMs + RTT_GAIN * (rttMs - route.rttMs);
+      route.samples = [...route.samples, rttMs].slice(-MESH_ROUTE_PRICE_SAMPLES);
+      route.pricedAtMs = nowMs;
       route.failures = 0;
       route.busy = 0;
       route.stale = false;
@@ -280,8 +301,14 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       route.busy = 0;
       choose(nowMs);
     },
-    isStale(key) {
-      return routes.get(key)?.stale === true;
+    needsHandshake(key, nowMs) {
+      const route = routes.get(key);
+      if (route === undefined) return false;
+      return (
+        route.stale ||
+        route.pricedAtMs === undefined ||
+        nowMs - route.pricedAtMs >= MESH_ROUTE_REPRICE_MS
+      );
     },
     failed(key, nowMs) {
       const route = routes.get(key);
@@ -305,7 +332,6 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       // only a completed measurement resets the count.
       if (route.busy > MESH_ROUTE_BUSY_LIMIT) return fail(route, nowMs);
       route.failures = 0;
-      route.stale = false;
       choose(nowMs);
     },
     networkChanged() {
@@ -313,7 +339,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
         route.stale = true;
         route.pending = true;
       }
-      switchedAtMs = Number.NEGATIVE_INFINITY;
+      dwellLifted = true;
     },
     isWorking(key) {
       const route = routes.get(key);
