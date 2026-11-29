@@ -12,9 +12,11 @@ import {
   NOISE_MAX_MESSAGE_BYTES,
   NOISE_MAX_PLAINTEXT_BYTES,
 } from "./noise.ts";
+import { nobleMeshPrimitives } from "./crypto.ts";
 import {
   createNkInitiatorCore,
   createNkResponderCore,
+  isSmallOrderX25519Key,
   noiseKeyPairFromPrivateKey,
 } from "./noiseCore.ts";
 
@@ -356,5 +358,43 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
     const expected = chacha20poly1305(key, nonce, ad).encrypt(plaintext);
     const state = new CipherState(key, 3n * 2n ** 32n + 0x0201n);
     expect(Hex.encode(state.encryptWithAd(ad, plaintext))).toBe(Hex.encode(expected));
+  });
+});
+
+describe("small-order X25519 keys", () => {
+  const p = 2n ** 255n - 19n;
+  const encode = (u: bigint) =>
+    Uint8Array.from({ length: 32 }, (_, index) => Number((u >> BigInt(8 * index)) & 0xffn));
+  const orderEightA = 325606250916557431795983626356110631294008115727848805560023387167927233504n;
+  const orderEightB =
+    39382357235489614581723060781553021112529911719440698176882885853963445705823n;
+  const smallOrder = [0n, 1n, p - 1n, orderEightA, orderEightB];
+
+  it("are found in every encoding RFC 7748 decodes to them, exactly where noble refuses the agreement", () => {
+    const encodings = smallOrder.flatMap((u) =>
+      [u, u + p].filter((w) => w < 2n ** 255n).flatMap((w) => [w, w | (1n << 255n)]),
+    );
+    const privateKey = generateNoiseKeyPair().privateKey;
+    const nobleRefuses = (publicKey: Uint8Array) =>
+      Result.isFailure(
+        Result.try(() => nobleMeshPrimitives.x25519SharedSecret(privateKey, publicKey)),
+      );
+    expect(
+      encodings.map((w) => ({
+        found: isSmallOrderX25519Key(encode(w)),
+        refused: nobleRefuses(encode(w)),
+      })),
+    ).toEqual(encodings.map(() => ({ found: true, refused: true })));
+  });
+
+  it("are not found among real public keys or the coordinates next to the small-order ones", () => {
+    const neighbours = smallOrder
+      .flatMap((u) => [u + 2n, u === 0n ? 3n : u - 2n])
+      .filter((u) => u < p);
+    const keys = [
+      ...Array.from({ length: 64 }, () => generateNoiseKeyPair().publicKey),
+      ...neighbours.map(encode),
+    ];
+    expect(keys.filter(isSmallOrderX25519Key)).toEqual([]);
   });
 });
