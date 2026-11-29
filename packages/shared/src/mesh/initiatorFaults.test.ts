@@ -184,6 +184,43 @@ describe("a hook that throws", () => {
   });
 });
 
+describe("a fault on this side while reading the reply or the certificate", () => {
+  it("is internal, not identity_refused, when a primitive throws while reading the reply", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    const base = seededRandom().crypto;
+    // The first HKDF is the first message's; the reply's is the second.
+    let calls = 0;
+    const crypto: MeshCrypto = {
+      ...base,
+      hkdfSha256: (...args) => {
+        calls += 1;
+        if (calls > 1) throw new Error("native module failed");
+        return base.hkdfSha256(...args);
+      },
+    };
+    const failure = await failureOf(
+      openInitiator(a.transport, pinned.identity.publicKey, { crypto }).opening,
+    );
+    expect({ failure, resets: a.resets }).toEqual({ failure: "internal", resets: ["local"] });
+  });
+
+  it("is internal, writing nothing, when the clock reading is not whole seconds", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    const failure = await failureOf(
+      openInitiator(a.transport, pinned.identity.publicKey, { nowSeconds: NOW + 0.5 }).opening,
+    );
+    expect({ failure, written: a.written.length, resets: a.resets }).toEqual({
+      failure: "internal",
+      written: 0,
+      resets: ["local"],
+    });
+  });
+});
+
 describe("a fault after the channel is handed over", () => {
   it("surfaces as the caller's error, not lost", async () => {
     using microtasks = collectingMicrotaskErrors();
