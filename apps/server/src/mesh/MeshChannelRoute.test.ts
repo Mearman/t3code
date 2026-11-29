@@ -1359,6 +1359,38 @@ both("a wall clock stepped backwards never stops a source's admissions past one 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+both(
+  "the admission rate reads monotonic time, so a wall clock stepped back and returned grants nothing",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // A real clock under an NTP correction: wall time steps back and returns while monotonic time runs on.
+        const base = yield* Clock.Clock;
+        let wallOffset = 0;
+        const stepped: Clock.Clock = {
+          ...base,
+          currentTimeMillisUnsafe: () => base.currentTimeMillisUnsafe() + wallOffset,
+        };
+        yield* TestClock.setTime(2 * Duration.toMillis(WALL_STEP_BACK));
+        yield* Effect.gen(function* () {
+          const b = yield* machine({
+            limits: { anonymous: { ...DEFAULTS.anonymous, admissionBurst: 1 } },
+          });
+          const first = yield* open(b);
+          expect(first.channel).toBeDefined();
+          first.socket.destroy();
+          yield* Effect.promise(() => first.closed);
+          expect((yield* open(b)).status).toContain(" 503 ");
+          wallOffset = -Duration.toMillis(WALL_STEP_BACK);
+          expect((yield* open(b)).status).toContain(" 503 ");
+          // No time has passed, so a rate read from the wall clock would count the return as an hour of refill.
+          wallOffset = 0;
+          expect((yield* open(b)).status).toContain(" 503 ");
+        }).pipe(Effect.provideService(Clock.Clock, stepped));
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect(
   "a WebSocket offering a ticket both ways redeems the subprotocol's and leaves the header's",
   () =>
