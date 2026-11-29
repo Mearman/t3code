@@ -580,3 +580,121 @@ describe("masking", () => {
     expect(callsFor(64 * 1024)).toBe(callsFor(1024));
   });
 });
+
+describe("the size of what a message is delivered in", () => {
+  it("delivers each one-byte message in a buffer of its own size, many to a read", () => {
+    const reader = createWebSocketFrameReader({ role: "client" });
+    const count = 4096;
+    const read = new Uint8Array(3 * count);
+    for (let index = 0; index < count; index += 1) read.set([0x82, 1, index & 0xff], 3 * index);
+    const events = reader.push(read);
+    expect(events).toHaveLength(count);
+    for (const event of events) {
+      if (event.type !== "binary") throw new Error("not binary");
+      expect(event.data.buffer.byteLength).toBe(1);
+    }
+  });
+
+  it("delivers a single frame read in pieces in a buffer of exactly its size", () => {
+    const reader = createWebSocketFrameReader({ role: "client" });
+    const size = 1024 * 1024 + 1;
+    const frame = encodeWebSocketFrame({
+      fin: true,
+      opcode: "binary",
+      payload: new Uint8Array(size).fill(3),
+    });
+    const events: Array<WebSocketEvent> = [];
+    for (let at = 0; at < frame.length; at += 16 * 1024)
+      events.push(...reader.push(frame.slice(at, at + 16 * 1024)));
+    const [message] = events;
+    if (message?.type !== "binary") throw new Error("no message");
+    expect(message.data.length).toBe(size);
+    expect(message.data.buffer.byteLength).toBe(size);
+  });
+
+  it.each([1000, 4096, 65_537])(
+    "accepts a message of exactly a bound of %i bytes in two fragments, its buffer within the bound",
+    (bound) => {
+      const reader = createWebSocketFrameReader({ role: "client", maxMessageBytes: bound });
+      const half = Math.floor(bound / 2);
+      reader.push(
+        encodeWebSocketFrame({
+          fin: false,
+          opcode: "binary",
+          payload: new Uint8Array(half).fill(7),
+        }),
+      );
+      const [message] = reader.push(
+        encodeWebSocketFrame({
+          fin: true,
+          opcode: "continuation",
+          payload: new Uint8Array(bound - half).fill(7),
+        }),
+      );
+      if (message?.type !== "binary") throw new Error("no message");
+      expect(message.data.length).toBe(bound);
+      expect(message.data.buffer.byteLength).toBeLessThanOrEqual(bound);
+    },
+  );
+
+  it.each([1000, 65_537])(
+    "refuses a message one byte over a bound of %i from the last frame's header alone",
+    (bound) => {
+      const reader = createWebSocketFrameReader({ role: "client", maxMessageBytes: bound });
+      const half = Math.floor(bound / 2);
+      reader.push(
+        encodeWebSocketFrame({ fin: false, opcode: "binary", payload: new Uint8Array(half) }),
+      );
+      const last = encodeWebSocketFrame({
+        fin: true,
+        opcode: "continuation",
+        payload: new Uint8Array(bound - half + 1),
+      });
+      expect(failureOf(() => reader.push(last.subarray(0, 4)))).toEqual({
+        reason: "message_too_big",
+        closeCode: 1009,
+      });
+    },
+  );
+});
+
+describe("unmasking as a server", () => {
+  it("unmasks a fragmented message with a ping between its parts at every two-cut split", () => {
+    const mask = (seed: number) => Uint8Array.of(seed, seed + 1, seed + 2, seed + 3);
+    const text = "the quick brown fox jumps over";
+    const whole = joined(
+      encodeWebSocketFrame({
+        fin: false,
+        opcode: "text",
+        payload: encoder.encode(text.slice(0, 7)),
+        mask: mask(9),
+      }),
+      encodeWebSocketFrame({
+        fin: true,
+        opcode: "ping",
+        payload: encoder.encode("hello"),
+        mask: mask(40),
+      }),
+      encodeWebSocketFrame({
+        fin: true,
+        opcode: "continuation",
+        payload: encoder.encode(text.slice(7)),
+        mask: mask(77),
+      }),
+    );
+    for (let first = 0; first <= whole.length; first += 1) {
+      for (let second = first; second <= whole.length; second += 1) {
+        const reader = createWebSocketFrameReader({ role: "server" });
+        const events = [
+          whole.slice(0, first),
+          whole.slice(first, second),
+          whole.slice(second),
+        ].flatMap((chunk) => [...reader.push(chunk)]);
+        expect(events).toEqual([
+          { type: "ping", data: encoder.encode("hello") },
+          { type: "text", data: text },
+        ]);
+      }
+    }
+  });
+});
