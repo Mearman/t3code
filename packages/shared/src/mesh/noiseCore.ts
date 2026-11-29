@@ -1,8 +1,7 @@
 import { x25519 } from "@noble/curves/ed25519";
-import { expand, extract } from "@noble/hashes/hkdf";
-import { sha256 } from "@noble/hashes/sha2";
 
 import { CipherState } from "./cipherState.ts";
+import { type MeshPrimitives, nobleMeshPrimitives } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
 
 /**
@@ -36,9 +35,9 @@ export function noiseKeyPairFromPrivateKey(privateKey: Uint8Array): NoiseKeyPair
   return localKeyPair(privateKey);
 }
 
-function localKeyPair(privateKey: Uint8Array): NoiseKeyPair {
+function localKeyPair(privateKey: Uint8Array, primitives = nobleMeshPrimitives): NoiseKeyPair {
   if (privateKey.length !== KEY_BYTES) throw invalidInput("An X25519 private key is 32 bytes.");
-  return { publicKey: x25519.getPublicKey(privateKey), privateKey };
+  return { publicKey: primitives.x25519PublicKey(privateKey), privateKey };
 }
 
 function checkLocalPublicKey(publicKey: Uint8Array) {
@@ -46,9 +45,13 @@ function checkLocalPublicKey(publicKey: Uint8Array) {
 }
 
 // Only reached with a key the peer sent, so a failure is the peer's.
-function dh(privateKey: Uint8Array, remotePublicKey: Uint8Array): Uint8Array {
+function dh(
+  privateKey: Uint8Array,
+  remotePublicKey: Uint8Array,
+  primitives = nobleMeshPrimitives,
+): Uint8Array {
   try {
-    return x25519.getSharedSecret(privateKey, remotePublicKey);
+    return primitives.x25519SharedSecret(privateKey, remotePublicKey);
   } catch {
     // noble rejects a small-order public key, whose shared secret would be all zeros.
     throw new MeshProtocolError({
@@ -69,17 +72,20 @@ function concat(...parts: ReadonlyArray<Uint8Array>): Uint8Array {
 }
 
 // The Noise HKDF is RFC 5869 extract-then-expand with an empty info.
-function hkdf2(chainingKey: Uint8Array, inputKeyMaterial: Uint8Array) {
-  const output = expand(sha256, extract(sha256, inputKeyMaterial, chainingKey), EMPTY, 64);
+function hkdf2(chainingKey: Uint8Array, inputKeyMaterial: Uint8Array, primitives: MeshPrimitives) {
+  const output = primitives.hkdfSha256(inputKeyMaterial, chainingKey, 64);
   return [output.slice(0, 32), output.slice(32)] as const;
 }
 
 class SymmetricState {
-  readonly cipher = new CipherState(undefined);
+  readonly cipher: CipherState;
+  readonly #primitives: MeshPrimitives;
   #chainingKey: Uint8Array;
   #hash: Uint8Array;
 
-  constructor(prologue: Uint8Array) {
+  constructor(prologue: Uint8Array, primitives = nobleMeshPrimitives) {
+    this.#primitives = primitives;
+    this.cipher = new CipherState(undefined, 0n, primitives);
     this.#hash = new TextEncoder().encode(NOISE_PROTOCOL_NAME);
     this.#chainingKey = this.#hash;
     this.mixHash(prologue);
@@ -90,11 +96,11 @@ class SymmetricState {
   }
 
   mixHash(data: Uint8Array) {
-    this.#hash = sha256(concat(this.#hash, data));
+    this.#hash = this.#primitives.sha256(concat(this.#hash, data));
   }
 
   mixKey(inputKeyMaterial: Uint8Array) {
-    const [chainingKey, key] = hkdf2(this.#chainingKey, inputKeyMaterial);
+    const [chainingKey, key] = hkdf2(this.#chainingKey, inputKeyMaterial, this.#primitives);
     this.#chainingKey = chainingKey;
     this.cipher.initializeKey(key);
   }
@@ -112,8 +118,11 @@ class SymmetricState {
   }
 
   split() {
-    const [initiatorKey, responderKey] = hkdf2(this.#chainingKey, EMPTY);
-    return [new CipherState(initiatorKey), new CipherState(responderKey)] as const;
+    const [initiatorKey, responderKey] = hkdf2(this.#chainingKey, EMPTY, this.#primitives);
+    return [
+      new CipherState(initiatorKey, 0n, this.#primitives),
+      new CipherState(responderKey, 0n, this.#primitives),
+    ] as const;
   }
 }
 
@@ -197,22 +206,27 @@ interface CoreOptions {
 }
 
 /**
- * NK with every input explicit, so published vectors can drive it. Production code uses `noise.ts`, which fixes the prologue, draws a fresh ephemeral key and sends no first payload. Writing steps refuse misuse without effect; a reading step that throws spoils the handshake.
+ * NK with every input explicit, so published vectors can drive it. Production code uses `noise.ts`, which fixes the prologue, takes a fresh ephemeral key and sends no first payload. Writing steps refuse misuse without effect; a reading step that throws spoils the handshake.
  */
 export function createNkInitiatorCore(
-  options: CoreOptions & { readonly responderStaticPublicKey: Uint8Array },
+  options: CoreOptions & {
+    readonly responderStaticPublicKey: Uint8Array;
+    /** Every primitive the handshake and its transport use; noble when not given. */
+    readonly primitives?: MeshPrimitives;
+  },
 ) {
+  const { primitives = nobleMeshPrimitives } = options;
   const responderStatic = options.responderStaticPublicKey;
   checkLocalPublicKey(responderStatic);
-  const e = localKeyPair(options.ephemeralPrivateKey);
+  const e = localKeyPair(options.ephemeralPrivateKey, primitives);
   // Derived up front so an unusable pinned key is refused here, before any state changes.
   let es: Uint8Array;
   try {
-    es = x25519.getSharedSecret(e.privateKey, responderStatic);
+    es = primitives.x25519SharedSecret(e.privateKey, responderStatic);
   } catch {
     throw invalidInput("The pinned X25519 public key is not usable.");
   }
-  const state = new SymmetricState(options.prologue);
+  const state = new SymmetricState(options.prologue, primitives);
   state.mixHash(responderStatic);
   let step: "first" | "second" | "done" = "first";
   return {
@@ -232,7 +246,7 @@ export function createNkInitiatorCore(
       checkMessageSize(message, KEY_BYTES + TAG_BYTES);
       const remoteEphemeral = message.slice(0, KEY_BYTES);
       state.mixHash(remoteEphemeral);
-      state.mixKey(dh(e.privateKey, remoteEphemeral));
+      state.mixKey(dh(e.privateKey, remoteEphemeral, primitives));
       const payload = state.decryptAndHash(message.slice(KEY_BYTES));
       const [initiatorCipher, responderCipher] = state.split();
       return {

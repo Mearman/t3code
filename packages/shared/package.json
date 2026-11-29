@@ -715,6 +715,10 @@
       "types": "./src/mesh/channel.ts",
       "import": "./src/mesh/channel.ts"
     },
+    "./mesh/crypto": {
+      "types": "./src/mesh/crypto.ts",
+      "import": "./src/mesh/crypto.ts"
+    },
     "./mesh/keepalive": {
       "types": "./src/mesh/keepalive.ts",
       "import": "./src/mesh/keepalive.ts"
