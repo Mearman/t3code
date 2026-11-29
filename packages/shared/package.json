@@ -739,6 +739,10 @@
       "types": "./src/mesh/origin.ts",
       "import": "./src/mesh/origin.ts"
     },
+    "./mesh/streamKinds": {
+      "types": "./src/mesh/streamKinds.ts",
+      "import": "./src/mesh/streamKinds.ts"
+    },
     "./mesh/discovery": {
       "types": "./src/mesh/discovery.ts",
       "import": "./src/mesh/discovery.ts"

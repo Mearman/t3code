@@ -18,6 +18,8 @@ import {
 // certificate JSON, the two NK handshake messages, then transport messages of one frame.
 
 const RECORD_HEADER_BYTES = 2;
+/** One whole record on the wire: its length header and the largest Noise message. */
+export const MESH_MAX_RECORD_BYTES = RECORD_HEADER_BYTES + NOISE_MAX_MESSAGE_BYTES;
 /** A certificate is a few hundred bytes; anything longer is refused unread. */
 export const MESH_CERTIFICATE_MAX_BYTES = 1024;
 /** The first NK message is an ephemeral key and an empty payload's tag. */
@@ -101,8 +103,13 @@ export function createMeshRecordReader() {
  * A reply without the four bytes is refused; unknown bits are ignored.
  */
 export const MESH_FEATURE_KEEPALIVE = 1;
+/** The responder hands `ws` streams to its listener (`meshListenerStreamKinds` in `streamKinds.ts`). */
+export const MESH_FEATURE_WS_STREAMS = 2;
 /** Every feature this build can use: add each new feature's bit here. */
-export const MESH_SUPPORTED_FEATURES = [MESH_FEATURE_KEEPALIVE].reduce((all, bit) => all | bit, 0);
+export const MESH_SUPPORTED_FEATURES = [MESH_FEATURE_KEEPALIVE, MESH_FEATURE_WS_STREAMS].reduce(
+  (all, bit) => all | bit,
+  0,
+);
 const FEATURE_BYTES = 4;
 
 function encodeFeatures(features: number): Uint8Array {

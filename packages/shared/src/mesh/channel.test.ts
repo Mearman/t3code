@@ -181,7 +181,8 @@ const PAYLOAD = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1);
 
 describe("features", () => {
   it("are what the responder offered, of the bits this build knows", () => {
-    expect(channelPair(MESH_SUPPORTED_FEATURES).handshake.features).toBe(MESH_FEATURE_KEEPALIVE);
+    expect(channelPair(MESH_FEATURE_KEEPALIVE).handshake.features).toBe(MESH_FEATURE_KEEPALIVE);
+    expect(channelPair(MESH_SUPPORTED_FEATURES).handshake.features).toBe(MESH_SUPPORTED_FEATURES);
     expect(channelPair(0).handshake.features).toBe(0);
     // Bits this build does not know are never taken as offered.
     expect(channelPair(0xffff_ffff).handshake.features).toBe(MESH_SUPPORTED_FEATURES);
