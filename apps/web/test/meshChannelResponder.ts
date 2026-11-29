@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - A Node responder the browser tests dial.
 import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
-import type * as NodeNet from "node:net";
+import * as NodeNet from "node:net";
 
 import { EnvironmentId, MESH_CHANNEL_PROTOCOL, MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
 import {
@@ -27,54 +27,96 @@ export interface MeshResponderAddress {
   readonly nowSeconds: number;
 }
 
+export interface MeshResponderOptions {
+  /** Sends a text message in place of the certificate, which the initiator must refuse. */
+  readonly textFirst?: boolean;
+}
+
+/** A frame the tests' page never sends, written by a raw client to check the responder refuses it. */
+export type MeshResponderProbe =
+  | "no-subprotocol"
+  | "unmasked"
+  | "text-message"
+  | "reserved-bits"
+  | "unknown-opcode"
+  | "fragmented-control"
+  | "long-control"
+  | "orphan-continuation"
+  | "interleaved-message"
+  | "oversized-message";
+
 const environmentId = EnvironmentId.make("environment-mesh-browser");
 const CERTIFICATE_LIFETIME_SECONDS = 600;
+// One whole record: its two-byte length and the largest Noise message.
+const MAX_MESSAGE_BYTES = 2 + 65_535;
 
-let running: { readonly close: () => Promise<void> } | undefined;
+let running:
+  | { readonly close: () => Promise<void>; readonly port: number; readonly closeCodes: number[] }
+  | undefined;
 
 // RFC 6455, section 1.3.
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const OPCODE = { continuation: 0, text: 1, binary: 2, close: 8, ping: 9, pong: 10 } as const;
+const CLOSE = { protocol: 1002, unsupported: 1003, tooBig: 1009 } as const;
+
+const acceptKey = (key: string) =>
+  NodeCrypto.createHash("sha1")
+    .update(key + WEBSOCKET_GUID)
+    .digest("base64");
+
+const frameHeader = (first: number, length: number, masked: boolean) => {
+  const mask = masked ? 0x80 : 0;
+  if (length < 126) return Buffer.from([first, mask | length]);
+  if (length < 65_536) return Buffer.from([first, mask | 126, length >> 8, length & 0xff]);
+  const header = Buffer.alloc(10);
+  header[0] = first;
+  header[1] = mask | 127;
+  header.writeBigUInt64BE(BigInt(length), 2);
+  return header;
+};
 
 /**
- * The server half of RFC 6455 that the browser's WebSocket needs, and nothing more: no extensions,
- * unmasked server frames, masked client frames. A fixture, so the repository gains no dependency
- * for one test; a failure here garbles bytes and fails the test rather than passing it.
+ * The server half of RFC 6455 for one subprotocol and no extensions, strict where a lax reader could only let the test pass: reserved bits, unknown opcodes, unmasked or fragmented or long control frames, a continuation with no message, a new message mid-fragmentation and a message over one record each close with 1002 or 1009, and a text message with 1003.
  */
 function acceptWebSocket(
   request: NodeHttp.IncomingMessage,
   socket: NodeNet.Socket,
   head: Buffer,
-  onMessage: (data: Uint8Array) => void,
+  handlers: {
+    readonly message: (data: Uint8Array) => void;
+    readonly closed: (code: number) => void;
+  },
 ) {
   const key = request.headers["sec-websocket-key"];
-  const offered = (request.headers["sec-websocket-protocol"] ?? "").split(",").map((p) => p.trim());
+  const offered = (request.headers["sec-websocket-protocol"] ?? "")
+    .split(",")
+    .map((protocol) => protocol.trim());
   if (typeof key !== "string" || !offered.includes(MESH_CHANNEL_PROTOCOL)) {
     socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
     return undefined;
   }
-  const accept = NodeCrypto.createHash("sha1")
-    .update(key + WEBSOCKET_GUID)
-    .digest("base64");
   socket.write(
     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-      `Sec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: ${MESH_CHANNEL_PROTOCOL}\r\n\r\n`,
+      `Sec-WebSocket-Accept: ${acceptKey(key)}\r\nSec-WebSocket-Protocol: ${MESH_CHANNEL_PROTOCOL}\r\n\r\n`,
   );
+  let ended = false;
   const frame = (opcode: number, payload: Uint8Array) => {
-    const length = payload.length;
-    const header =
-      length < 126
-        ? Buffer.from([0x80 | opcode, length])
-        : length < 65_536
-          ? Buffer.from([0x80 | opcode, 126, length >> 8, length & 0xff])
-          : Buffer.concat([Buffer.from([0x80 | opcode, 127]), bigEndian64(length)]);
-    socket.write(Buffer.concat([header, payload]));
+    if (!ended)
+      socket.write(Buffer.concat([frameHeader(0x80 | opcode, payload.length, false), payload]));
+  };
+  const close = (code: number) => {
+    const body = Buffer.alloc(2);
+    body.writeUInt16BE(code);
+    frame(OPCODE.close, body);
+    ended = true;
+    socket.end();
   };
   let pending = Buffer.alloc(0);
-  let message: Array<Buffer> = [];
+  let message: Array<Buffer> | undefined;
+  let messageBytes = 0;
   const read = (chunk: Buffer) => {
     pending = Buffer.concat([pending, chunk]);
-    while (pending.length >= 2) {
+    while (!ended && pending.length >= 2) {
       const first = pending[0] ?? 0;
       const second = pending[1] ?? 0;
       let offset = 2;
@@ -88,7 +130,16 @@ function acceptWebSocket(
         length = Number(pending.readBigUInt64BE(2));
         offset = 10;
       }
-      if ((second & 0x80) === 0) return socket.destroy();
+      const fin = (first & 0x80) !== 0;
+      const opcode = first & 0x0f;
+      const control = opcode >= OPCODE.close;
+      if ((first & 0x70) !== 0 || (second & 0x80) === 0) return close(CLOSE.protocol);
+      if (![0, 1, 2, 8, 9, 10].includes(opcode)) return close(CLOSE.protocol);
+      if (control && (!fin || length > 125)) return close(CLOSE.protocol);
+      if (opcode === OPCODE.text) return close(CLOSE.unsupported);
+      if (opcode === OPCODE.continuation && message === undefined) return close(CLOSE.protocol);
+      if (opcode === OPCODE.binary && message !== undefined) return close(CLOSE.protocol);
+      if (!control && messageBytes + length > MAX_MESSAGE_BYTES) return close(CLOSE.tooBig);
       if (pending.length < offset + 4 + length) return;
       const mask = pending.subarray(offset, offset + 4);
       const payload = Buffer.from(pending.subarray(offset + 4, offset + 4 + length));
@@ -96,44 +147,55 @@ function acceptWebSocket(
         payload[index] = (payload[index] ?? 0) ^ (mask[index % 4] ?? 0);
       }
       pending = pending.subarray(offset + 4 + length);
-      const opcode = first & 0x0f;
-      if (opcode === OPCODE.binary || opcode === OPCODE.continuation) {
-        message.push(payload);
-        if ((first & 0x80) !== 0) {
-          onMessage(new Uint8Array(Buffer.concat(message)));
-          message = [];
-        }
-      } else if (opcode === OPCODE.ping) {
+      if (opcode === OPCODE.ping) {
         frame(OPCODE.pong, payload);
       } else if (opcode === OPCODE.close) {
-        frame(OPCODE.close, new Uint8Array(0));
+        handlers.closed(payload.length >= 2 ? payload.readUInt16BE(0) : 1005);
+        frame(OPCODE.close, payload.subarray(0, 2));
+        ended = true;
         return socket.end();
-      } else if (opcode === OPCODE.text) {
-        // A text message is a violation of the mesh mapping: 1003 is "unsupported data".
-        frame(OPCODE.close, Uint8Array.of(0x03, 0xeb));
-        return socket.end();
+      } else if (opcode !== OPCODE.pong) {
+        message = [...(message ?? []), payload];
+        messageBytes += payload.length;
+        if (fin) {
+          const whole = new Uint8Array(Buffer.concat(message));
+          message = undefined;
+          messageBytes = 0;
+          handlers.message(whole);
+        }
       }
     }
   };
   socket.on("data", read);
   socket.on("error", () => socket.destroy());
   if (head.length > 0) read(head);
+  // Writes in one turn go out together, cut one byte in and then at most one record's size per message: so a record's length header spans two messages, and a message holds several records whenever the channel writes several at once.
+  let queued: Array<Uint8Array> = [];
+  const flush = () => {
+    const bytes = Buffer.concat(queued);
+    queued = [];
+    const first = bytes.length > 1 ? 1 : 0;
+    if (first > 0) frame(OPCODE.binary, bytes.subarray(0, first));
+    for (let at = first; at < bytes.length; at += MAX_MESSAGE_BYTES) {
+      frame(OPCODE.binary, bytes.subarray(at, at + MAX_MESSAGE_BYTES));
+    }
+  };
   return {
-    send: (data: Uint8Array) => frame(OPCODE.binary, data),
-    close: () => socket.destroy(),
+    send(data: Uint8Array) {
+      if (queued.length === 0) queueMicrotask(flush);
+      queued.push(data);
+    },
+    sendText: (text: string) => frame(OPCODE.text, Buffer.from(text)),
+    close: () => close(1008),
   };
 }
 
-function bigEndian64(value: number) {
-  const bytes = Buffer.alloc(8);
-  bytes.writeBigUInt64BE(BigInt(value));
-  return bytes;
-}
-
 /**
- * Serves the mesh channel's records inside a standard WebSocket (subprotocol `t3-mesh`) with the shared responder code, and echoes each `http` stream's bytes back reversed, then ends it. Splits the certificate record across two messages, so a reader that treats one message as one record fails.
+ * Serves the mesh channel's records inside a standard WebSocket (subprotocol `t3-mesh`) with the shared responder code, and echoes each `http` stream's bytes back reversed, then ends it.
  */
-export async function startMeshResponder(): Promise<MeshResponderAddress> {
+export async function startMeshResponder(
+  options: MeshResponderOptions = {},
+): Promise<MeshResponderAddress> {
   await stopMeshResponder();
   const identity = generateMeshIdentityKeyPair();
   const staticKey = generateNoiseKeyPair();
@@ -146,6 +208,7 @@ export async function startMeshResponder(): Promise<MeshResponderAddress> {
       notAfter: nowSeconds + CERTIFICATE_LIFETIME_SECONDS,
     }),
   );
+  const closeCodes: number[] = [];
   const server = NodeHttp.createServer((_request, response) => {
     response.writeHead(404).end();
   });
@@ -158,54 +221,61 @@ export async function startMeshResponder(): Promise<MeshResponderAddress> {
     socket.on("close", () => open.delete(socket));
     const split = createMeshRecordReader();
     let channel: MeshChannel | undefined;
-    const peer = acceptWebSocket(request, socket, head, (data) => {
-      for (const record of split.push(data)) {
-        if (channel !== undefined) {
-          channel.receive(record);
-          continue;
+    const peer = acceptWebSocket(request, socket, head, {
+      closed: (code) => closeCodes.push(code),
+      message: (data) => {
+        for (const record of split.push(data)) {
+          if (channel !== undefined) {
+            channel.receive(record);
+            continue;
+          }
+          let accepted: ReturnType<typeof acceptMeshInitiator>;
+          try {
+            accepted = acceptMeshInitiator({
+              staticPrivateKey: staticKey.privateKey,
+              first: record,
+            });
+          } catch {
+            // As the real responder does: a first message it cannot answer ends the connection.
+            return peer?.close();
+          }
+          peer?.send(accepted.reply);
+          const live: MeshChannel = createMeshChannel({
+            transport: accepted.transport,
+            role: "responder",
+            write: (bytes) => peer?.send(bytes),
+            accept: (streamId, kind) => {
+              if (kind !== "http") return undefined;
+              const received: Array<Uint8Array> = [];
+              return {
+                data: (bytes) => {
+                  received.push(bytes);
+                  live.consume(streamId, bytes.length);
+                },
+                end: () => {
+                  live.send(streamId, Buffer.concat(received).reverse());
+                  live.end(streamId);
+                },
+                reset: () => {},
+                credit: () => {},
+              };
+            },
+            onClose: () => peer?.close(),
+          });
+          channel = live;
         }
-        let accepted: ReturnType<typeof acceptMeshInitiator>;
-        try {
-          accepted = acceptMeshInitiator({ staticPrivateKey: staticKey.privateKey, first: record });
-        } catch {
-          // As the real responder does: a first message it cannot answer ends the connection.
-          return peer?.close();
-        }
-        peer?.send(accepted.reply);
-        const live: MeshChannel = createMeshChannel({
-          transport: accepted.transport,
-          role: "responder",
-          write: (bytes) => peer?.send(bytes),
-          accept: (streamId, kind) => {
-            if (kind !== "http") return undefined;
-            const received: Array<Uint8Array> = [];
-            return {
-              data: (bytes) => {
-                received.push(bytes);
-                live.consume(streamId, bytes.length);
-              },
-              end: () => {
-                live.send(streamId, Buffer.concat(received).reverse());
-                live.end(streamId);
-              },
-              reset: () => {},
-              credit: () => {},
-            };
-          },
-          onClose: () => peer?.close(),
-        });
-        channel = live;
-      }
+      },
     });
     if (peer === undefined) return;
-    const half = Math.floor(certificate.length / 2);
-    peer.send(certificate.subarray(0, half));
-    peer.send(certificate.subarray(half));
+    if (options.textFirst === true) peer.sendText("hello");
+    else peer.send(certificate);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("Expected a TCP address.");
   running = {
+    port: address.port,
+    closeCodes,
     close: () =>
       new Promise<void>((resolve) => {
         for (const socket of open) socket.destroy();
@@ -218,6 +288,90 @@ export async function startMeshResponder(): Promise<MeshResponderAddress> {
     environmentId,
     nowSeconds,
   };
+}
+
+/** Close codes the running responder received from its clients, in order. */
+export function meshResponderCloseCodes(): ReadonlyArray<number> {
+  return [...(running?.closeCodes ?? [])];
+}
+
+const probeFrames: Record<Exclude<MeshResponderProbe, "no-subprotocol">, () => Buffer> = {
+  unmasked: () => Buffer.concat([frameHeader(0x82, 1, false), Buffer.of(0)]),
+  "text-message": () => masked(0x81, Buffer.from("hello")),
+  "reserved-bits": () => masked(0xc2, Buffer.of(0)),
+  "unknown-opcode": () => masked(0x83, Buffer.of(0)),
+  "fragmented-control": () => masked(0x09, Buffer.of(0)),
+  "long-control": () => masked(0x89, Buffer.alloc(126)),
+  "orphan-continuation": () => masked(0x80, Buffer.of(0)),
+  "interleaved-message": () =>
+    Buffer.concat([masked(0x02, Buffer.of(0)), masked(0x82, Buffer.of(0))]),
+  "oversized-message": () => masked(0x82, Buffer.alloc(MAX_MESSAGE_BYTES + 1)),
+};
+
+function masked(first: number, payload: Buffer) {
+  const mask = NodeCrypto.randomBytes(4);
+  const body = Buffer.from(payload);
+  for (let index = 0; index < body.length; index += 1) {
+    body[index] = (body[index] ?? 0) ^ (mask[index % 4] ?? 0);
+  }
+  return Buffer.concat([frameHeader(first, body.length, true), mask, body]);
+}
+
+/**
+ * Upgrades a raw TCP connection to the running responder, writes one frame a browser never sends, and resolves with the close code the responder answers with, or 0 if it closes without one.
+ */
+export function probeMeshResponder(probe: MeshResponderProbe): Promise<number> {
+  const port = running?.port;
+  if (port === undefined) return Promise.reject(new Error("No responder is running."));
+  return new Promise((resolve, reject) => {
+    const socket = NodeNet.connect(port, "127.0.0.1");
+    const key = NodeCrypto.randomBytes(16).toString("base64");
+    let received = Buffer.alloc(0);
+    let upgraded = false;
+    socket.on("error", reject);
+    socket.on("close", () => resolve(0));
+    socket.on("data", (chunk) => {
+      received = Buffer.concat([received, chunk]);
+      if (!upgraded) {
+        const end = received.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        const status = Number(received.subarray(0, end).toString().split(" ")[1]);
+        if (probe === "no-subprotocol") {
+          socket.destroy();
+          return resolve(status);
+        }
+        if (!received.subarray(0, end).toString().includes(acceptKey(key))) {
+          return reject(new Error("The responder did not upgrade."));
+        }
+        upgraded = true;
+        received = received.subarray(end + 4);
+        socket.write(probeFrames[probe]());
+      }
+      // Skip the binary certificate frames to the close frame.
+      while (received.length >= 2) {
+        const length = (received[1] ?? 0) & 0x7f;
+        const offset = length === 126 ? 4 : length === 127 ? 10 : 2;
+        const size =
+          length === 126
+            ? received.readUInt16BE(2)
+            : length === 127
+              ? Number(received.readBigUInt64BE(2))
+              : length;
+        if (received.length < offset + size) return;
+        if (((received[0] ?? 0) & 0x0f) === OPCODE.close) {
+          socket.destroy();
+          return resolve(size >= 2 ? received.readUInt16BE(offset) : 0);
+        }
+        received = received.subarray(offset + size);
+      }
+    });
+    socket.write(
+      `GET ${MESH_CHANNEL_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\n` +
+        `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n` +
+        (probe === "no-subprotocol" ? "" : `Sec-WebSocket-Protocol: ${MESH_CHANNEL_PROTOCOL}\r\n`) +
+        "\r\n",
+    );
+  });
 }
 
 export async function stopMeshResponder(): Promise<void> {

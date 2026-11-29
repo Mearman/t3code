@@ -8,41 +8,82 @@ import {
 import { MESH_KEEPALIVE_PAYLOAD_BYTES, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { commands } from "vite-plus/test/browser";
 
-import type { MeshResponderAddress } from "../../test/meshChannelResponder";
+import type {
+  MeshResponderAddress,
+  MeshResponderOptions,
+  MeshResponderProbe,
+} from "../../test/meshChannelResponder";
 
 declare module "vite-plus/test/browser" {
   interface BrowserCommands {
     /** Defined in vite.config.ts. A Node responder speaking the mesh channel inside a WebSocket. */
-    startMeshResponder: () => Promise<MeshResponderAddress>;
+    startMeshResponder: (options?: MeshResponderOptions) => Promise<MeshResponderAddress>;
     stopMeshResponder: () => Promise<void>;
+    meshResponderCloseCodes: () => Promise<ReadonlyArray<number>>;
+    probeMeshResponder: (probe: MeshResponderProbe) => Promise<number>;
   }
 }
 
-// The browser opens a channel with the shared initiator code through the WebSocket API, so the handshake and framing are the same bytes a Node responder reads from the upgrade transport.
+// A page may close only with 1000 or 3000 to 4999, so the initiator's codes are 4000 plus the standard code for the same reason.
+const CLOSE_TEXT_MESSAGE = 4003;
+const CLOSE_CHANNEL_VIOLATION = 4008;
+const CLOSE_MESSAGE_TOO_BIG = 4009;
+// One whole record: its two-byte length and the largest Noise message.
+const MAX_MESSAGE_BYTES = 2 + 65_535;
+
+/**
+ * Opens a channel with the shared initiator code through the WebSocket API. Writes in one turn go out together, cut one byte in and then at most one record per message, so the responder reads a header split across messages and several records in one message. `failure` rejects with the close code and reason whenever the connection ends, so a broken channel fails at once with its cause rather than as a timeout.
+ */
 const openChannel = (address: MeshResponderAddress) => {
-  const { promise, resolve, reject } = Promise.withResolvers<{
-    readonly channel: MeshChannel;
-    readonly protocol: string;
-    readonly pong: () => Promise<Uint8Array>;
-  }>();
+  const opened = Promise.withResolvers<MeshChannel>();
+  const failure = Promise.withResolvers<never>();
+  // Both settle once and are awaited only through `race`; an unobserved rejection is not a failure.
+  opened.promise.catch(() => {});
+  failure.promise.catch(() => {});
+  const fail = (error: Error) => {
+    opened.reject(error);
+    failure.reject(error);
+  };
   const socket = new WebSocket(address.url, MESH_CHANNEL_PROTOCOL);
   socket.binaryType = "arraybuffer";
-  // The shared code types records as `Uint8Array<ArrayBufferLike>`, which `send` does not take;
-  // the copy goes once a slice types them as ArrayBuffer-backed (#94).
-  const send = (bytes: Uint8Array) => socket.send(new Uint8Array(bytes));
+  let queued: Array<Uint8Array> = [];
+  const flush = () => {
+    const bytes = new Uint8Array(queued.reduce((total, part) => total + part.length, 0));
+    let offset = 0;
+    for (const part of queued) {
+      bytes.set(part, offset);
+      offset += part.length;
+    }
+    queued = [];
+    const first = bytes.length > 1 ? 1 : 0;
+    if (first > 0) socket.send(bytes.slice(0, first));
+    for (let at = first; at < bytes.length; at += MAX_MESSAGE_BYTES) {
+      socket.send(bytes.slice(at, at + MAX_MESSAGE_BYTES));
+    }
+  };
+  const send = (bytes: Uint8Array) => {
+    if (queued.length === 0) queueMicrotask(flush);
+    queued.push(bytes);
+  };
   const split = createMeshRecordReader();
   let pongWaiter: ((data: Uint8Array) => void) | undefined;
   let finish: ((second: Uint8Array) => MeshChannel) | undefined;
   let channel: MeshChannel | undefined;
-  socket.addEventListener("error", () => reject(new Error("The WebSocket failed.")));
+  const refuse = (code: number, reason: string) => {
+    socket.close(code, reason);
+    fail(new Error(`The initiator closed the connection (${code}: ${reason}).`));
+  };
   socket.addEventListener("close", (event) =>
-    reject(new Error(`The WebSocket closed before the channel opened (${event.code}).`)),
+    fail(new Error(`The connection closed (${event.code}: ${event.reason || "no reason"}).`)),
   );
   socket.addEventListener("message", (event) => {
-    if (!(event.data instanceof ArrayBuffer)) return reject(new Error("A text message arrived."));
+    if (!(event.data instanceof ArrayBuffer)) return refuse(CLOSE_TEXT_MESSAGE, "text message");
+    if (event.data.byteLength > MAX_MESSAGE_BYTES) {
+      return refuse(CLOSE_MESSAGE_TOO_BIG, "message over one record");
+    }
     for (const record of split.push(new Uint8Array(event.data))) {
       if (channel !== undefined) {
         channel.receive(record);
@@ -55,32 +96,49 @@ const openChannel = (address: MeshResponderAddress) => {
           environmentId: EnvironmentId.make(address.environmentId),
           nowSeconds: address.nowSeconds,
         });
-        if (!started.ok)
-          return reject(new Error(`The certificate was refused (${started.reason}).`));
+        if (!started.ok) return refuse(CLOSE_CHANNEL_VIOLATION, `certificate ${started.reason}`);
         send(started.first);
-        finish = (second) => {
-          return createMeshChannel({
+        finish = (second) =>
+          createMeshChannel({
             transport: started.finish(second),
             role: "initiator",
             write: send,
             onPong: (data) => pongWaiter?.(data),
-            onClose: (violation) => reject(violation),
+            onClose: (violation) =>
+              refuse(CLOSE_CHANNEL_VIOLATION, `channel violation: ${String(violation)}`),
           });
-        };
         continue;
       }
-      channel = finish(record);
-      resolve({
-        channel,
-        protocol: socket.protocol,
-        pong: () =>
-          new Promise<Uint8Array>((answered) => {
-            pongWaiter = answered;
-          }),
-      });
+      try {
+        channel = finish(record);
+      } catch (error) {
+        return refuse(CLOSE_CHANNEL_VIOLATION, `handshake: ${String(error)}`);
+      }
+      opened.resolve(channel);
     }
   });
-  return { opened: promise, close: () => socket.close() };
+  const within = <A>(work: Promise<A>) => Promise.race([work, failure.promise]);
+  return {
+    opened: within(opened.promise),
+    within,
+    pong: () =>
+      within(
+        new Promise<Uint8Array>((answered) => {
+          pongWaiter = answered;
+        }),
+      ),
+    close: () => socket.close(),
+  };
+};
+
+const concat = (parts: ReadonlyArray<Uint8Array>) => {
+  const all = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    all.set(part, offset);
+    offset += part.length;
+  }
+  return all;
 };
 
 describe("the mesh channel inside a browser WebSocket", () => {
@@ -88,15 +146,14 @@ describe("the mesh channel inside a browser WebSocket", () => {
     const address = await commands.startMeshResponder();
     const dialled = openChannel(address);
     try {
-      const { channel, protocol, pong } = await dialled.opened;
-      expect(protocol).toBe(MESH_CHANNEL_PROTOCOL);
+      const channel = await dialled.opened;
 
       const ping = new Uint8Array(MESH_KEEPALIVE_PAYLOAD_BYTES).fill(9);
-      const answered = pong();
+      const answered = dialled.pong();
       channel.ping(ping);
       expect([...(await answered)]).toEqual([...ping]);
 
-      // Several DATA frames, so several records and several WebSocket messages, within one window.
+      // Several DATA frames, so several records written in one turn, within one window.
       const payload = Uint8Array.from(
         { length: MESH_STREAM_WINDOW_BYTES - 1024 },
         (_, index) => (index * 31) % 251,
@@ -108,26 +165,53 @@ describe("the mesh channel inside a browser WebSocket", () => {
           received.push(bytes);
           channel.consume(streamId, bytes.length);
         },
-        end: () => {
-          const all = new Uint8Array(received.reduce((total, part) => total + part.length, 0));
-          let offset = 0;
-          for (const part of received) {
-            all.set(part, offset);
-            offset += part.length;
-          }
-          echoed.resolve(all);
-        },
+        end: () => echoed.resolve(concat(received)),
         reset: (code) => echoed.reject(new Error(`The stream was reset (${code}).`)),
         credit: () => {},
       });
       channel.send(streamId, payload);
       channel.end(streamId);
-      const answer = await echoed.promise;
+      const answer = await dialled.within(echoed.promise);
       expect(answer.length).toBe(payload.length);
       expect(answer).toEqual(payload.slice().reverse());
       expect(received.length).toBeGreaterThan(1);
     } finally {
       dialled.close();
+      await commands.stopMeshResponder();
+    }
+  });
+
+  it("refuses a text message with its own close code", async () => {
+    const address = await commands.startMeshResponder({ textFirst: true });
+    const dialled = openChannel(address);
+    try {
+      await expect(dialled.opened).rejects.toThrow(`(${CLOSE_TEXT_MESSAGE}: text message)`);
+      // The close frame reaches the responder after the page's close event, with no event to await.
+      await vi.waitFor(async () =>
+        expect(await commands.meshResponderCloseCodes()).toEqual([CLOSE_TEXT_MESSAGE]),
+      );
+    } finally {
+      await commands.stopMeshResponder();
+    }
+  });
+
+  // The fixture must be strict where laxness could only make the tests above pass.
+  it.each([
+    ["no-subprotocol", 400],
+    ["unmasked", 1002],
+    ["text-message", 1003],
+    ["reserved-bits", 1002],
+    ["unknown-opcode", 1002],
+    ["fragmented-control", 1002],
+    ["long-control", 1002],
+    ["orphan-continuation", 1002],
+    ["interleaved-message", 1002],
+    ["oversized-message", 1009],
+  ] as const)("the fixture answers a %s probe with %i", async (probe, code) => {
+    await commands.startMeshResponder();
+    try {
+      expect(await commands.probeMeshResponder(probe)).toBe(code);
+    } finally {
       await commands.stopMeshResponder();
     }
   });
