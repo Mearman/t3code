@@ -445,7 +445,11 @@ const makeMeshChannels = (options: {
   const tickets = new Map<string, string>();
 
   /** A channel that takes no new streams: requests go to a fresh one, its own streams finish. */
+  // Channels whose machine drained them: a measurement they refuse says nothing about the route.
+  const drained = new WeakSet<MeshChannel>();
+
   const onDrain = (machine: Machine, channel: MeshChannel) => {
+    drained.add(channel);
     if (machine.current?.channel !== channel) return;
     const key = machine.current.key;
     machine.current = undefined;
@@ -531,7 +535,7 @@ const makeMeshChannels = (options: {
       await response.arrayBuffer();
       machine.router.succeeded(current.key, performance.now() - startedAt, options.nowMillis());
     } catch {
-      machine.router.failed(current.key, options.nowMillis());
+      if (!drained.has(current.channel)) machine.router.failed(current.key, options.nowMillis());
     }
   };
 
