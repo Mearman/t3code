@@ -8,7 +8,7 @@ const ZERO_MAC = "00:00:00:00:00:00";
 
 const interfaces = os.networkInterfaces();
 
-console.log(`platform=${process.platform} arch=${process.arch} node=${process.version}`);
+console.log(`platform=${os.platform()} arch=${os.arch()} node=${process.version}`);
 console.log("\nos.networkInterfaces():");
 for (const [name, entries = []] of Object.entries(interfaces)) {
   for (const entry of entries) {
