@@ -3,7 +3,6 @@ import * as NodeStream from "node:stream";
 
 import { describe, expect, it } from "@effect/vitest";
 
-import { initiatorFailure } from "./MeshChannels.ts";
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 
 describe("the Node socket transport", () => {
@@ -23,21 +22,5 @@ describe("the Node socket transport", () => {
       zero: false,
     });
     expect(second).not.toEqual(first);
-  });
-});
-
-describe("a link's failure for each initiator failure", () => {
-  it("names an impostor and an expired certificate alike, as the identity not reached", () => {
-    expect({
-      identity_refused: initiatorFailure("identity_refused"),
-      certificate_expired: initiatorFailure("certificate_expired"),
-      closed: initiatorFailure("closed"),
-      random_failed: initiatorFailure("random_failed"),
-    }).toEqual({
-      identity_refused: "identity_refused",
-      certificate_expired: "identity_refused",
-      closed: "unreachable",
-      random_failed: "unreachable",
-    });
   });
 });

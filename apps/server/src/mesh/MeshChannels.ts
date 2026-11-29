@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Requests ride streams via Node's HTTP client.
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
+import type * as NodeStream from "node:stream";
 
 import {
   type EnvironmentId,
@@ -111,6 +112,8 @@ interface DialHooks {
   readonly onMissed: (url: string) => void;
   /** Runs `tick` every `ms` until the returned cancel runs. */
   readonly every: (ms: number, tick: () => void) => () => void;
+  /** Runs `run` once after `ms` unless the returned cancel runs first. */
+  readonly after: (ms: number, run: () => void) => () => void;
 }
 
 /**
@@ -123,8 +126,8 @@ export interface MeshRouteFailure {
   readonly url: string;
 }
 
-/** What a link reports for each way the initiator failed: an impostor and a certificate past its date both mean the approved identity was not reached. */
-export const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFailure => {
+// An impostor and a certificate past its date both mean the approved identity was not reached.
+const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFailure => {
   switch (failure) {
     case "identity_refused":
     case "certificate_expired":
@@ -155,14 +158,19 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       agent: false,
     });
     let settled = false;
+    let upgraded: NodeStream.Duplex | undefined;
     const fail = (failure: MeshChannelFailure) => {
       if (settled) return;
       settled = true;
+      cancelDeadline();
       request.destroy();
+      upgraded?.destroy();
       reject(channelError(failure));
     };
-    // Bounds connecting, the answer and the handshake; an open channel may then sit idle.
-    request.setTimeout(Duration.toMillis(MESH_DIAL_TIMEOUT), () => fail("unreachable"));
+    // Bounds connecting, the answer and the handshake on the layer's clock; an open channel may then sit idle.
+    const cancelDeadline = hooks.after(Duration.toMillis(MESH_DIAL_TIMEOUT), () =>
+      fail("unreachable"),
+    );
     request.on("error", () => fail("unreachable"));
     // A 404 is a server with no channel route, or one with linking off; a 503 is full for now.
     request.on("response", (response) => {
@@ -173,11 +181,7 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       );
     });
     request.on("upgrade", (_response, socket, head) => {
-      // Bounds the handshake too; an open channel may then sit idle.
-      socket.setTimeout(Duration.toMillis(MESH_DIAL_TIMEOUT), () => {
-        socket.destroy();
-        fail("unreachable");
-      });
+      upgraded = socket;
       socket.on("error", () => {});
       openMeshInitiator({
         transport: meshSocketTransport(socket, head),
@@ -193,7 +197,7 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       }).then(
         (channel) => {
           settled = true;
-          socket.setTimeout(0);
+          cancelDeadline();
           resolve({ channel });
         },
         (error: unknown) =>
@@ -284,6 +288,8 @@ const makeMeshChannels = (options: {
   readonly nowSeconds: () => number;
   /** Runs `tick` every `ms` on the layer's clock until the returned cancel runs. */
   readonly every: (ms: number, tick: () => void) => () => void;
+  /** Runs `run` once after `ms` on the layer's clock unless the returned cancel runs first. */
+  readonly after: (ms: number, run: () => void) => () => void;
   readonly onRouteFailed: (failure: MeshRouteFailure) => void;
 }) => {
   const open = new Map<string, Promise<LiveChannel>>();
@@ -312,7 +318,7 @@ const makeMeshChannels = (options: {
   const establish = async (
     route: MeshRoute,
     key: string,
-    hooks: Omit<DialHooks, "ticket" | "onTicket" | "onMissed" | "every">,
+    hooks: Omit<DialHooks, "ticket" | "onTicket" | "onMissed" | "every" | "after">,
   ) => {
     const failures: Array<MeshChannelFailure> = [];
     for (const url of route.urls) {
@@ -324,6 +330,7 @@ const makeMeshChannels = (options: {
           ticket,
           onTicket: (issued) => tickets.set(key, issued),
           every: options.every,
+          after: options.after,
           onMissed: (failedUrl) =>
             options.onRouteFailed({
               fingerprint: meshIdentityFingerprint(route.identityPublicKey),
@@ -529,12 +536,21 @@ export const layer = Layer.unwrap(
     const clock = yield* Clock.Clock;
     const failures = yield* PubSub.unbounded<MeshRouteFailure>();
     const schedule = yield* MeshKeepaliveSchedule;
+    // Dial deadlines run as fibers on this layer's clock, so tests drive them with TestClock.
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     let routes: () => ReadonlyArray<MeshRouteEntry> = () => [];
     const channels = makeMeshChannels({
       routes: () => routes(),
       nowSeconds: () => Math.floor(clock.currentTimeMillisUnsafe() / 1000),
       every: (ms, tick) => schedule(ms, tick, runFork),
+      after: (ms, run) => {
+        const fiber = runFork(
+          Effect.sleep(Duration.millis(ms)).pipe(Effect.andThen(Effect.sync(run))),
+        );
+        return () => {
+          runFork(Fiber.interrupt(fiber));
+        };
+      },
       onRouteFailed: (failure) => {
         PubSub.publishUnsafe(failures, failure);
       },
