@@ -291,11 +291,13 @@ async function exchange(
   const finalHead = responseHead;
 
   if (finalHead.status === 101) {
-    const named = httpHeaderValues(finalHead.headers, "upgrade")
-      .flatMap((value) => value.split(","))
-      .map((token) => token.replace(/^[\t ]+|[\t ]+$/gu, "").toLowerCase());
-    // The 101 switches to the one protocol asked for (RFC 9110 section 7.8), named in any case.
-    if (upgrade === undefined || named.length !== 1 || named[0] !== upgrade.toLowerCase()) {
+    // The 101 switches to the one protocol asked for (RFC 9110 section 7.8), named in any case. The parser has trimmed the field's outer whitespace, and a list or a second field is never that one protocol, so the field is compared whole.
+    const named = httpHeaderValues(finalHead.headers, "upgrade");
+    if (
+      upgrade === undefined ||
+      named.length !== 1 ||
+      named[0]?.toLowerCase() !== upgrade.toLowerCase()
+    ) {
       throw fail(
         new MeshHttpError({ reason: "malformed", detail: "The 101 upgrades to another protocol." }),
       );
