@@ -111,7 +111,7 @@ class SymmetricState {
  * Both directions of an established channel. Nonces are internal and only advance, so no key and nonce pair is used twice. Any `decrypt` failure fails the channel and later calls throw `channel_failed`; an oversized `encrypt` is refused without harm.
  */
 export interface NoiseTransport {
-  /** `h` after the handshake: unique to this channel, signed by the initiator hello. */
+  /** `h` after the handshake: unique to this channel. */
   readonly handshakeHash: Uint8Array;
   encrypt(plaintext: Uint8Array): Uint8Array;
   decrypt(message: Uint8Array): Uint8Array;
