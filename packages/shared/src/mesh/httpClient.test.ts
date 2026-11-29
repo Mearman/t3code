@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import { type ByteStream, MeshByteStreamError } from "./byteStream.ts";
 import { createHttpRequestParser, type HttpRequestHead, MeshHttpError } from "./http1.ts";
 import { type MeshHttpResponse, sendMeshHttpRequest, upgradeMeshHttp } from "./httpClient.ts";
-import { meshChannelPair, readAll, settle } from "./meshStreams.testkit.ts";
+import { meshChannelPair, readAll } from "./meshStreams.testkit.ts";
 import { MESH_STREAM_WINDOW_BYTES } from "./mux.ts";
 import { meshOriginFor } from "./origin.ts";
 
@@ -284,6 +284,7 @@ describe("sending HTTP/1.1 requests over a byte stream", () => {
     ["a keep-alive header", { headers: [["keep-alive", "timeout=5"]] }],
     ["a te header", { headers: [["te", "trailers"]] }],
     ["a host header", { headers: [["host", "elsewhere"]] }],
+    ["a trailer header", { headers: [["trailer", "x-checksum"]] }],
     ["a URL that is not http", { url: "ftp://h/" }],
     ["a URL with credentials", { url: "http://user:pass@h/" }],
     ["a URL that does not parse", { url: "not a url" }],
@@ -294,7 +295,7 @@ describe("sending HTTP/1.1 requests over a byte stream", () => {
     expect(
       await reasonOf(sendMeshHttpRequest(stream, { method: "GET", url: ORIGIN, ...override })),
     ).toBe("invalid_input");
-    await settle();
+    await link.drain();
     // The stream is the caller's still: nothing went out on it.
     await stream.end();
     expect([...(await readAll(await link.accepted()))]).toEqual([]);
@@ -346,7 +347,7 @@ describe("what a request carries", () => {
     await requestIn;
     controller.abort();
     expect(await reasonOf(sending)).toBe("aborted");
-    await settle();
+    await link.drain();
     expect(resets).toEqual(["cancel"]);
   });
 
@@ -429,5 +430,155 @@ describe("upgrading over a byte stream", () => {
     expect(await reasonOf(upgradeMeshHttp(stream, { url: ORIGIN, protocol: "a b" }))).toBe(
       "invalid_input",
     );
+  });
+});
+
+/** An abort signal that counts the listeners on it, as the client's caller would hold. */
+function countingSignal() {
+  const listeners = new Set<() => void>();
+  return {
+    listeners,
+    signal: {
+      aborted: false,
+      addEventListener: (_type: "abort", listener: () => void) => listeners.add(listener),
+      removeEventListener: (_type: "abort", listener: () => void) => listeners.delete(listener),
+    },
+  };
+}
+
+describe("what the inspection found in the client", () => {
+  it("fails a request whose body source throws, and resets its stream", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const outcome = link.accepted().then(farOutcome);
+    const sending = sendMeshHttpRequest(stream, {
+      method: "POST",
+      url: ORIGIN,
+      body: (async function* () {
+        yield encoder.encode("part");
+        throw new Error("the body source failed");
+      })(),
+    });
+    expect(await reasonOf(sending)).toBe("body_failed");
+    expect(await outcome).toBe("reset_by_peer");
+  });
+
+  it("lets an early whole response be read while the upload is still unsent, and stops the upload", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const outcome = (async () => {
+      const far = await link.accepted();
+      // The server answers from the head alone and never reads the upload.
+      await far.read();
+      await far.write(encoder.encode("HTTP/1.1 413 Too Large\r\nContent-Length: 2\r\n\r\nno"));
+      return farOutcome(far);
+    })();
+    const response = await sendMeshHttpRequest(stream, {
+      method: "POST",
+      url: ORIGIN,
+      body: new Uint8Array(4 * MESH_STREAM_WINDOW_BYTES),
+    });
+    expect({ status: response.status, body: await bodyText(response) }).toEqual({
+      status: 413,
+      body: "no",
+    });
+    expect(await outcome).toBe("reset_by_peer");
+  });
+
+  it("refuses a 101 that names another protocol, and resets the stream", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const outcome = (async () => {
+      const far = await link.accepted();
+      await readRequest(far);
+      await far.write(
+        encoder.encode(
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: other\r\nConnection: Upgrade\r\n\r\n",
+        ),
+      );
+      return farOutcome(far);
+    })();
+    expect(await reasonOf(upgradeMeshHttp(stream, { url: ORIGIN, protocol: "echo" }))).toBe(
+      "malformed",
+    );
+    expect(await outcome).toBe("reset_by_peer");
+  });
+
+  it("resets the stream when bytes follow a whole response, instead of ending it", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    const outcome = (async () => {
+      const far = await link.accepted();
+      await readRequest(far);
+      await far.write(
+        encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxHTTP/1.1 200 OK\r\n"),
+      );
+      return farOutcome(far);
+    })();
+    const response = await sendMeshHttpRequest(stream, { method: "GET", url: ORIGIN });
+    expect(await bodyText(response)).toBe("x");
+    expect(await outcome).toBe("reset_by_peer");
+  });
+
+  it("takes its abort listener off the signal once the response is read, or cancelled", async () => {
+    for (const ending of ["read", "cancel"] as const) {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      const outcome = (async () => {
+        const far = await link.accepted();
+        await readRequest(far);
+        await far.write(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"));
+        if (ending === "read") {
+          await far.write(encoder.encode("hi"));
+          await far.end();
+        }
+        return farOutcome(far);
+      })();
+      const { listeners, signal } = countingSignal();
+      const response = await sendMeshHttpRequest(stream, { method: "GET", url: ORIGIN, signal });
+      expect(listeners.size).toBe(1);
+      if (ending === "read") expect(await bodyText(response)).toBe("hi");
+      else response.cancel();
+      expect(listeners.size).toBe(0);
+      expect(await outcome).toBe(ending === "read" ? "ended" : "reset_by_peer");
+    }
+  });
+
+  it("refuses a body bound that is not a whole number before sending anything", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    expect(
+      await reasonOf(
+        sendMeshHttpRequest(stream, { method: "GET", url: ORIGIN, maxBodyBytes: Number.NaN }),
+      ),
+    ).toBe("invalid_input");
+    await stream.end();
+    expect([...(await readAll(await link.accepted()))]).toEqual([]);
+  });
+
+  it("writes the body it was given as it is, after the head", async () => {
+    const written: Array<Uint8Array> = [];
+    const body = new Uint8Array(1024).fill(1);
+    let answer: () => void = () => {};
+    // The response comes once head and body are both written.
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    let reads = 0;
+    const stream: ByteStream = {
+      read: async () => {
+        reads += 1;
+        if (reads > 1) return undefined;
+        await answered;
+        return encoder.encode("HTTP/1.1 204 No Content\r\n\r\n");
+      },
+      write: (data) => {
+        written.push(data);
+        if (written.length === 2) answer();
+        return Promise.resolve();
+      },
+      end: () => Promise.resolve(),
+      reset: () => {},
+    };
+    await sendMeshHttpRequest(stream, { method: "PUT", url: ORIGIN, body });
+    expect(written[1]).toBe(body);
   });
 });

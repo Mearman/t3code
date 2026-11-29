@@ -6,6 +6,7 @@ import {
   createHttpResponseParser,
   encodeHttpChunk,
   HTTP_LAST_CHUNK,
+  httpHeaderValues,
   type HttpBodyFraming,
   type HttpHeaders,
   type HttpParseEvent,
@@ -26,19 +27,21 @@ export interface MeshHttpRequest {
   readonly url: string;
   /** End-to-end fields only: the client owns `host`, framing and the hop-by-hop fields. */
   readonly headers?: HttpHeaders;
-  /** Bytes go with a content-length; an iterable goes chunked, as it yields. */
+  /** Bytes go with a content-length; an iterable goes chunked, as it yields, and one that throws fails the request as `body_failed`. */
   readonly body?: Uint8Array | AsyncIterable<Uint8Array>;
   /** Aborting resets the stream and fails the request, or its body if the head has come. */
   readonly signal?: MeshAbortSignal;
-  /** Bounds the response body, in place of the parser's default bound. */
+  /** Bounds the response body, in place of the parser's default bound; a whole number of bytes. */
   readonly maxBodyBytes?: number;
 }
 
 export interface MeshHttpResponse extends HttpResponseHead {
   /**
-   * The body as it arrives, once. Taking chunks is what lets the server send more; leaving before the end resets the stream. Throws `MeshHttpError` when the body breaks its framing (the stream is reset), is cut short (`truncated`), is aborted or its stream fails.
+   * The body as it arrives, once. Taking chunks is what lets the server send more; leaving before the end resets the stream. Throws `MeshHttpError` when the body breaks its framing (the stream is reset), is cut short (`truncated`), is aborted or its stream fails. A caller reads it to its end or calls `cancel`: until then the stream and the abort listener stay held.
    */
   readonly body: AsyncIterable<Uint8Array>;
+  /** Gives up the rest of the body: resets the stream and lets go of the signal. Nothing once the response is whole. */
+  readonly cancel: () => void;
   /** The trailer fields of a chunked body, once the body has been read to its end. */
   readonly trailers: () => HttpHeaders;
 }
@@ -92,7 +95,7 @@ function checkHeaders(headers: HttpHeaders) {
 }
 
 /**
- * One request and its response over `stream`, which carries nothing else. Resolves at the response head; the body follows in `body`. A malformed response resets the stream; so does aborting.
+ * One request and its response over `stream`, which carries nothing else. Resolves at the response head; the body follows in `body`. A refusal of the caller's own request (`invalid_input`) comes before anything is sent and leaves the stream the caller's; a malformed response, an abort or a failing body source resets it. A whole response ends it, and stops an upload the server answered before reading.
  */
 export function sendMeshHttpRequest(
   stream: ByteStream,
@@ -102,7 +105,7 @@ export function sendMeshHttpRequest(
 }
 
 /**
- * Asks for `protocol` with a GET upgrade. A 101 hands back the raw stream, as the relay and the WebSocket client need; any other answer is an ordinary response.
+ * Asks for `protocol` with a GET upgrade. A 101 whose `Upgrade` names `protocol` hands back the raw stream, as the relay and the WebSocket client need; one naming another is `malformed` and resets the stream; any other answer is an ordinary response.
  */
 export function upgradeMeshHttp(
   stream: ByteStream,
@@ -116,8 +119,7 @@ export function upgradeMeshHttp(
 
 const aborted = () => new MeshHttpError({ reason: "aborted", detail: "The request was aborted." });
 
-// The response parser refuses a 101 unless an upgrade was asked for, so without one only an
-// ordinary response comes back.
+// The response parser refuses a 101 unless an upgrade was asked for, so without one only an ordinary response comes back.
 function exchange(
   stream: ByteStream,
   request: MeshHttpRequest,
@@ -222,31 +224,46 @@ async function exchange(
     }
   };
 
-  // A failed write needs nothing of its own: the stream failed, so the next read reports it,
-  // after whatever of the response had already arrived.
+  let sent = false;
+  // A failed write needs nothing of its own: the stream failed, so the next read reports it, after whatever of the response had already arrived. A body source that throws resets it.
   const sending = (async () => {
-    if (body === undefined || body instanceof Uint8Array) {
-      await stream.write(body === undefined ? head : concat(head, body));
-      return;
-    }
     await stream.write(head);
-    for await (const chunk of body) {
-      if (failure !== undefined) return;
-      if (chunk.length > 0) await stream.write(encodeHttpChunk(chunk));
+    if (body === undefined) return void (sent = true);
+    if (body instanceof Uint8Array) {
+      await stream.write(body);
+      return void (sent = true);
     }
+    const source = body[Symbol.asyncIterator]();
+    while (true) {
+      // A failure or a response elsewhere settles the exchange; the upload stops with it.
+      if (finished) break;
+      let step: IteratorResult<Uint8Array>;
+      try {
+        step = await source.next();
+      } catch (error) {
+        throw new MeshHttpError({ reason: "body_failed", detail: String(error) });
+      }
+      if (step.done === true) break;
+      if (step.value.length > 0) await stream.write(encodeHttpChunk(step.value));
+    }
+    // An upload given up on (a failure, or a response before it was sent) stops pulling the source.
+    if (finished) return void (await source.return?.());
     await stream.write(HTTP_LAST_CHUNK);
-  })().catch(() => {});
+    sent = true;
+  })().catch((error: unknown) => {
+    if (isMeshHttpError(error) && error.reason === "body_failed") fail(error);
+  });
 
-  /** After a whole response and request: end this side, and reset if the server sends more. */
+  /** After a whole response: end this side, and reset if the server sends more or the upload is unsent. */
   const release = () => {
     if (finished) return;
     settled();
+    // Bytes after the response, or a request the server answered before taking all of it: either way the stream is not one this client can end cleanly.
+    if (!sent || queue.some((event) => event.type === "rest")) return stream.reset();
     void (async () => {
       try {
         await stream.end();
-        if (queue.some((event) => event.type === "rest") || (await stream.read()) !== undefined) {
-          stream.reset();
-        }
+        if ((await stream.read()) !== undefined) stream.reset();
       } catch {
         // The stream is already gone, which is all an extra byte would have made it.
       }
@@ -261,6 +278,14 @@ async function exchange(
   const finalHead = responseHead;
 
   if (finalHead.status === 101) {
+    const named = httpHeaderValues(finalHead.headers, "upgrade")
+      .flatMap((value) => value.split(","))
+      .map((token) => token.replace(/^[\t ]+|[\t ]+$/gu, "").toLowerCase());
+    if (upgrade === undefined || !named.includes(upgrade.toLowerCase())) {
+      throw fail(
+        new MeshHttpError({ reason: "malformed", detail: "The 101 upgrades to another protocol." }),
+      );
+    }
     await sending;
     const rest: Array<Uint8Array> = [];
     for (const event of queue.splice(0)) if (event.type === "rest") rest.push(event.data);
@@ -278,17 +303,21 @@ async function exchange(
   const completed = (event: Extract<HttpParseEvent, { type: "complete" }>) => {
     complete = true;
     trailers = event.trailers;
-    return sending.then(release);
+    release();
   };
   // A response with no body (HEAD, 204, 304) is whole at its head, read or not.
   const first = queue[0];
   if (first?.type === "complete") {
     queue.shift();
-    void completed(first);
+    completed(first);
   }
   const response: MeshHttpResponse = {
     ...finalHead,
     trailers: () => trailers,
+    cancel: () => {
+      if (!complete)
+        fail(new MeshHttpError({ reason: "aborted", detail: "The body was cancelled." }));
+    },
     body: {
       async *[Symbol.asyncIterator]() {
         if (taken) throw invalidInput("The body is read once.");
@@ -301,7 +330,7 @@ async function exchange(
             if (event.type === "body") {
               if (event.data.length > 0) yield event.data;
             } else if (event.type === "complete") {
-              await completed(event);
+              completed(event);
               return;
             }
           }
