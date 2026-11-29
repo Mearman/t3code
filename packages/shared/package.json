@@ -742,6 +742,14 @@
     "./mesh/discovery": {
       "types": "./src/mesh/discovery.ts",
       "import": "./src/mesh/discovery.ts"
+    },
+    "./mesh/byteStream": {
+      "types": "./src/mesh/byteStream.ts",
+      "import": "./src/mesh/byteStream.ts"
+    },
+    "./mesh/http1": {
+      "types": "./src/mesh/http1.ts",
+      "import": "./src/mesh/http1.ts"
     }
   },
   "scripts": {
