@@ -156,6 +156,11 @@ describe("admitsMeshOrigin", () => {
       origin: "https://box-1234.t3-connect.example",
       at: arrival("box-1234.t3-connect.example", "127.0.0.1", "127.0.0.1"),
     },
+    {
+      name: "the proxy's own entry, the last one forwarded",
+      origin: "https://box.tail.ts.net",
+      at: arrival("127.0.0.1:3773", "127.0.0.1", "127.0.0.1", "attacker.example, box.tail.ts.net"),
+    },
   ])("admits $name", ({ origin, at }) => {
     expect(admitsMeshOrigin(origin, at, known)).toBe(true);
   });
@@ -163,6 +168,9 @@ describe("admitsMeshOrigin", () => {
   it.each<{ readonly name: string; readonly origin: string; readonly at: MeshHandshakeArrival }>([
     { name: "null", origin: "null", at: fromLan(LAN) },
     { name: "an empty host", origin: "http://", at: fromLan("") },
+    // A host of dots canonicalises to empty, which a loopback test would otherwise admit.
+    { name: "a host of one dot", origin: "http://.", at: fromLoopback(".") },
+    { name: "a host of dots on a port", origin: "http://..:3773", at: fromLoopback("..:3773") },
     { name: "a file page", origin: "file://", at: fromLan(LAN) },
     {
       name: "a file origin naming a loopback host",
@@ -343,6 +351,8 @@ describe("the server's origins", () => {
     Effect.gen(function* () {
       // The first reads run in the background; let them answer.
       yield* TestClock.adjust(Duration.millis(1));
+      const known = yield* Effect.flatMap(MeshChannelOrigins, (origins) => origins.known);
+      expect([...known.names].toSorted()).toEqual([...machineNames().names].toSorted());
       expect(yield* admits("http://box.tail.ts.net")).toBe(false);
       expect(yield* admits("http://localhost:3773")).toBe(true);
     }).pipe(
@@ -373,6 +383,8 @@ describe("the server's origins", () => {
         yield* TestClock.adjust(Duration.minutes(5));
         expect(yield* admits("https://old.t3-connect.example")).toBe(true);
         expect(yield* admits("http://localhost:3773")).toBe(true);
+        // Let the refresh just started reach its read, so it hangs before reads answer again.
+        yield* TestClock.adjust(Duration.millis(1));
         // A read that answers again replaces them.
         yield* Ref.set(hung, false);
         yield* TestClock.adjust(Duration.minutes(5));

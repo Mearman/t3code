@@ -519,9 +519,11 @@ describe("origins", () => {
         const b = yield* machine({ listenOnEveryAddress: true });
         // A page at localhost on another machine, whose browser reached this one by its address.
         for (const origin of [`http://localhost:${b.port}`, `http://127.0.0.1:${b.port}`]) {
+          // The client names loopback as its forwarded address; the rule reads the raw peer.
           const page = yield* pageAt(b, origin, {
             via: lanAddress(),
             host: new URL(origin).host,
+            headers: "X-Forwarded-For: 127.0.0.1\r\n",
           });
           expect(statusOf(page), origin).toBe(403);
         }
