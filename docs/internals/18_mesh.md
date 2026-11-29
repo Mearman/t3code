@@ -20,18 +20,31 @@ so a signature for one never verifies as another.
 
 - **LAN multicast, no external service.** Each server sends a signed presence statement to an IPv4
   Local Scope group (RFC 2365) and to an IPv6 link-local group (`ff02`) on its own UDP port, with
-  TTL and hop limit 1, on every real interface (no container bridge, no peer-to-peer radio link such
-  as `awdl`, and no tunnel's IPv6 addresses), at a fixed interval and at once when its interfaces
-  change. The two families have their own sockets, so a network with no IPv4 is discovered over IPv6
-  and the reverse. IPv6 is joined once per interface by scope (the interface name, or its index on
-  Windows, where the socket layer reads a name as scope zero) and sent from that interface's
-  link-local address, never one per address, since several senders on one link would each replace
-  the last announcement heard; IPv4 likewise has one sender per interface, from its first address. A
-  tunnel is any interface with no hardware address or a tunnel name (`utun`, `tun`, `tailscale`,
-  `wg` and the like), on every platform: it has no link, so IPv6 on it takes no sender, join or
-  source zone. Its IPv4 addresses are kept, as before: a tailnet is one more set of addresses, and
-  discovery announces on it only what it holds. On start it first sends a query, which others answer
-  (at most once per spacing) so it fills its list without waiting an interval.
+  TTL and hop limit 1, on every real interface, by the one definition direct endpoints share: no
+  container or VM network, peer-to-peer radio link such as `awdl`, isolated Linux bridge, bridge
+  port (the bridge carries the link's address) or Windows host-only adapter, and no tunnel's IPv6
+  addresses, at a fixed interval and at once when its interfaces change. The two families have their
+  own sockets, so a network with no IPv4 is discovered over IPv6 and the reverse. IPv6 is joined
+  once per interface by scope (the interface name, or its index on Windows, where the socket layer
+  reads a name as scope zero) and sent from that interface's link-local address, never one per
+  address, since several senders on one link would each replace the last announcement heard; IPv4
+  has one sender per subnet of an interface, from an address in it, because a peer reads an
+  announcement only from a source on its own subnet. A tunnel is any interface with no hardware
+  address or a tunnel name (`utun`, `tun`, `tailscale`, `wg` and the like), on every platform. Every
+  tunnel carries an IPv6 link-local address that names no network, so IPv6 on it takes no sender,
+  join or source zone. Its IPv4 addresses are kept: one is configured on purpose, and a tailnet is
+  one more set of addresses. VPNs that present a virtual Ethernet adapter with a hardware address
+  and a generic name (Windows TAP, AnyConnect, GlobalProtect) are not recognised, and ZeroTier is a
+  real multicast network. On start it first sends a query, which others answer (at most once per
+  spacing) so it fills its list without waiting an interval. Group memberships are tracked in a
+  ledger, because a leave by an address that no longer resolves can take another interface's
+  membership (the kernel reads the zone as scope zero for IPv6 on Linux, and matches the group on a
+  null interface for IPv4 on macOS). After any leave every membership still wanted is rejoined, a
+  join the interface already holds counts as joined, and a missing one is retried at the next poll.
+  On Windows the join, send and leave by interface index follow libuv's parsing of the zone
+  (`src/win/util.c` copies a hardware address only when its length is 6, so Wintun and Teredo read
+  as all zeros, which is why the no-address rule is also applied there); they have not been run on a
+  Windows host.
 - **Why not mDNS.** DNS-SD on 5353 shares a port with the system responder (mDNSResponder, avahi),
   whose coexistence with a userland responder is unproven, and not every host runs avahi. A group
   and port of our own need no dependency and no daemon. Browsers cannot listen at all; they learn
