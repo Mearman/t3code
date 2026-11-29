@@ -403,6 +403,7 @@ class FakeHost {
   readonly joined = new Set<string>();
   readonly senderFailures = new Map<string, Array<string>>();
   readonly joinFailures = new Map<string, Array<string>>();
+  readonly sendResults = new Map<string, Array<string | undefined>>();
   readonly closed = new Set<FakeSocket>();
   /** Addresses that no longer resolve to an interface, as after it is unplugged. */
   readonly unresolvable = new Set<string>();
@@ -425,6 +426,10 @@ class FakeHost {
   /** The next joins at `address` fail with each of `codes`, in turn. */
   failJoin(address: string, ...codes: ReadonlyArray<string>) {
     this.joinFailures.set(address, [...codes]);
+  }
+  /** The next sends from `address` fail with each of `codes` in turn; undefined sends. */
+  failSend(address: string, ...codes: ReadonlyArray<string | undefined>) {
+    this.sendResults.set(address, [...codes]);
   }
   /**
    * The interface behind `address` goes away: the kernel drops its membership, and the address
@@ -486,6 +491,8 @@ class FakeHost {
 class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
   readonly options: NodeDgram.SocketOptions;
   private readonly host: FakeHost;
+  /** The address a sender is bound to, without its zone. */
+  private bound = "";
   constructor(options: NodeDgram.SocketOptions, host: FakeHost) {
     super();
     this.options = options;
@@ -506,6 +513,7 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
     } else {
       try {
         const bare = this.host.checkScope(target.address);
+        this.bound = bare;
         code = this.host.senderFailures.get(bare)?.shift();
       } catch (error) {
         code = errorCodeOf(error);
@@ -554,7 +562,8 @@ class FakeSocket extends NodeEvents.EventEmitter implements DatagramSocket {
     callback: (error: Error | null) => void,
   ) {
     this.host.log.push(`${this.role} send ${address} ${port}`);
-    callback(null);
+    const code = this.host.sendResults.get(this.bound)?.shift();
+    callback(code === undefined ? null : fakeSocketError(code));
   }
   /** A datagram arriving as the kernel reports it: the source carries its zone. */
   hear(text: string, source: string) {
@@ -1353,6 +1362,45 @@ describe("IPv6 discovery transport", () => {
           }),
       ).pipe(Effect.provide(Logger.layer([logger])));
       expect(warnings).toHaveLength(2);
+    }),
+  );
+
+  it.effect("warns once while an interface refuses sends, and again after one went through", () =>
+    Effect.gen(function* () {
+      const host = new FakeHost("darwin");
+      // What macOS answers a process that has no access to the local network.
+      const refused = "EHOSTUNREACH";
+      host.failSend("fe80::1", refused, refused, undefined, refused, refused);
+      let current: Interfaces = EN0_ENTRIES;
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make<unknown, void>(({ message, logLevel }) => {
+        if (logLevel === "Warn") warnings.push(message);
+      });
+      const warning = [
+        "Mesh discovery could not send on an interface",
+        { address: "fe80::1%en0", code: refused },
+      ];
+      yield* withSession(
+        fakeNetwork(host, () => current),
+        noHandlers,
+        (session) =>
+          Effect.gen(function* () {
+            const announce = session.broadcast(() => new Uint8Array([1]));
+            yield* announce;
+            yield* announce;
+            expect(warnings).toEqual([warning]);
+            yield* announce;
+            yield* announce;
+            expect(warnings).toEqual([warning, warning]);
+            // Gone and back is a new episode, though no send went through between.
+            current = {};
+            yield* TestClock.adjust("10 seconds");
+            current = EN0_ENTRIES;
+            yield* TestClock.adjust("10 seconds");
+            yield* announce;
+            expect(warnings).toEqual([warning, warning, warning]);
+          }),
+      ).pipe(Effect.provide(Logger.layer([logger])));
     }),
   );
 });
