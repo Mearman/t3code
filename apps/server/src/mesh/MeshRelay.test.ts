@@ -5,7 +5,11 @@ import { NodeHttpServer } from "@effect/platform-node";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { openMeshInitiator } from "@t3tools/shared/mesh/initiator";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
-import { MESH_RELAY_CALLER_HEADER, MESH_RELAY_HOPS_HEADER } from "@t3tools/contracts";
+import {
+  MESH_RELAY_CALLER_HEADER,
+  MESH_RELAY_HOPS_HEADER,
+  MESH_RELAY_TARGET_HEADER,
+} from "@t3tools/contracts";
 import { MESH_RELAY_DEFAULT_LIMITS } from "@t3tools/shared/mesh/relay";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
@@ -15,12 +19,14 @@ import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
+import * as MeshRelay from "./MeshRelay.ts";
 import {
   ask,
   countingTo,
@@ -407,7 +413,7 @@ const liveChannelThrough = (
     const stream = yield* ask(from, via, target);
     const nowSeconds = Math.floor((yield* Clock.currentTimeMillis) / 1000);
     const closed = yield* Deferred.make<void>();
-    yield* Effect.promise(() =>
+    const channel = yield* Effect.promise(() =>
       openMeshInitiator({
         transport: meshSocketTransport(stream.socket, stream.head),
         identityPublicKey: target.identity.publicKey,
@@ -421,7 +427,7 @@ const liveChannelThrough = (
         onClose: () => Deferred.doneUnsafe(closed, Effect.void),
       }),
     );
-    return closed;
+    return Object.assign(closed, { channel });
   });
 
 it.live("a relayed channel ends when relaying is turned off or the caller is unlinked", () =>
@@ -522,6 +528,8 @@ it.live("a relayed channel at its target is a trusted one: no drain, no ticket",
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
+const isRelayError = Schema.is(MeshRelay.MeshRelayError);
+
 it.live("a relayed channel ends when its target ends the relay's link session", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -614,6 +622,37 @@ it.live("a channel through a relay keeps alive as a direct one does", () =>
       const quiet = watched.nextWithin(2_000);
       for (const tick of a.relayedTicks) tick();
       expect(yield* quiet).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a relayed channel at its target is given no ticket when a credential shows on it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const c = yield* machine("c");
+      const b = yield* machine("b", { relayEnabled: true });
+      const a = yield* machine("a");
+      yield* trust(b, c);
+      yield* trust(a, b);
+      yield* trust(a, c, NO_ROUTE);
+      const atC = yield* a.links
+        .resolve(c.descriptor.environmentId)
+        .pipe(Effect.provide(a.context));
+      const notices: Array<string> = [];
+      const live = yield* liveChannelThrough(a, b, c, notices);
+      // A's own credential at C, shown inside the relayed channel: C reads it before refusing the
+      // nested relay, and on a channel C admitted itself that would earn a ticket, which goes out
+      // before the refusal does.
+      const refused = yield* Effect.tryPromise({
+        try: () =>
+          MeshRelay.upgradeInside(live.channel, new URL(atC.url).hostname, {
+            authorization: `Bearer ${atC.token}`,
+            [MESH_RELAY_TARGET_HEADER]: b.fingerprint.replaceAll("-", "").toLowerCase(),
+          }),
+        catch: (cause) => (isRelayError(cause) ? cause.refusal : "unreachable"),
+      }).pipe(Effect.flip);
+      expect(refused).toBe("nested");
+      expect(notices).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
