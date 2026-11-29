@@ -39,6 +39,12 @@ export const LinuxLibc = Context.Reference<"gnu" | "musl">(
   },
 );
 
+/** The machine's network interfaces, so code that picks a default can be given a fixed set. */
+export const NetworkInterfaces = Context.Reference<ReturnType<typeof NodeOS.networkInterfaces>>(
+  "@t3tools/shared/HostProcess/NetworkInterfaces",
+  { defaultValue: () => NodeOS.networkInterfaces() },
+);
+
 export const Hostname = Context.Reference<string>("@t3tools/shared/HostProcess/Hostname", {
   defaultValue: () => NodeOS.hostname(),
 });

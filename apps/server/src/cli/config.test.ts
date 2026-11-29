@@ -1037,6 +1037,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       const resolveHost = (input: {
         readonly connected: boolean;
         readonly env?: Record<string, string>;
+        readonly ipv6?: boolean;
       }) =>
         resolveServerConfig(minimalWebFlags(baseDir), Option.none()).pipe(
           Effect.map(({ host, privateNetworkOnly }) => ({ host, privateNetworkOnly })),
@@ -1046,6 +1047,31 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
               NetService.layer,
             ),
           ),
+          Effect.provideService(HostProcess.NetworkInterfaces, {
+            en0: [
+              {
+                address: "192.168.1.10",
+                netmask: "255.255.255.0",
+                family: "IPv4",
+                mac: "aa:bb:cc:dd:ee:ff",
+                internal: false,
+                cidr: "192.168.1.10/24",
+              },
+              ...(input.ipv6 === true
+                ? [
+                    {
+                      address: "fd00:1::10",
+                      netmask: "ffff:ffff:ffff:ffff::",
+                      family: "IPv6" as const,
+                      mac: "aa:bb:cc:dd:ee:ff",
+                      internal: false,
+                      cidr: "fd00:1::10/64",
+                      scopeid: 0,
+                    },
+                  ]
+                : []),
+            ],
+          }),
           Effect.provideService(HostProcess.Environment, {
             [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
               protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -1063,6 +1089,11 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       // A service installed before T3CODE_LAN existed.
       expect(yield* resolveHost({ connected: true })).toEqual({
         host: "0.0.0.0",
+        privateNetworkOnly: true,
+      });
+      // A host with IPv6 on a network also serves IPv6 peers.
+      expect(yield* resolveHost({ connected: true, ipv6: true })).toEqual({
+        host: "::",
         privateNetworkOnly: true,
       });
       // `service.env` reaches the server as its environment.

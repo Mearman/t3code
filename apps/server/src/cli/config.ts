@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import {
   OtlpHeadersFromString,
@@ -28,6 +29,7 @@ import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
+import { defaultPrivateNetworkHost } from "../startupAccess.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
 
 const modeFlag = Flag.Literals("mode", ServerConfig.RuntimeMode.literals).pipe(
@@ -434,8 +436,13 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
           Effect.map((launcher) => launcher.managed),
           Effect.orElseSucceed(() => false),
         ));
+  const networkInterfaces = yield* HostProcess.NetworkInterfaces;
   const host = Option.getOrElse(explicitHost, () =>
-    privateNetworkOnly ? "0.0.0.0" : mode === "desktop" ? "127.0.0.1" : undefined,
+    privateNetworkOnly
+      ? defaultPrivateNetworkHost(networkInterfaces)
+      : mode === "desktop"
+        ? "127.0.0.1"
+        : undefined,
   );
   const port = yield* Option.match(
     resolveOptionPrecedence(

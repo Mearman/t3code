@@ -18,8 +18,10 @@ import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  canonicalIpv6,
   formatHostForUrl,
   isTailnetHost,
+  isUniqueLocalIpv6,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
 
@@ -28,6 +30,7 @@ import * as ServerEnvironment from "./ServerEnvironment.ts";
 import {
   isLoopbackHost,
   isPrivateNetworkAddress,
+  isTunnelInterface,
   type LinuxBridges,
   realInterfaceGroups,
 } from "../startupAccess.ts";
@@ -52,18 +55,22 @@ const isAdvertisableAddress = (address: string): boolean =>
 /**
  * A unique-local IPv6 address (fc00::/7): private like an IPv4 LAN address. Global addresses are
  * never advertised, as public IPv4 ones are not, and a link-local one needs a zone no client has.
- * Node does not say whether an address is a temporary (privacy) one, so a held one is listed.
  */
 const isAdvertisableIpv6Address = (address: string): boolean =>
-  NodeNet.isIPv6(address) && (Number.parseInt(address.split(":")[0] ?? "", 16) & 0xfe00) === 0xfc00;
+  NodeNet.isIPv6(address) && isUniqueLocalIpv6(address);
 
-// macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
+/**
+ * Tailscale's interface: a tunnel that holds a tailnet address. Any host on a link can advertise
+ * Tailscale's IPv6 range in a router advertisement, so the range alone never makes a LAN
+ * interface one. macOS names it `utun`, so its IPv6 range is what tells it from other tunnels.
+ */
 const isTailscaleInterface = (
   name: string,
   entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
 ): boolean =>
-  /^tailscale/i.test(name) ||
-  entries.some((entry) => entry.family === "IPv6" && isTailnetHost(entry.address));
+  isTunnelInterface(name, entries) &&
+  (/^tailscale/i.test(name) ||
+    entries.some((entry) => entry.family === "IPv6" && isTailnetHost(entry.address)));
 
 export function resolveBoundEndpoints(input: {
   readonly platform: NodeJS.Platform;
@@ -73,6 +80,8 @@ export function resolveBoundEndpoints(input: {
   /** A cloud VM's private network is its provider's, which no client shares. */
   readonly onCloudVm?: boolean;
   readonly bridges?: LinuxBridges;
+  /** Canonical IPv6 addresses that are temporary or deprecated, which are never listed. */
+  readonly unstableIpv6?: ReadonlySet<string>;
 }): ReadonlyArray<ServerDirectEndpoint> {
   if (isLoopbackHost(input.host)) return [];
   const tailscaleAddresses = new Set(
@@ -83,15 +92,23 @@ export function resolveBoundEndpoints(input: {
   const eligible = realInterfaceGroups(input.interfaces, input.platform, input.bridges);
   const usable = (entry: NodeOS.NetworkInterfaceInfo) => !entry.internal;
   // A tunnel has no link: only its IPv4 address (a tailnet) is advertised, never its IPv6 ones.
+  const isUnstable = (address: string) => {
+    const canonical = canonicalIpv6(address);
+    return canonical !== null && input.unstableIpv6?.has(canonical) === true;
+  };
   const ipv6Held = eligible.flatMap(({ entries, tunnel }) =>
     tunnel
       ? []
       : entries.filter(
           (entry) =>
-            entry.family === "IPv6" && usable(entry) && isAdvertisableIpv6Address(entry.address),
+            entry.family === "IPv6" &&
+            usable(entry) &&
+            isAdvertisableIpv6Address(entry.address) &&
+            !isUnstable(entry.address),
         ),
   );
   const listensOnIpv6 = input.host === "::" || input.host === "[::]";
+  const explicit = input.host === undefined ? null : canonicalIpv6(input.host);
   const addresses = isWildcardHost(input.host)
     ? [
         ...eligible
@@ -103,12 +120,16 @@ export function resolveBoundEndpoints(input: {
         // An IPv4 wildcard socket takes no IPv6 connection, so only a `::` bind lists them.
         ...(listensOnIpv6 ? ipv6Held : []),
       ].map((entry) => entry.address)
-    : [input.host!].filter(
-        (address) =>
-          isAdvertisableAddress(address) ||
-          (NodeNet.isIPv6(address) && isTailnetHost(address)) ||
-          ipv6Held.some((entry) => entry.address === address),
-      );
+    : [
+        ...[input.host!].filter(
+          (address) =>
+            isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
+        ),
+        // Whatever the bind is spelt like, it is listed as the interface spells the address.
+        ...ipv6Held
+          .filter((entry) => canonicalIpv6(entry.address) === explicit)
+          .map((entry) => entry.address),
+      ];
   return [...new Set(addresses)]
     .filter((address) => !input.onCloudVm || tailscaleAddresses.has(address))
     .map((address) => ({
@@ -157,6 +178,33 @@ export const readIsolatedLinuxBridges = Effect.fn("DirectEndpoints.readIsolatedL
     return isolated;
   },
 );
+
+// IFA_F_TEMPORARY, IFA_F_DADFAILED, IFA_F_DEPRECATED and IFA_F_TENTATIVE: addresses that rotate
+// daily, linger for days after rotating, or cannot yet be used.
+const UNSTABLE_IPV6_FLAGS = 0x01 | 0x08 | 0x20 | 0x40;
+
+/**
+ * The IPv6 addresses the kernel flags as temporary, deprecated or tentative, in canonical form,
+ * from `/proc/net/if_inet6` (address, index, prefix length, scope, flags, name per line). Only
+ * Linux says so: Node's interface data does not, so elsewhere a held temporary address can be
+ * listed until the interface drops it.
+ */
+export const readUnstableIpv6 = Effect.fn("DirectEndpoints.readUnstableIpv6")(function* (
+  path = "/proc/net/if_inet6",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
+  const unstable = new Set<string>();
+  for (const line of text.split("\n")) {
+    const [hex, , , , flags] = line.trim().split(/\s+/u);
+    if (hex === undefined || hex.length !== 32 || flags === undefined) continue;
+    if ((Number.parseInt(flags, 16) & UNSTABLE_IPV6_FLAGS) === 0) continue;
+    const groups = hex.match(/.{4}/gu);
+    const canonical = groups === null ? null : canonicalIpv6(groups.join(":"));
+    if (canonical !== null) unstable.add(canonical);
+  }
+  return unstable;
+});
 
 /**
  * What sysfs says about Linux bridges: isolated ones (see `readIsolatedLinuxBridges`) and the
@@ -223,12 +271,15 @@ export const make = Effect.gen(function* () {
   const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
     const interfaces = NodeOS.networkInterfaces();
-    const bridges =
-      platform === "linux" && isWildcardHost(config.host)
-        ? yield* readLinuxBridges(Object.keys(interfaces)).pipe(
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-          )
-        : undefined;
+    const linux = platform === "linux";
+    const bridges = linux
+      ? yield* readLinuxBridges(Object.keys(interfaces)).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        )
+      : undefined;
+    const unstableIpv6 = linux
+      ? yield* readUnstableIpv6().pipe(Effect.provideService(FileSystem.FileSystem, fileSystem))
+      : undefined;
     const endpoints = [
       ...resolveBoundEndpoints({
         platform,
@@ -237,6 +288,7 @@ export const make = Effect.gen(function* () {
         interfaces,
         onCloudVm: yield* onCloudVm,
         ...(bridges === undefined ? {} : { bridges }),
+        ...(unstableIpv6 === undefined ? {} : { unstableIpv6 }),
       }),
     ];
     const servedUrl = yield* Ref.get(servedEndpoint);

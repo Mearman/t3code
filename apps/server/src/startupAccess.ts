@@ -7,6 +7,7 @@ import {
   formatHostForUrl,
   isPrivateNetworkHost,
   isSharedAddressSpaceHost,
+  isUniqueLocalIpv6,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -48,7 +49,7 @@ export const isLoopbackHost = (host: string | undefined): boolean => {
  * as `br0` or `vmbr0` carries the LAN address, so it stays listed.
  */
 const VIRTUAL_INTERFACE =
-  /^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|lxcbr|lxdbr|bridge[1-9]\d\d|awdl|llw)/;
+  /^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|lxcbr|lxdbr|bridge[1-9]\d\d|awdl|llw|cilium|kube-ipvs|weave|nebula|zt|vxlan|geneve|tunl|incus|lxc|lxd|vmnet)/;
 
 // VirtualBox and VMware host-only adapters on Windows. Their names are mutable; Linux bridges can inherit these MACs.
 const WINDOWS_HOST_ADAPTER_MAC = /^(0a:00:27|00:50:56:c0:00):/i;
@@ -71,7 +72,10 @@ const NO_HARDWARE_ADDRESS = "00:00:00:00:00:00";
  * no network, so IPv6 on it is skipped; its IPv4 address is configured on purpose and is kept.
  * Misses VPNs with a hardware address and a generic name; see `docs/internals/18_mesh.md`.
  */
-const isTunnelInterface = (name: string, entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>) =>
+export const isTunnelInterface = (
+  name: string,
+  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
+) =>
   TUNNEL_NAME.test(name) ||
   (entries.length > 0 &&
     entries.every((entry) => !entry.internal && entry.mac === NO_HARDWARE_ADDRESS));
@@ -127,8 +131,16 @@ export const isPrivateNetworkAddress = (address: string): boolean => {
 };
 
 /**
+ * An IPv6 loopback or unique-local address (fc00::/7), the IPv6 counterparts of the IPv4 private
+ * ranges. Link-local and global addresses are not: a link-local one is excluded as 169.254 is, and
+ * a global one is public. IPv4-mapped addresses are covered by `isPrivateNetworkAddress`.
+ */
+const isPrivateIpv6Address = (address: string): boolean =>
+  NodeNet.isIPv6(address) && (address === "::1" || isUniqueLocalIpv6(address));
+
+/**
  * A private-network listener binds every interface but serves only
- * connections that stay on loopback, a LAN, or the tailnet. Both ends must be
+ * connections that stay on loopback, a LAN, or the tailnet, over IPv4 or IPv6. Both ends must be
  * private: a cloud VM or a router port forward hands public clients to a
  * private local address.
  */
@@ -137,8 +149,21 @@ export const acceptsPrivateNetworkConnection = (socket: {
   readonly remoteAddress?: string | undefined;
 }): boolean =>
   [socket.localAddress, socket.remoteAddress].every(
-    (address) => address !== undefined && isPrivateNetworkAddress(address),
+    (address) =>
+      address !== undefined && (isPrivateNetworkAddress(address) || isPrivateIpv6Address(address)),
   );
+
+/**
+ * The host a private-network service binds: every IPv4 and IPv6 interface (`::`, which also takes
+ * IPv4 peers as mapped addresses) where the host has IPv6 on a network, else every IPv4 one. The
+ * connection gate decides who is served either way.
+ */
+export const defaultPrivateNetworkHost = (interfaces: NetworkInterfacesMap): string =>
+  Object.values(interfaces).some((entries) =>
+    entries?.some((entry) => entry.family === "IPv6" && !entry.internal),
+  )
+    ? "::"
+    : "0.0.0.0";
 
 const CLOSED_CONNECTION_LOG_INTERVAL_NANOS = 60_000_000_000n;
 
@@ -233,7 +258,15 @@ const resolveHeadlessConnectionHost = (
     return externalIpv4.address;
   }
   if (privateNetworkOnly) {
-    return loopbackAddressFor(host);
+    // An IPv6-only network has no IPv4 address to give, and a unique-local one is private.
+    const privateIpv6 = interfaceEntries.find(
+      (entry) =>
+        !entry.internal &&
+        isIpv6Family(entry.family) &&
+        isUniqueLocalIpv6(entry.address) &&
+        !(platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)),
+    );
+    return privateIpv6 ? normalizeHost(privateIpv6.address) : loopbackAddressFor(host);
   }
 
   const externalIpv6 = interfaceEntries.find(
