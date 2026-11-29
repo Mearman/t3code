@@ -112,6 +112,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.peerLinksPairLink]: AuthAccessWriteScope,
   // Trusting a discovered machine is linking it, with the same bar.
   [WS_METHODS.peerLinksTrustDiscovered]: AuthAccessWriteScope,
+  // Moving a link changes where its token goes, with the same bar.
+  [WS_METHODS.peerLinksMigrateToMesh]: AuthAccessWriteScope,
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
 } as const;

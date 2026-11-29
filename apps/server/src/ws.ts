@@ -2917,6 +2917,7 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksDiscovered]: (_input) =>
           meshDiscovery.discovered.pipe(Effect.map((environments) => ({ environments }))),
         [WS_METHODS.peerLinksTrustDiscovered]: (input) => meshDiscovery.trust(input),
+        [WS_METHODS.peerLinksMigrateToMesh]: (input) => meshDiscovery.migrate(input),
         [WS_METHODS.peerLinksAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),
