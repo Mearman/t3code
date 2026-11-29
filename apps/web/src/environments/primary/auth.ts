@@ -362,6 +362,12 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   stripPairingTokenFromUrl();
 }
 
+// Lets the desktop app reload a window that shows the error page once its local server is ready.
+function reportPrimaryUnavailableShown(shown: boolean): void {
+  const bridge = window.desktopBridge;
+  if (bridge !== undefined) void bridge.setPrimaryUnavailableShown(shown);
+}
+
 export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGateState> {
   // Preserve explicit grant replacement across the auth-gate reload triggered by token removal.
   if (window.location.pathname.replace(/\/+$/, "") !== "/pair") {
@@ -398,6 +404,16 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
     : bootstrapServerAuth(urlCredential);
   bootstrapPromise = nextPromise;
   return nextPromise
+    .then(
+      (result) => {
+        reportPrimaryUnavailableShown(false);
+        return result;
+      },
+      (error: unknown) => {
+        reportPrimaryUnavailableShown(true);
+        throw error;
+      },
+    )
     .then((result) => {
       if (bootstrapPromise === nextPromise && result.status === "authenticated") {
         resolvedAuthenticatedGateState = result;

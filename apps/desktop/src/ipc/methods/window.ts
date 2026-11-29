@@ -26,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as DesktopState from "../../app/DesktopState.ts";
 
 import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfiguration.ts";
@@ -158,6 +159,26 @@ export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
     const electronWindow = yield* ElectronWindow.ElectronWindow;
     const window = yield* electronWindow.currentMainOrFirst;
     return Option.isSome(window) && window.value.isFullScreen();
+  }),
+});
+
+export const getPrimaryStartupFailing = DesktopIpc.makeSyncIpcMethod({
+  channel: IpcChannels.GET_PRIMARY_STARTUP_FAILING_CHANNEL,
+  result: Schema.Boolean,
+  handler: Effect.fn("desktop.ipc.window.getPrimaryStartupFailing")(function* () {
+    const { primaryBackendStartup } = yield* DesktopState.DesktopState;
+    return (yield* SubscriptionRef.get(primaryBackendStartup))._tag === "Failing";
+  }),
+});
+
+// Only the main window's main frame may call this, so the flag always describes the main window.
+export const setPrimaryUnavailableShown = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.SET_PRIMARY_UNAVAILABLE_SHOWN_CHANNEL,
+  payload: Schema.Boolean,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.setPrimaryUnavailableShown")(function* (shown) {
+    const { mainShowsPrimaryUnavailable } = yield* DesktopState.DesktopState;
+    yield* Ref.set(mainShowsPrimaryUnavailable, shown);
   }),
 });
 

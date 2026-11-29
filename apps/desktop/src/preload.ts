@@ -156,6 +156,10 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     }
     return result as ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>;
   },
+  getPrimaryStartupFailing: () =>
+    ipcRenderer.sendSync(IpcChannels.GET_PRIMARY_STARTUP_FAILING_CHANNEL) === true,
+  setPrimaryUnavailableShown: (shown) =>
+    ipcRenderer.invoke(IpcChannels.SET_PRIMARY_UNAVAILABLE_SHOWN_CHANNEL, shown),
   getLocalEnvironmentBearerToken: () =>
     ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
   getLocalEnvironmentEnabled: () =>

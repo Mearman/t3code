@@ -1,8 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import {
-  DESKTOP_BACKEND_READINESS_TIMEOUT_MS,
-  DESKTOP_UPDATE_IN_PROGRESS_TTL_MS,
-} from "@t3tools/contracts";
+import { DESKTOP_UPDATE_IN_PROGRESS_TTL_MS } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -125,19 +122,21 @@ function layerPool(
     readonly httpClient?: HttpClient.HttpClient;
     readonly onReady?: Effect.Effect<void>;
     readonly backend?: Effect.Success<ReturnType<typeof makeFakeBackendProcess>>;
+    // The recovery worker is a real process with wall-clock deadlines the test clock cannot move.
+    readonly withoutRecoveryWorker?: boolean;
   } = {},
-): Layer.Layer<DesktopBackendPool.DesktopBackendPool> {
+): Layer.Layer<DesktopBackendPool.DesktopBackendPool | DesktopState.DesktopState> {
   return DesktopBackendPool.layer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         DesktopEnvironment.layer({
           dirname: "/repo/apps/desktop/src",
           homeDirectory: "/test-home",
-          platform: "linux",
+          platform: options.withoutRecoveryWorker === true ? "darwin" : "linux",
           processArch: "x64",
           appVersion: "1.2.3",
           appPath: "/repo",
-          isPackaged: true,
+          isPackaged: options.withoutRecoveryWorker !== true,
           resourcesPath: "/missing/resources",
           runningUnderArm64Translation: false,
         }).pipe(
@@ -562,63 +561,118 @@ describe("DesktopBackendPool", () => {
     }),
   );
 
-  it.effect("reloads a main window that loaded while the primary was failing to start", () =>
-    Effect.gen(function* () {
-      const events: string[] = [];
-      let answering = false;
-      const ready = yield* Deferred.make<void>();
-      yield* Effect.gen(function* () {
-        const primary = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
-        yield* primary.start;
-        // Past the readiness bound, so startup is reported failing before the server answers.
-        yield* TestClock.adjust(Duration.millis(DESKTOP_BACKEND_READINESS_TIMEOUT_MS + 1_000));
-        answering = true;
-        yield* TestClock.adjust(Duration.seconds(2));
-        yield* Deferred.await(ready);
-
-        assert.deepEqual(events, ["reload", "ready"]);
-      }).pipe(
-        Effect.provide(
-          layerPool(Ref.makeUnsafe("Local"), {
-            config: runningConfig,
-            spawner: ChildProcessSpawner.make(() =>
-              Effect.gen(function* () {
-                const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
-                const exit = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
-                  Effect.asVoid,
-                );
-                yield* Effect.addFinalizer(() => exit);
-                return ChildProcessSpawner.makeHandle({
-                  pid: ChildProcessSpawner.ProcessId(123),
-                  stdout: Stream.empty,
-                  stderr: Stream.empty,
-                  all: Stream.empty,
-                  exitCode: Deferred.await(exited),
-                  isRunning: Effect.succeed(true),
-                  kill: () => exit,
-                  stdin: Sink.drain,
-                  getInputFd: () => Sink.drain,
-                  getOutputFd: () => Stream.empty,
-                  unref: Effect.succeed(Effect.void),
-                });
-              }),
-            ),
-            httpClient: HttpClient.make((request) =>
-              Effect.succeed(
-                HttpClientResponse.fromWeb(
-                  request,
-                  new Response(null, { status: answering ? 200 : 503 }),
-                ),
-              ),
-            ),
-            onMainContentsCommand: (command) => Effect.sync(() => void events.push(command)),
-            onReady: Effect.sync(() => void events.push("ready")).pipe(
-              Effect.andThen(Deferred.succeed(ready, undefined)),
+  describe("main window reload when the primary becomes ready", () => {
+    // Each spawned backend answers at once and runs until the test ends it.
+    const restartablePool = (events: string[], readyRuns: Queue.Queue<void>) => {
+      const exits: Array<Deferred.Deferred<ChildProcessSpawner.ExitCode>> = [];
+      const layer = layerPool(Ref.makeUnsafe("Local"), {
+        config: runningConfig,
+        // Only the server entry exists, so no update marker holds a restart back.
+        fileSystem: { exists: (path) => Effect.succeed(path === runningConfig.entryPath) },
+        withoutRecoveryWorker: true,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.gen(function* () {
+            const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+            exits.push(exited);
+            const exit = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
               Effect.asVoid,
-            ),
+            );
+            yield* Effect.addFinalizer(() => exit);
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(100 + exits.length),
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              exitCode: Deferred.await(exited),
+              isRunning: Effect.succeed(true),
+              kill: () => exit,
+              stdin: Sink.drain,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            });
           }),
         ),
-      );
-    }),
-  );
+        httpClient: HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 200 }))),
+        ),
+        onMainContentsCommand: (command) => Effect.sync(() => void events.push(command)),
+        onReady: Effect.sync(() => void events.push("ready")).pipe(
+          Effect.andThen(Queue.offer(readyRuns, undefined)),
+          Effect.asVoid,
+        ),
+      });
+      // The backend dies at the same address and the pool starts it again.
+      const crash = Effect.suspend(() => {
+        const current = exits.at(-1);
+        if (current === undefined) return Effect.die("no backend has started");
+        return Deferred.succeed(current, ChildProcessSpawner.ExitCode(1));
+      });
+      return { layer, crash };
+    };
+
+    const awaitReady = (readyRuns: Queue.Queue<void>) =>
+      Effect.gen(function* () {
+        for (let tick = 0; tick < 50; tick++) {
+          if (Option.isSome(yield* Queue.poll(readyRuns))) return;
+          yield* TestClock.adjust(Duration.millis(200));
+        }
+        return yield* Effect.die("the primary never became ready");
+      });
+
+    const markShownByRenderer = Effect.gen(function* () {
+      const { mainShowsPrimaryUnavailable } = yield* DesktopState.DesktopState;
+      yield* Ref.set(mainShowsPrimaryUnavailable, true);
+    });
+
+    it.effect("reloads a window that showed the primary unavailable before its first start", () =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const readyRuns = yield* Queue.unbounded<void>();
+        const pool = restartablePool(events, readyRuns);
+        yield* Effect.gen(function* () {
+          yield* markShownByRenderer;
+          yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+          yield* awaitReady(readyRuns);
+
+          assert.deepEqual(events, ["reload", "ready"]);
+        }).pipe(Effect.provide(pool.layer));
+      }),
+    );
+
+    it.effect("leaves a working window alone when the primary recovers at the same address", () =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const readyRuns = yield* Queue.unbounded<void>();
+        const pool = restartablePool(events, readyRuns);
+        yield* Effect.gen(function* () {
+          yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+          yield* awaitReady(readyRuns);
+          yield* pool.crash;
+          yield* awaitReady(readyRuns);
+
+          assert.deepEqual(events, ["ready", "ready"]);
+        }).pipe(Effect.provide(pool.layer));
+      }),
+    );
+
+    it.effect(
+      "reloads a window that gave up during an outage after the primary had been ready",
+      () =>
+        Effect.gen(function* () {
+          const events: string[] = [];
+          const readyRuns = yield* Queue.unbounded<void>();
+          const pool = restartablePool(events, readyRuns);
+          yield* Effect.gen(function* () {
+            yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
+            yield* awaitReady(readyRuns);
+            yield* pool.crash;
+            yield* markShownByRenderer;
+            yield* awaitReady(readyRuns);
+
+            assert.deepEqual(events, ["ready", "reload", "ready"]);
+          }).pipe(Effect.provide(pool.layer));
+        }),
+    );
+  });
 });

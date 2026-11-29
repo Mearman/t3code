@@ -398,13 +398,17 @@ export const DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS = 5_000;
 export const DESKTOP_ATTACHED_SESSION_CLI_TIMEOUT_MS = 30_000;
 
 /**
- * How long a desktop window waits for the local environment's address. The main process's clock
- * starts at its first unanswered probe and is read after each probe, so this adds one probe cycle.
+ * A desktop window waits for the local environment's address until the main process reports the
+ * primary failing, or for at most this long. It covers the readiness bound, the probe interval and
+ * a cycle that probes the owner twice, runs the session CLI to issue and to list, and checks and
+ * revokes a token; revoking more stale sessions can take longer.
  */
-export const DESKTOP_PRIMARY_ADDRESS_WAIT_MS =
+export const DESKTOP_PRIMARY_ADDRESS_SAFETY_CAP_MS =
   DESKTOP_BACKEND_READINESS_TIMEOUT_MS +
   DESKTOP_ATTACHED_SERVER_PROBE_INTERVAL_MS +
-  DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS;
+  2 * DESKTOP_HOME_OWNER_PROBE_TIMEOUT_MS +
+  2 * DESKTOP_ATTACHED_SESSION_CLI_TIMEOUT_MS +
+  2 * DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS;
 
 export interface DesktopEnvironmentBootstrap {
   // Stable backend identity used to reopen routed projects.
@@ -1165,6 +1169,10 @@ export interface DesktopBridge {
   /** False when the OS turned off middle-click PRIMARY paste (`gtk-enable-primary-paste`). */
   getPrimaryPasteEnabled?: () => boolean;
   getLocalEnvironmentBootstraps: () => readonly DesktopEnvironmentBootstrap[];
+  /** True while the main process reports the primary local backend's startup as failing. */
+  getPrimaryStartupFailing: () => boolean;
+  /** Tells the main process whether this window shows the local environment as unavailable. */
+  setPrimaryUnavailableShown: (shown: boolean) => Promise<void>;
   getLocalEnvironmentEnabled: () => boolean;
   setLocalEnvironmentEnabled: (enabled: boolean) => Promise<void>;
   /** The environment ID recorded in this app's T3 home, such as its own machine's background service. */
