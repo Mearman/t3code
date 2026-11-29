@@ -12,6 +12,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { type MeshPrimitives, nobleMeshPrimitives } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
 import { presenceMessage, signedMessage, uint64 } from "./signedMessage.ts";
 
@@ -151,6 +152,7 @@ export function verifyMeshStaticKeyCertificate(
     readonly environmentId: EnvironmentId;
     readonly nowSeconds: number;
   },
+  primitives: Pick<MeshPrimitives, "ed25519Verify"> = nobleMeshPrimitives,
 ): MeshCertificateVerification {
   if (
     !Number.isSafeInteger(expected.nowSeconds) ||
@@ -168,12 +170,10 @@ export function verifyMeshStaticKeyCertificate(
   }
   // The signature first: until it verifies, nothing the certificate says is the identity's, so an
   // impostor's stale or foreign certificate is an invalid signature, never "expired".
-  const valid = ed25519.verify(
+  const valid = primitives.ed25519Verify(
     signature,
     certificateMessage(environmentId, staticPublicKey, notAfter),
     expected.identityPublicKey,
-    // Strict RFC 8032 verification: ZIP-215 would accept non-canonical encodings.
-    { zip215: false },
   );
   if (!valid) return { ok: false, reason: "invalid_signature" };
   if (environmentId !== expected.environmentId) {
