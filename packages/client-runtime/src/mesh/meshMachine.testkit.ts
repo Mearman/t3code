@@ -100,7 +100,13 @@ export interface ServedChannel {
 
 /** How a route behaves when it is dialled. */
 export type RouteBehaviour =
-  | { readonly kind: "serve"; readonly machine: MeshMachine; readonly features?: number }
+  | {
+      readonly kind: "serve";
+      readonly machine: MeshMachine;
+      readonly features?: number;
+      /** A platform socket that keeps `binaryType` "blob" whatever it is set to, or has no `binaryType` and delivers text. */
+      readonly socket?: "fixed-binary-type" | "no-binary-type";
+    }
   /** The socket fails before it opens, as a refused connection does. */
   | { readonly kind: "refuse" }
   /** Nothing ever answers. */
@@ -352,6 +358,11 @@ export function fakeMeshNetwork(
     const behaviour = routes(url);
     switch (behaviour.kind) {
       case "serve":
+        if (behaviour.socket === "fixed-binary-type") {
+          Object.defineProperty(socket, "binaryType", { get: () => "blob", set: () => {} });
+        } else if (behaviour.socket === "no-binary-type") {
+          Reflect.deleteProperty(socket, "binaryType");
+        }
         serve(socket, behaviour.machine, behaviour.features ?? MESH_SUPPORTED_FEATURES);
         break;
       case "refuse":

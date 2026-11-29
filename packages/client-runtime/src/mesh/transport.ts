@@ -1,7 +1,14 @@
 import { type EnvironmentId, MESH_CHANNEL_PROTOCOL } from "@t3tools/contracts";
-import { meshByteStream } from "@t3tools/shared/mesh/byteStream";
+import {
+  type ByteStream,
+  meshByteStream,
+  type MeshStreamPort,
+} from "@t3tools/shared/mesh/byteStream";
 import type { MeshChannel } from "@t3tools/shared/mesh/channel";
-import { meshWebSocketTransport } from "@t3tools/shared/mesh/channelWebSocket";
+import {
+  MeshWebSocketCloseCode,
+  meshWebSocketTransport,
+} from "@t3tools/shared/mesh/channelWebSocket";
 import type { MeshCrypto } from "@t3tools/shared/mesh/crypto";
 import { MeshHttpError } from "@t3tools/shared/mesh/http1";
 import { type MeshAbortSignal, sendMeshHttpRequest } from "@t3tools/shared/mesh/httpClient";
@@ -15,7 +22,12 @@ import {
 } from "@t3tools/shared/socketFrameParts";
 import * as Schema from "effect/Schema";
 
-import { isMeshTransportError, MeshTransportError, type MeshTransportFailure } from "./failure.ts";
+import {
+  isMeshTransportError,
+  meshFailureIsBlocking,
+  MeshTransportError,
+  type MeshTransportFailure,
+} from "./failure.ts";
 import {
   type MeshFetch,
   type MeshSocketOpener,
@@ -75,18 +87,8 @@ export const MESH_SOCKET_CLOSE_TIMEOUT_MS = 5_000;
 const RESPONDER_FAULT_CODES = new Set([1002, 1003, 1008, 1009]);
 const TICKET_SUBPROTOCOL = "t3-mesh-ticket.";
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
-// When every route fails, the one reported: blocking failures first, then the route that got furthest.
-const SEVERITY: Record<MeshTransportFailure, number> = {
-  random_failed: 8,
-  identity_refused: 7,
-  certificate_expired: 6,
-  incompatible: 5,
-  identity_changed: 4,
-  not_pinned: 3,
-  invalid_request: 2,
-  closed: 1,
-  unreachable: 0,
-};
+/** Requests waiting for a stream on one channel beyond this are refused: a caller that queues more is looping, and the queue would grow without bound. */
+export const MESH_QUEUED_STREAMS_MAX = 1024;
 const isMeshHttpError = Schema.is(MeshHttpError);
 const isMeshWebSocketError = Schema.is(MeshWebSocketError);
 const EMPTY = new Uint8Array(0);
@@ -131,7 +133,30 @@ function dialledRoute(route: string): string | MeshTransportError {
 }
 
 /**
- * The mesh transport. A request for `http://<fingerprint>.t3-mesh.invalid` goes only through a channel to the identity pinned for that fingerprint, opened through the platform's WebSocket with the shared initiator, and never to the platform's `fetch`. Every request to one identity shares one channel; a drain notice sends later requests to a fresh one while open streams finish. No cookie crosses a channel, so a request asking to include credentials is refused: a mesh route authenticates with the bearer profile (and DPoP proof) the caller puts in its headers, which travel only inside the channel.
+ * What a failed opening reports, from every route's failure. Routes are hints, not identities: an address that reached some other machine or answered with a fault close says nothing about the pinned machine, which may be back at another address. So any route that failed transiently makes the whole opening transient (`unreachable`, naming every route); only when every route answered and none was the pinned machine is it blocking, `incompatible` if one closed with a protocol fault, else `identity_refused`.
+ */
+function routeFailure(
+  failures: ReadonlyArray<readonly [string, MeshTransportError]>,
+): MeshTransportError {
+  const tried = failures.map(([route, error]) => `${route}: ${error.detail}`).join("; ");
+  if (failures.length === 0) return failed("unreachable", "No channel route is known.");
+  if (failures.some(([, error]) => !meshFailureIsBlocking(error.failure))) {
+    return failed("unreachable", `No route reached the machine (${tried}).`);
+  }
+  if (failures.some(([, error]) => error.failure === "incompatible")) {
+    return failed("incompatible", `Every route answered with a fault (${tried}).`);
+  }
+  return failed("identity_refused", `Every route answered as another machine (${tried}).`);
+}
+
+const isStreamLimit = (error: unknown) =>
+  typeof error === "object" &&
+  error !== null &&
+  "reason" in error &&
+  error.reason === "stream_limit";
+
+/**
+ * The mesh transport. A request for `http://<fingerprint>.t3-mesh.invalid` goes only through a channel to the identity pinned for that fingerprint, opened through the platform's WebSocket with the shared initiator, and never to the platform's `fetch`. Every request to one identity shares one channel; a drain notice sends later requests to a fresh one while open streams finish. No cookie crosses a channel, so a request asking to include credentials is refused: a mesh route authenticates with the bearer profile (and DPoP proof) the caller puts in its headers, which travel only inside the channel. An idle channel stays open with its keepalives until the responder closes it: the responder's idle limit counts keepalives as no activity, so it is the idle bound, and a closed channel leaves the pool at once.
  */
 export function createMeshClientTransport(
   options: MeshClientTransportOptions,
@@ -180,8 +205,24 @@ export function createMeshClientTransport(
         failed("unreachable", `The platform refused to open ${route}: ${String(error)}`),
       );
     }
-    if ("binaryType" in socket) socket.binaryType = "arraybuffer";
-    const wire = meshWebSocketTransport(socket);
+    if ("binaryType" in socket) {
+      socket.binaryType = "arraybuffer";
+      if (socket.binaryType !== "arraybuffer") {
+        socket.close(MeshWebSocketCloseCode.normal, "");
+        return Promise.resolve(
+          failed("unsupported_socket", "The platform's WebSocket gives no ArrayBuffer messages."),
+        );
+      }
+    }
+    // The code this side closed with, which says whose fault the end was.
+    let ownClose: number | undefined;
+    const wire = meshWebSocketTransport({
+      send: (data) => socket.send(data),
+      close: (code, reason) => {
+        ownClose = code;
+        socket.close(code, reason);
+      },
+    });
     let socketOpened = false;
     let closeCode: number | undefined;
     let timedOut = false;
@@ -216,6 +257,7 @@ export function createMeshClientTransport(
       onMissed: () => {},
       onClose: (channel) => {
         opened.delete(channel);
+        slotFreed(channel);
         if (entries.get(fingerprint) === entry()) entries.delete(fingerprint);
       },
     }).then(
@@ -234,6 +276,15 @@ export function createMeshClientTransport(
           case "closed":
             if (timedOut) return failed("unreachable", `${route} did not open a channel in time.`);
             if (!socketOpened) return failed("unreachable", `${route} did not open.`);
+            if (ownClose === MeshWebSocketCloseCode.textMessage) {
+              return failed("unsupported_socket", "The platform's WebSocket delivered text.");
+            }
+            if (
+              ownClose === MeshWebSocketCloseCode.messageTooLarge ||
+              ownClose === MeshWebSocketCloseCode.violation
+            ) {
+              return failed("incompatible", `${route} broke the channel's framing.`);
+            }
             if (closeCode !== undefined && RESPONDER_FAULT_CODES.has(closeCode)) {
               return failed("incompatible", `${route} closed with ${closeCode}.`);
             }
@@ -256,7 +307,7 @@ export function createMeshClientTransport(
     }
     const ticket = await ticketCall(() => options.tickets.load(fingerprint));
     const offered = ticket !== undefined && TOKEN.test(ticket) ? ticket : undefined;
-    let worst: MeshTransportError | undefined;
+    const failures: Array<readonly [string, MeshTransportError]> = [];
     for (const route of routes) {
       const outcome = await openOnRoute(route, fingerprint, identity, offered, entry);
       if (!isMeshTransportError(outcome)) {
@@ -275,13 +326,17 @@ export function createMeshClientTransport(
         }
         return outcome;
       }
-      if (worst === undefined || SEVERITY[outcome.failure] > SEVERITY[worst.failure]) {
-        worst = outcome;
+      // This device's random source and WebSocket fail the same way on every route, and a certificate the pinned identity signed is the machine itself answering.
+      if (
+        outcome.failure === "random_failed" ||
+        outcome.failure === "unsupported_socket" ||
+        outcome.failure === "certificate_expired"
+      ) {
+        throw outcome;
       }
-      // The random source is this device's, so another route fails the same way.
-      if (outcome.failure === "random_failed") break;
+      failures.push([route, outcome]);
     }
-    throw worst ?? failed("unreachable", "No channel route is known.");
+    throw routeFailure(failures);
   };
 
   const channelFor = (fingerprint: string, identity: MeshPinnedIdentity): Promise<MeshChannel> => {
@@ -299,35 +354,92 @@ export function createMeshClientTransport(
     return opening;
   };
 
-  /** Opens an `http` stream on the identity's channel; a stream the responder refuses before answering goes again once, on a fresh channel. */
+  // Requests waiting for a stream slot on each channel; every stream that closes, and the channel closing, wakes them all to try again.
+  const waiting = new Map<MeshChannel, Set<() => void>>();
+  const slotFreed = (channel: MeshChannel) => {
+    const woken = waiting.get(channel);
+    if (woken === undefined) return;
+    waiting.delete(channel);
+    for (const wake of woken) wake();
+  };
+  const slot = (channel: MeshChannel): Promise<void> => {
+    const queue = waiting.get(channel) ?? new Set();
+    if (queue.size >= MESH_QUEUED_STREAMS_MAX) {
+      return Promise.reject(failed("queue_full", "Too many requests wait for this machine."));
+    }
+    waiting.set(channel, queue);
+    return new Promise((resolve) => queue.add(resolve));
+  };
+
+  /** Opens an `http` stream on `channel`, waiting for a slot while it is at its stream limit; `undefined` once the channel takes no more streams. */
+  const openStream = async (
+    channel: MeshChannel,
+    handlers: ReturnType<typeof meshByteStream>["handlers"],
+  ): Promise<number | undefined> => {
+    while (true) {
+      if (channel.closed) return undefined;
+      try {
+        return channel.open("http", EMPTY, handlers);
+      } catch (error) {
+        if (!isStreamLimit(error)) return undefined;
+      }
+      await slot(channel);
+    }
+  };
+
+  /**
+   * Runs `run` on an `http` stream of the identity's channel. A channel that takes no more streams (closed, or out of stream ids), or a stream the responder refuses before answering, goes once more on a fresh channel.
+   */
   const onStream = async <A>(
     fingerprint: string,
     identity: MeshPinnedIdentity,
-    run: (stream: ReturnType<typeof meshByteStream>["stream"]) => Promise<A>,
+    run: (stream: ByteStream) => Promise<A>,
   ): Promise<A> => {
     for (let attempt = 0; ; attempt += 1) {
       const pooled = channelFor(fingerprint, identity);
       const channel = await pooled;
+      const retire = () => {
+        if (entries.get(fingerprint) === pooled) entries.delete(fingerprint);
+      };
       let answered = false;
       let refused = false;
-      const stream = meshByteStream(channel);
+      // A slot frees when the stream closes, which is whichever end comes last: this side's end or reset, or the peer's.
+      const port: MeshStreamPort = {
+        send: (streamId, data) => channel.send(streamId, data),
+        end: (streamId) => {
+          channel.end(streamId);
+          slotFreed(channel);
+        },
+        reset: (streamId, code) => {
+          channel.reset(streamId, code);
+          slotFreed(channel);
+        },
+        consume: (streamId, bytes) => channel.consume(streamId, bytes),
+        credit: (streamId) => channel.credit(streamId),
+      };
+      const stream = meshByteStream(port);
       const handlers = {
         ...stream.handlers,
         data: (data: Uint8Array) => {
           answered = true;
           stream.handlers.data(data);
         },
+        end: () => {
+          stream.handlers.end();
+          slotFreed(channel);
+        },
         reset: (code: string) => {
           // A refusal before any answer means the responder never saw the request.
           refused = code === "refused" && !answered;
           stream.handlers.reset(code);
+          slotFreed(channel);
         },
       };
-      let streamId: number;
-      try {
-        streamId = channel.open("http", EMPTY, handlers);
-      } catch (error) {
-        throw failed("closed", `The channel took no stream: ${String(error)}`);
+      const streamId = await openStream(channel, handlers);
+      if (streamId === undefined) {
+        retire();
+        if (attempt > 0) throw failed("closed", "The channel took no stream.");
+        continue;
       }
       stream.attach(streamId);
       try {
@@ -335,7 +447,7 @@ export function createMeshClientTransport(
       } catch (error) {
         if (!refused || attempt > 0) throw error;
         // The responder takes no new streams on that channel: the next attempt opens a fresh one.
-        if (entries.get(fingerprint) === pooled) entries.delete(fingerprint);
+        retire();
       }
     }
   };
@@ -344,7 +456,8 @@ export function createMeshClientTransport(
     // Checked before a `Request` is built, which would drop a written default port and throw on credentials.
     const target = meshTarget(requestUrl(input), "http:");
     if (isMeshTransportError(target)) throw target;
-    const request = new Request(input, init);
+    // The channel's answer goes back as it came: a redirect is the caller's to follow, never this transport's.
+    const request = new Request(input, { ...init, redirect: "manual" });
     if (request.credentials === "include") {
       throw failed(
         "invalid_request",
@@ -383,9 +496,12 @@ export function createMeshClientTransport(
     return new Response(bodiless ? null : response.bytes, {
       status: response.head.status,
       statusText: response.head.reason,
-      // Nothing reads a cookie set inside a channel, so none reaches the caller.
+      // Nothing reads a cookie set inside a channel, so none reaches the caller; a Location out of the mesh origin is dropped, since a follower such as Effect's carries the request's DPoP proof across origins.
       headers: response.head.headers.flatMap(([name, value]): Array<[string, string]> =>
-        name === "set-cookie" ? [] : [[name, value]],
+        name === "set-cookie" ||
+        (name === "location" && URL.parse(value, target.url)?.origin !== target.url.origin)
+          ? []
+          : [[name, value]],
       ),
     });
   };
