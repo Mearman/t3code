@@ -59,12 +59,12 @@ export const DiscoveredEnvironment = Schema.Struct({
 });
 export type DiscoveredEnvironment = typeof DiscoveredEnvironment.Type;
 
-/** Trusting a discovered environment: linking it, through the addresses it announced. */
+/** Trusting a discovered environment: linking it over the channel at the addresses it announced. */
 export const PeerLinkTrustDiscoveredInput = Schema.Struct({
   environmentId: EnvironmentId,
   /**
-   * The fingerprint the user approved. No pairing code is sent until the answering server proves
-   * it holds the private half of the announced key with that fingerprint.
+   * The fingerprint the user approved. The pairing code travels only inside the encrypted channel
+   * to a static key that the identity key of that fingerprint certified.
    */
   fingerprint: TrimmedNonEmptyString,
   /** A pairing code from that environment (`t3 pair` there, or its Connections settings). */
@@ -78,6 +78,10 @@ export type PeerLinkTrustDiscoveredInput = typeof PeerLinkTrustDiscoveredInput.T
  * holds the private half of its announced mesh identity key.
  */
 export const MESH_IDENTITY_PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
+
+/** Where the encrypted mesh channel is served: an HTTP upgrade to `MESH_CHANNEL_PROTOCOL`. */
+export const MESH_CHANNEL_ROUTE = "/.well-known/t3/mesh-channel";
+export const MESH_CHANNEL_PROTOCOL = "t3-mesh";
 
 /** The longest origin a proof request may name, so the whole request is a few hundred bytes. */
 export const MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH = 256;

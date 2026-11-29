@@ -248,6 +248,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * `trustDiscovered`. Whether it is on is that setting, so a client can offer the switch.
    */
   meshDiscovery: Schema.optionalKey(Schema.Boolean),
+  /** Serves the encrypted mesh channel, so a discovered machine can be trusted without https. */
+  meshChannel: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
   issueLinkedThreads: Schema.optionalKey(Schema.Boolean),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */

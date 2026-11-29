@@ -93,8 +93,8 @@ export class PeerLinkError extends Schema.TaggedError<PeerLinkError>()("PeerLink
     "storage",
     "disabled",
     /**
-     * A discovered machine is listed, but trusting it waits for the encrypted mesh channel: it
-     * announces only plain-http addresses, to which no pairing code is sent.
+     * The machine offers no encrypted mesh channel, as an older or upstream server: it announces
+     * only plain-http addresses, to which no pairing code is sent.
      */
     "needs_encrypted_channel",
     /** The machine proved an identity other than the one approved for its link. */
