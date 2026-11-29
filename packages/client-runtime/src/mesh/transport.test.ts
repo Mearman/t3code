@@ -35,6 +35,7 @@ function setup(
     readonly tickets?: Record<string, string>;
     readonly randomBytes?: (length: number) => Uint8Array;
     readonly answer?: Parameters<typeof fakeMeshNetwork>[1];
+    readonly served?: Parameters<typeof fakeMeshNetwork>[2];
     readonly pinned?: boolean;
   } = {},
 ) {
@@ -42,6 +43,7 @@ function setup(
   const network = fakeMeshNetwork(
     (url) => input.behaviour?.(url, machine) ?? { kind: "serve", machine },
     input.answer,
+    input.served,
   );
   const clock = manualClock();
   const tickets = memoryTickets(input.tickets);
@@ -278,12 +280,13 @@ describe("mesh fetch", () => {
   });
 
   it("rejects an aborted request with the signal's reason", async () => {
-    const { machine, transport } = setup();
+    const { machine, network, transport } = setup();
     const controller = new AbortController();
     controller.abort(new Error("gone"));
     await expect(
       transport.fetch(`${machine.origin}/`, { signal: controller.signal }),
     ).rejects.toThrow("gone");
+    expect(network.sockets).toHaveLength(0);
   });
 });
 
@@ -376,10 +379,29 @@ describe("mesh channels", () => {
     await settle();
     expect(network.sockets[0]?.readyState).toBe(3);
     expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("closed");
+    expect(network.sockets).toHaveLength(1);
+  });
+
+  it("sends a refused request once more and then fails, whatever the responder does", async () => {
+    const { machine, network, transport } = setup({ served: { refuseStreams: true } });
+    expect(await failureOf(transport.fetch(`${machine.origin}/`))).toBe("closed");
+    expect(network.sockets).toHaveLength(2);
   });
 });
 
 describe("mesh tickets", () => {
+  it("keeps the ticket a channel issues as it opens in place of the spent one", async () => {
+    const machine = meshMachine();
+    const { tickets, transport } = setup({
+      machine,
+      tickets: { [machine.fingerprint]: "t-1" },
+      served: { ticketOnOpen: "t-2" },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    await settle();
+    expect(tickets.stored.get(machine.fingerprint)).toBe("t-2");
+  });
+
   it("offers the stored ticket as a subprotocol and forgets it once spent", async () => {
     const machine = meshMachine();
     const { network, tickets, transport } = setup({

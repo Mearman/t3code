@@ -130,19 +130,14 @@ function dialledRoute(route: string): string | MeshTransportError {
   return parsed.href;
 }
 
-interface ChannelEntry {
-  readonly opening: Promise<MeshChannel>;
-  /** The responder takes no new streams here; requests already on it finish. */
-  draining: boolean;
-}
-
 /**
  * The mesh transport. A request for `http://<fingerprint>.t3-mesh.invalid` goes only through a channel to the identity pinned for that fingerprint, opened through the platform's WebSocket with the shared initiator, and never to the platform's `fetch`. Every request to one identity shares one channel; a drain notice sends later requests to a fresh one while open streams finish. No cookie crosses a channel, so a request asking to include credentials is refused: a mesh route authenticates with the bearer profile (and DPoP proof) the caller puts in its headers, which travel only inside the channel.
  */
 export function createMeshClientTransport(
   options: MeshClientTransportOptions,
 ): MeshClientTransport {
-  const entries = new Map<string, ChannelEntry>();
+  // The channel each identity's new requests go to. A draining or closed channel leaves it at once; requests already on it finish there.
+  const entries = new Map<string, Promise<MeshChannel>>();
   const opened = new Set<MeshChannel>();
   let closed = false;
   let ticketCalls: Promise<unknown> = Promise.resolve();
@@ -172,7 +167,7 @@ export function createMeshClientTransport(
     fingerprint: string,
     identity: MeshPinnedIdentity,
     ticket: string | undefined,
-    entry: () => ChannelEntry | undefined,
+    entry: () => Promise<MeshChannel> | undefined,
   ): Promise<MeshChannel | MeshTransportError> => {
     let socket: ReturnType<WebSocketConstructor>;
     try {
@@ -211,10 +206,7 @@ export function createMeshClientTransport(
       crypto: options.crypto,
       every: options.every,
       onDrain: () => {
-        const current = entry();
-        if (current === undefined) return;
-        current.draining = true;
-        if (entries.get(fingerprint) === current) entries.delete(fingerprint);
+        if (entries.get(fingerprint) === entry()) entries.delete(fingerprint);
       },
       onTicket: (issued) => {
         // A ticket that cannot be offered as a subprotocol token is of no use and is not kept.
@@ -224,10 +216,7 @@ export function createMeshClientTransport(
       onMissed: () => {},
       onClose: (channel) => {
         opened.delete(channel);
-        const current = entry();
-        if (current !== undefined && entries.get(fingerprint) === current) {
-          entries.delete(fingerprint);
-        }
+        if (entries.get(fingerprint) === entry()) entries.delete(fingerprint);
       },
     }).then(
       (channel) => {
@@ -257,7 +246,7 @@ export function createMeshClientTransport(
   const openChannel = async (
     fingerprint: string,
     identity: MeshPinnedIdentity,
-    entry: () => ChannelEntry | undefined,
+    entry: () => Promise<MeshChannel> | undefined,
   ): Promise<MeshChannel> => {
     const routes: Array<string> = [];
     for (const route of identity.routes) {
@@ -298,14 +287,14 @@ export function createMeshClientTransport(
   const channelFor = (fingerprint: string, identity: MeshPinnedIdentity): Promise<MeshChannel> => {
     if (closed) return Promise.reject(failed("closed", "The mesh transport is closed."));
     const current = entries.get(fingerprint);
-    if (current !== undefined && !current.draining) return current.opening;
-    let entry: ChannelEntry | undefined;
-    const opening = openChannel(fingerprint, identity, () => entry);
-    entry = { opening, draining: false };
-    entries.set(fingerprint, entry);
-    const own = entry;
+    if (current !== undefined) return current;
+    // Read only once a hook fires, which is after the assignment below.
+    let own: Promise<MeshChannel> | undefined;
+    const opening = openChannel(fingerprint, identity, () => own);
+    own = opening;
+    entries.set(fingerprint, opening);
     opening.catch(() => {
-      if (entries.get(fingerprint) === own) entries.delete(fingerprint);
+      if (entries.get(fingerprint) === opening) entries.delete(fingerprint);
     });
     return opening;
   };
@@ -317,7 +306,8 @@ export function createMeshClientTransport(
     run: (stream: ReturnType<typeof meshByteStream>["stream"]) => Promise<A>,
   ): Promise<A> => {
     for (let attempt = 0; ; attempt += 1) {
-      const channel = await channelFor(fingerprint, identity);
+      const pooled = channelFor(fingerprint, identity);
+      const channel = await pooled;
       let answered = false;
       let refused = false;
       const stream = meshByteStream(channel);
@@ -344,11 +334,8 @@ export function createMeshClientTransport(
         return await run(stream.stream);
       } catch (error) {
         if (!refused || attempt > 0) throw error;
-        const entry = entries.get(fingerprint);
-        if (entry !== undefined) {
-          entry.draining = true;
-          entries.delete(fingerprint);
-        }
+        // The responder takes no new streams on that channel: the next attempt opens a fresh one.
+        if (entries.get(fingerprint) === pooled) entries.delete(fingerprint);
       }
     }
   };

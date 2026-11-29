@@ -273,6 +273,12 @@ export function fakeMeshNetwork(
     headers: [["content-type", "text/plain"]],
     body: encoder.encode("ok"),
   }),
+  behaviour: {
+    /** Every channel refuses every stream, as a responder that is always draining does. */
+    readonly refuseStreams?: boolean;
+    /** A ticket notice each channel sends as soon as its handshake is done. */
+    readonly ticketOnOpen?: string;
+  } = {},
 ) {
   const sockets: Array<FakeSocket> = [];
   const served: Array<ServedChannel> = [];
@@ -315,7 +321,7 @@ export function fakeMeshNetwork(
         entry = {
           channel: responder,
           protocols: socket.protocols,
-          refuseStreams: false,
+          refuseStreams: behaviour.refuseStreams === true,
           notice: (text) =>
             void responder.open("control", encoder.encode(text), {
               data: () => {},
@@ -325,6 +331,7 @@ export function fakeMeshNetwork(
             }),
         };
         served.push(entry);
+        if (behaviour.ticketOnOpen !== undefined) entry.notice(`ticket ${behaviour.ticketOnOpen}`);
         for (const waiter of servedWaiters.splice(0)) waiter();
       }
     };

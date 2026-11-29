@@ -192,6 +192,22 @@ describe("routeMeshWebSockets", () => {
 });
 
 describe("MeshSocket", () => {
+  it("closes as 1006 and abandons the connection when closed while connecting", async () => {
+    let abandoned = false;
+    const socket = new MeshSocket(`ws://${FINGERPRINT}.t3-mesh.invalid/ws`, (signal) => {
+      signal.addEventListener("abort", () => {
+        abandoned = true;
+      });
+      return new Promise(() => {});
+    });
+    const closes: Array<number | undefined> = [];
+    socket.addEventListener("close", (event) => closes.push(event.code));
+    socket.close();
+    expect(closes).toEqual([1006]);
+    expect(abandoned).toBe(true);
+    expect(socket.readyState).toBe(MeshSocket.CLOSED);
+  });
+
   it("pulls no message while paused, so the server waits on stream credit", async () => {
     const { machine, transport } = meshWorld();
     const url = `${machine.origin.replace("http:", "ws:")}/ws`;

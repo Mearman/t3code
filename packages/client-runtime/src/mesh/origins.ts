@@ -52,13 +52,11 @@ export function meshTarget(url: string, scheme: "http:" | "ws:"): MeshTarget | M
   const parsed = URL.parse(url);
   if (parsed === null) return invalid("The URL does not parse.");
   if (parsed.protocol !== scheme) return invalid(`A mesh origin is reached with ${scheme} only.`);
-  if (parsed.username !== "" || parsed.password !== "") {
-    return invalid("A mesh URL carries no credentials.");
-  }
   const fingerprint = meshHostFingerprint(parsed.hostname);
   if (fingerprint === undefined) return invalid("The host is not a mesh origin.");
+  // The authority as written is the host alone, which also refuses credentials.
   if (AUTHORITY.exec(url)?.[1]?.toLowerCase() !== parsed.hostname) {
-    return invalid("A mesh URL carries no port.");
+    return invalid("A mesh URL carries no port and no credentials.");
   }
   parsed.hash = "";
   return { fingerprint, url: parsed };
