@@ -1072,16 +1072,8 @@ export const make = Effect.gen(function* () {
         isDevelopment: environment.isDevelopment,
       },
     );
-    // Each main-frame load starts a new page, so the previous page's report about the primary is
-    // dropped and a report it still has in flight is ignored.
-    const startMainPage = () =>
-      runFork(Ref.update(desktopState.mainPage, DesktopState.nextMainPage));
-    window.webContents.on(
-      "did-start-navigation",
-      (event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>) => {
-        if (event.isMainFrame && !event.isSameDocument) startMainPage();
-      },
-    );
+    // A closed window's page is gone; the next window's preload starts its own.
+    const endMainPage = () => runFork(Ref.update(desktopState.mainPage, DesktopState.nextMainPage));
     loadApplication();
     if (environment.isDevelopment) {
       window.webContents.openDevTools({ mode: "detach" });
@@ -1089,7 +1081,7 @@ export const make = Effect.gen(function* () {
 
     window.on("closed", () => {
       if (!backendHasStarted) mainClosedDuringStartup = true;
-      startMainPage();
+      endMainPage();
       clearDevelopmentLoadRetry();
       clearBoundsPersist();
       if (remoteRequestHeaderOwner === window) {
