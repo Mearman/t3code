@@ -1,0 +1,290 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+
+import type { HttpResponseHead } from "./http1.ts";
+import {
+  checkWebSocketHandshake,
+  createWebSocketFrameReader,
+  encodeWebSocketFrame,
+  MeshWebSocketError,
+  WEBSOCKET_MAX_CONTROL_PAYLOAD_BYTES,
+  type WebSocketEvent,
+  type WebSocketOpcode,
+  webSocketAccept,
+} from "./webSocket.ts";
+
+const encoder = new TextEncoder();
+const isMeshWebSocketError = Schema.is(MeshWebSocketError);
+const MASK = Uint8Array.of(0x37, 0xfa, 0x21, 0x3d);
+
+const failureOf = (run: () => unknown) => {
+  try {
+    run();
+  } catch (error) {
+    return isMeshWebSocketError(error)
+      ? { reason: error.reason, closeCode: error.closeCode }
+      : error;
+  }
+  return "no error";
+};
+
+/** A frame as a server writes it, unmasked, with every header bit settable. */
+function serverFrame(options: {
+  readonly fin?: boolean;
+  readonly rsv?: number;
+  readonly opcode: number;
+  readonly payload?: Uint8Array;
+  /** Forces the 16- or 64-bit length form, minimal or not. */
+  readonly lengthForm?: 16 | 64;
+  readonly masked?: boolean;
+}) {
+  const payload = options.payload ?? new Uint8Array(0);
+  const first = ((options.fin ?? true) ? 0x80 : 0) | ((options.rsv ?? 0) << 4) | options.opcode;
+  const form = options.lengthForm ?? (payload.length < 126 ? 7 : payload.length < 65536 ? 16 : 64);
+  const maskBit = options.masked === true ? 0x80 : 0;
+  const header =
+    form === 7
+      ? [first, maskBit | payload.length]
+      : form === 16
+        ? [first, maskBit | 126, payload.length >> 8, payload.length & 0xff]
+        : [first, maskBit | 127, 0, 0, 0, 0, ...[24, 16, 8, 0].map((shift) => (payload.length >>> shift) & 0xff)];
+  const mask = options.masked === true ? [...MASK] : [];
+  const body = options.masked === true ? payload.map((byte, index) => byte ^ (MASK[index % 4] ?? 0)) : payload;
+  return Uint8Array.from([...header, ...mask, ...body]);
+}
+
+const joined = (...frames: ReadonlyArray<Uint8Array>) => Uint8Array.from(frames.flatMap((frame) => [...frame]));
+
+function readAt(input: Uint8Array, cuts: ReadonlyArray<number>, options = {}) {
+  const reader = createWebSocketFrameReader({ role: "client", ...options });
+  const events: Array<WebSocketEvent> = [];
+  let start = 0;
+  for (const cut of [...cuts, input.length]) {
+    events.push(...reader.push(input.subarray(start, cut)));
+    start = cut;
+  }
+  return events;
+}
+
+/** The events `input` gives whole, after asserting every split gives the same. */
+function everySplit(input: Uint8Array, options = {}) {
+  const whole = readAt(input, [], options);
+  for (let cut = 0; cut <= input.length; cut += 1) expect(readAt(input, [cut], options)).toEqual(whole);
+  expect(readAt(input, Array.from({ length: input.length }, (_, index) => index), options)).toEqual(whole);
+  return whole;
+}
+
+/** The failure `input` gives, whole and at every split; all must agree. */
+function refusal(input: Uint8Array, options = {}) {
+  const whole = failureOf(() => readAt(input, [], options));
+  for (let cut = 0; cut <= input.length; cut += 1) {
+    expect(failureOf(() => readAt(input, [cut], options))).toEqual(whole);
+  }
+  return whole;
+}
+
+const closePayload = (code: number, reason: Uint8Array = new Uint8Array(0)) =>
+  Uint8Array.from([code >> 8, code & 0xff, ...reason]);
+
+describe("encoding WebSocket frames", () => {
+  it.each([
+    [0, [0x81, 0x80]],
+    [125, [0x81, 0x80 | 125]],
+    [126, [0x81, 0x80 | 126, 0, 126]],
+    [65535, [0x81, 0x80 | 126, 0xff, 0xff]],
+    [65536, [0x81, 0x80 | 127, 0, 0, 0, 0, 0, 1, 0, 0]],
+  ])("uses the shortest length form for %i bytes and masks the payload", (length, header) => {
+    const payload = new Uint8Array(length).fill(0x61);
+    const frame = encodeWebSocketFrame({ fin: true, opcode: "text", payload, mask: MASK });
+    expect([...frame.subarray(0, header.length)]).toEqual(header);
+    expect([...frame.subarray(header.length, header.length + 4)]).toEqual([...MASK]);
+    const body = frame.subarray(header.length + 4);
+    expect(body.length).toBe(length);
+    expect([...body].every((byte, index) => (byte ^ (MASK[index % 4] ?? 0)) === 0x61)).toBe(true);
+  });
+
+  it("refuses a mask that is not four bytes and a control payload over 125 bytes", () => {
+    expect(
+      failureOf(() =>
+        encodeWebSocketFrame({ fin: true, opcode: "binary", payload: new Uint8Array(1), mask: new Uint8Array(3) }),
+      ),
+    ).toEqual({ reason: "invalid_input", closeCode: undefined });
+    expect(
+      failureOf(() =>
+        encodeWebSocketFrame({
+          fin: true,
+          opcode: "ping",
+          payload: new Uint8Array(WEBSOCKET_MAX_CONTROL_PAYLOAD_BYTES + 1),
+          mask: MASK,
+        }),
+      ),
+    ).toEqual({ reason: "invalid_input", closeCode: undefined });
+  });
+});
+
+describe("reading WebSocket frames from a server", () => {
+  it("reads text, binary, a fragmented message with a ping between its parts, and close", () => {
+    const events = everySplit(
+      joined(
+        serverFrame({ opcode: 1, payload: encoder.encode("hé") }),
+        serverFrame({ opcode: 2, payload: Uint8Array.of(0, 255) }),
+        // A two-byte character cut between fragments is whole once reassembled.
+        serverFrame({ opcode: 1, fin: false, payload: Uint8Array.of(0x61, 0xc3) }),
+        serverFrame({ opcode: 9, payload: Uint8Array.of(7) }),
+        serverFrame({ opcode: 0, fin: false, payload: Uint8Array.of(0xa9) }),
+        serverFrame({ opcode: 0, payload: encoder.encode("!") }),
+        serverFrame({ opcode: 10, payload: Uint8Array.of(8) }),
+        serverFrame({ opcode: 8, payload: closePayload(1001, encoder.encode("going")) }),
+      ),
+    );
+    expect(events).toEqual([
+      { type: "text", data: "hé" },
+      { type: "binary", data: Uint8Array.of(0, 255) },
+      { type: "ping", data: Uint8Array.of(7) },
+      { type: "text", data: "aé!" },
+      { type: "pong", data: Uint8Array.of(8) },
+      { type: "close", code: 1001, reason: "going" },
+    ]);
+  });
+
+  it("reads a close with no status, and a 16- and 64-bit length", () => {
+    expect(everySplit(serverFrame({ opcode: 8 }))).toEqual([
+      { type: "close", code: undefined, reason: "" },
+    ]);
+    const payload = new Uint8Array(70_000).fill(1);
+    expect(readAt(serverFrame({ opcode: 2, payload }), [])).toEqual([{ type: "binary", data: payload }]);
+    expect(readAt(serverFrame({ opcode: 2, payload: new Uint8Array(300) }), [])).toHaveLength(1);
+  });
+
+  it.each([1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 3000, 4999])(
+    "accepts close code %i",
+    (code) => {
+      expect(readAt(serverFrame({ opcode: 8, payload: closePayload(code) }), [])).toEqual([
+        { type: "close", code, reason: "" },
+      ]);
+    },
+  );
+
+  const protocolError = { reason: "protocol_error", closeCode: 1002 };
+  const violations: ReadonlyArray<readonly [string, Uint8Array]> = [
+    ["an RSV1 bit (no extension was agreed)", serverFrame({ opcode: 1, rsv: 4, payload: encoder.encode("x") })],
+    ["an RSV3 bit", serverFrame({ opcode: 2, rsv: 1 })],
+    ["an unknown data opcode", serverFrame({ opcode: 3 })],
+    ["an unknown control opcode", serverFrame({ opcode: 11 })],
+    ["a masked frame from the server", serverFrame({ opcode: 1, masked: true, payload: encoder.encode("x") })],
+    ["a fragmented ping", serverFrame({ opcode: 9, fin: false })],
+    ["a fragmented close", serverFrame({ opcode: 8, fin: false })],
+    ["a ping over 125 bytes", serverFrame({ opcode: 9, payload: new Uint8Array(126) })],
+    ["a 16-bit length under 126", serverFrame({ opcode: 2, payload: new Uint8Array(5), lengthForm: 16 })],
+    ["a 64-bit length under 65536", serverFrame({ opcode: 2, payload: new Uint8Array(300), lengthForm: 64 })],
+    ["a 64-bit length with its top bit set", Uint8Array.of(0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 1)],
+    ["a continuation with nothing to continue", serverFrame({ opcode: 0, payload: encoder.encode("x") })],
+    [
+      "a new message inside a fragmented one",
+      joined(serverFrame({ opcode: 1, fin: false }), serverFrame({ opcode: 2 })),
+    ],
+    ["a close with a one-byte payload", serverFrame({ opcode: 8, payload: Uint8Array.of(3) })],
+    ...[0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000].map(
+      (code) => [`close code ${code}`, serverFrame({ opcode: 8, payload: closePayload(code) })] as const,
+    ),
+  ];
+  it.each(violations)("fails on %s", (_name, input) => {
+    expect(refusal(input)).toEqual(protocolError);
+  });
+
+  it.each([
+    ["a text message that is not UTF-8", serverFrame({ opcode: 1, payload: Uint8Array.of(0xc3, 0x28) })],
+    [
+      "a fragmented text message that ends inside a character",
+      joined(serverFrame({ opcode: 1, fin: false, payload: encoder.encode("a") }), serverFrame({ opcode: 0, payload: Uint8Array.of(0xe2, 0x82) })),
+    ],
+    ["a close reason that is not UTF-8", serverFrame({ opcode: 8, payload: closePayload(1000, Uint8Array.of(0xff)) })],
+  ])("fails on %s as invalid payload", (_name, input) => {
+    expect(refusal(input)).toEqual({ reason: "invalid_payload", closeCode: 1007 });
+  });
+
+  it("refuses a frame over the frame bound from its header, before the payload arrives", () => {
+    const header = serverFrame({ opcode: 2, payload: new Uint8Array(1025) }).subarray(0, 4);
+    expect(failureOf(() => readAt(header, [], { maxFrameBytes: 1024 }))).toEqual({
+      reason: "message_too_big",
+      closeCode: 1009,
+    });
+    expect(readAt(serverFrame({ opcode: 2, payload: new Uint8Array(1024) }), [], { maxFrameBytes: 1024 })).toHaveLength(1);
+  });
+
+  it("refuses a message over the message bound across its fragments", () => {
+    const fragments = joined(
+      serverFrame({ opcode: 2, fin: false, payload: new Uint8Array(600) }),
+      serverFrame({ opcode: 0, payload: new Uint8Array(600) }),
+    );
+    expect(refusal(fragments, { maxMessageBytes: 1024 })).toEqual({
+      reason: "message_too_big",
+      closeCode: 1009,
+    });
+    expect(readAt(fragments, [], { maxMessageBytes: 1200 })).toHaveLength(1);
+  });
+
+  it("reads masked frames as a server, and refuses unmasked ones there", () => {
+    const masked = encodeWebSocketFrame({ fin: true, opcode: "text", payload: encoder.encode("hi"), mask: MASK });
+    const server = createWebSocketFrameReader({ role: "server" });
+    expect(server.push(masked)).toEqual([{ type: "text", data: "hi" }]);
+    expect(
+      failureOf(() =>
+        createWebSocketFrameReader({ role: "server" }).push(serverFrame({ opcode: 1, payload: encoder.encode("hi") })),
+      ),
+    ).toEqual(protocolError);
+  });
+});
+
+describe("the opening handshake", () => {
+  it("derives the accept value as RFC 6455 section 1.3 does", () => {
+    expect(webSocketAccept("dGhlIHNhbXBsZSBub25jZQ==")).toBe("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+  });
+
+  const KEY = "dGhlIHNhbXBsZSBub25jZQ==";
+  const head = (headers: ReadonlyArray<readonly [string, string]>): HttpResponseHead => ({
+    version: "1.1",
+    status: 101,
+    reason: "Switching Protocols",
+    headers,
+  });
+  const good = [
+    ["upgrade", "WebSocket"],
+    ["connection", "keep-alive, Upgrade"],
+    ["sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="],
+  ] as const;
+
+  it("accepts a good answer and the protocol it picked from those offered", () => {
+    expect(checkWebSocketHandshake(head(good), KEY, [])).toEqual({ protocol: undefined });
+    expect(
+      checkWebSocketHandshake(head([...good, ["sec-websocket-protocol", "t3"]]), KEY, ["a", "t3"]),
+    ).toEqual({ protocol: "t3" });
+  });
+
+  it.each([
+    ["another accept value", head([good[0], good[1], ["sec-websocket-accept", "x"]]), []],
+    ["no accept value", head([good[0], good[1]]), []],
+    ["two accept values", head([...good, good[2]]), []],
+    ["no upgrade to websocket", head([["upgrade", "h2c"], good[1], good[2]]), []],
+    ["no upgrade in connection", head([good[0], ["connection", "keep-alive"], good[2]]), []],
+    ["an extension nobody offered", head([...good, ["sec-websocket-extensions", "permessage-deflate"]]), []],
+    ["a protocol nobody offered", head([...good, ["sec-websocket-protocol", "b"]]), ["a"]],
+    ["a protocol when none was offered", head([...good, ["sec-websocket-protocol", "a"]]), []],
+    ["two protocols", head([...good, ["sec-websocket-protocol", "a, b"]]), ["a", "b"]],
+    ["a status other than 101", { ...head(good), status: 200 }, []],
+  ] as const)("refuses %s", (_name, answer, offered) => {
+    expect(failureOf(() => checkWebSocketHandshake(answer, KEY, offered))).toEqual({
+      reason: "handshake_failed",
+      closeCode: undefined,
+    });
+  });
+});
+
+describe("opcodes", () => {
+  it("names every opcode it encodes", () => {
+    const opcodes: ReadonlyArray<WebSocketOpcode> = ["continuation", "text", "binary", "close", "ping", "pong"];
+    expect(
+      opcodes.map((opcode) => (encodeWebSocketFrame({ fin: true, opcode, payload: new Uint8Array(0), mask: MASK })[0] ?? 0) & 0x0f),
+    ).toEqual([0, 1, 2, 8, 9, 10]);
+  });
+});
