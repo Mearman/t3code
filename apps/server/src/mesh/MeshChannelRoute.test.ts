@@ -1175,9 +1175,9 @@ both("a ticket that finds the authenticated pool full takes no unrated anonymous
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-both(
+it.effect(
   "a page presents its ticket as a subprotocol, which is redeemed once and never echoed",
-  (open) =>
+  () =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* machine({
