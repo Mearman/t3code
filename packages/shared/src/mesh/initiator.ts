@@ -211,11 +211,24 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       }
       const ephemeralPrivateKey = drawEphemeralKey(options.crypto);
       if (isMeshInitiatorError(ephemeralPrivateKey)) return refuse(ephemeralPrivateKey);
-      const nk = createNkInitiatorWith({
-        responderStaticPublicKey: verified.staticPublicKey,
-        ephemeralPrivateKey,
-        primitives: options.crypto,
-      });
+      let nk: NkInitiator;
+      try {
+        nk = createNkInitiatorWith({
+          responderStaticPublicKey: verified.staticPublicKey,
+          ephemeralPrivateKey,
+          primitives: options.crypto,
+        });
+      } catch (error) {
+        // The ephemeral key's length is checked above and a certified key is always 32 bytes, so a refused input here is a certified static key no agreement can use (small order): the responder's bytes, signed by the identity it claims.
+        if (!isMeshProtocolError(error) || error.reason !== "invalid_input") throw error;
+        return refuse(
+          new MeshInitiatorError({
+            failure: "identity_refused",
+            detail: "The responder's certificate names a static key no key agreement can use.",
+          }),
+          "violation",
+        );
+      }
       phase = { step: "reply", nk };
       write(meshRecord(nk.writeFirst()));
     };

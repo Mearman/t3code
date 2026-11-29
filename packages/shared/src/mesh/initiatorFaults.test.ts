@@ -11,6 +11,7 @@ import {
 import { type MeshCrypto, nobleMeshCrypto } from "./crypto.ts";
 import { signMeshStaticKeyCertificate } from "./identity.ts";
 import {
+  certificateRecordFor,
   environmentId,
   failureOf,
   initiatorHooks,
@@ -52,13 +53,14 @@ function collectingMicrotaskErrors() {
 const bug = new Error("caller bug");
 
 describe("a fault on this side during the handshake", () => {
-  it("rejects typed and resets the transport when a primitive throws", async () => {
+  it("rejects typed and resets the transport when a primitive throws on this side's own input", async () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();
     serveResponder(b.transport, { ...pinned, features: 0 });
+    // Deriving this side's ephemeral public key reads nothing the responder sent; an agreement that throws is, by the provider contract, the responder's key refused.
     const crypto: MeshCrypto = {
       ...seededRandom().crypto,
-      x25519SharedSecret: () => {
+      x25519PublicKey: () => {
         throw new Error("native module failed");
       },
     };
@@ -205,6 +207,33 @@ describe("a fault on this side while reading the reply or the certificate", () =
     );
     expect({ failure, resets: a.resets }).toEqual({ failure: "internal", resets: ["local"] });
   });
+
+  it.each([
+    ["all zeros", new Uint8Array(32)],
+    ["the point u = 1", Uint8Array.from({ length: 32 }, (_, index) => (index === 0 ? 1 : 0))],
+  ])(
+    "is identity_refused, writing nothing, when the pinned identity certifies an unusable static key (%s)",
+    async (_name, staticPublicKey) => {
+      const pinned = pinnedResponder();
+      const { a, b } = memoryTransportPair();
+      serveResponder(b.transport, {
+        ...pinned,
+        features: 0,
+        certificate: certificateRecordFor({
+          identityPrivateKey: pinned.identity.privateKey,
+          staticPublicKey,
+        }),
+      });
+      const failure = await failureOf(
+        openInitiator(a.transport, pinned.identity.publicKey).opening,
+      );
+      expect({ failure, written: a.written.length, resets: a.resets }).toEqual({
+        failure: "identity_refused",
+        written: 0,
+        resets: ["violation"],
+      });
+    },
+  );
 
   it.each([
     ["a clock reading that is not whole seconds", { nowSeconds: NOW + 0.5 }],
