@@ -948,6 +948,27 @@ describe("a refused upgrade whose answer the parser refuses", () => {
     ]);
   });
 
+  it("carries no answer for a 101 whose framing the parser refuses", async () => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link
+      .accepted()
+      .then((far) =>
+        server(far).handshake(() =>
+          encoder.encode(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+          ),
+        ),
+      );
+    expect(
+      await connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }).then(
+        () => "no error",
+        (error: unknown) =>
+          isMeshWebSocketError(error) ? { reason: error.reason, answer: error.answer } : error,
+      ),
+    ).toEqual({ reason: "handshake_failed", answer: undefined });
+  });
+
   it("carries no answer for a 101 whose head is past the bound", async () => {
     const link = meshChannelPair();
     const { stream } = link.open();
