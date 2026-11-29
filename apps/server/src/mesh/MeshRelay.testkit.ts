@@ -31,6 +31,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import { closeNonPrivateNetworkConnections } from "../startupAccess.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { descriptorOf, layerLinkingEnvironment, servePeer } from "../peer/PeerLinks.testkit.ts";
 import { type DiscoveredEntry, trustDiscovered } from "./discoveredEnvironments.ts";
@@ -117,6 +118,8 @@ export const machine = (
           )
         : Layer.empty;
     const listener = NodeHttp.createServer();
+    // As `server.ts` serves a private-network-only listener: no connection from outside one.
+    if (options.privateNetworkOnly === true) yield* closeNonPrivateNetworkConnections(listener);
     // Only these two come from the linking side: settings, config and environment are the served.
     const linkSide = Layer.succeedContext(
       Context.make(PeerLinks.PeerLinks, links).pipe(
@@ -126,17 +129,25 @@ export const machine = (
         ),
       ),
     );
-    // Each check the keeper makes waits for `runCheck`, which returns once that check is done.
+    // Each check the keeper makes waits for `runCheck`, which returns once that check is done,
+    // and the keeper's clock moves only when `advanceKeeperClock` moves it.
     const checks = yield* Queue.unbounded<Deferred.Deferred<void>>();
     let lastCheck: Deferred.Deferred<void> | undefined;
+    let keeperMillis = 0;
+    const keeperEvents = yield* Queue.unbounded<"kept" | "closed">();
     const schedule = Layer.succeed(MeshStanding.MeshStandingSchedule, {
+      now: () => keeperMillis,
+      changed: (event) => Queue.offerUnsafe(keeperEvents, event),
       wait: () =>
         Effect.gen(function* () {
           if (lastCheck !== undefined) yield* Deferred.succeed(lastCheck, undefined);
           lastCheck = yield* Queue.take(checks);
         }),
     });
-
+    const advanceKeeperClock = (by: Duration.Duration) =>
+      Effect.sync(() => {
+        keeperMillis += Duration.toMillis(by);
+      });
     const runCheck = Effect.gen(function* () {
       const done = yield* Deferred.make<void>();
       yield* Queue.offer(checks, done);
@@ -202,6 +213,9 @@ export const machine = (
       relay,
       served,
       runCheck,
+      advanceKeeperClock,
+      /** Each time a channel it keeps opens or closes. */
+      keeperEvents,
     };
   });
 

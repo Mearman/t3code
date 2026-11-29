@@ -250,6 +250,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   meshDiscovery: Schema.optionalKey(Schema.Boolean),
   /** Serves the encrypted mesh channel, so a discovered machine can be trusted without https. */
   meshChannel: Schema.optionalKey(Schema.Boolean),
+  /** Carries channels for its linked machines now: `meshRelayEnabled` is on there. */
+  meshRelay: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
   issueLinkedThreads: Schema.optionalKey(Schema.Boolean),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */

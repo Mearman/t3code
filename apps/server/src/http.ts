@@ -63,6 +63,7 @@ import {
   failEnvironmentInternal,
 } from "./auth/http.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as ServerSettings from "./serverSettings.ts";
 import {
   browserApiCorsAllowedHeaders,
   browserApiCorsAllowedMethods,
@@ -393,11 +394,21 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   "metadata",
   Effect.fnUntraced(function* (handlers) {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    const settings = yield* ServerSettings.ServerSettingsService;
     return handlers.handle(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
-        return yield* serverEnvironment.getDescriptor;
+        const descriptor = yield* serverEnvironment.getDescriptor;
+        // Read per request: linked machines offer this one a kept channel only while it relays.
+        const current = yield* settings.getSettings.pipe(Effect.option);
+        const relaying =
+          Option.isSome(current) &&
+          current.value.linkedEnvironmentsEnabled &&
+          current.value.meshRelayEnabled;
+        return relaying
+          ? { ...descriptor, capabilities: { ...descriptor.capabilities, meshRelay: true } }
+          : descriptor;
       }, traceRelayRequest),
     );
   }),

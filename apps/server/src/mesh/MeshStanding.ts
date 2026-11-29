@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Streams a relay opens go to this server's listener.
 import type * as NodeHttp from "node:http";
 
+import type { EnvironmentId } from "@t3tools/contracts";
 import type { MeshChannel } from "@t3tools/shared/mesh/channel";
 import { signMeshInitiatorHello, verifyMeshInitiatorHello } from "@t3tools/shared/mesh/identity";
 import * as Clock from "effect/Clock";
@@ -10,7 +11,9 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -20,7 +23,7 @@ import { MeshInbound, markMeshStream } from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
 import * as MeshIdentity from "./MeshIdentity.ts";
 import { pinnedLinks } from "./MeshRelay.ts";
-import { MeshStreamSocket } from "./MeshStreamSocket.ts";
+import { type MeshStreamAddresses, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 /** The Node listener this server's HTTP routes run on, for streams that arrive inside channels. */
 export class MeshListener extends Context.Service<
@@ -44,15 +47,47 @@ export const MeshStandingLimits = Context.Reference("t3/mesh/MeshStanding/Limits
   }),
 });
 
-/** When the links are looked at: at once, then every `checkEvery`. Tests drive it by hand. */
+const utf8 = new TextEncoder();
+
+/**
+ * When the links are looked at and what the keeper's clock reads. By default: at once, then after
+ * `delay` (the next check or the next channel due to reopen), or as soon as a kept channel closes.
+ * Tests drive all of it by hand and hear `changed` each time a kept channel opens or closes.
+ */
+interface StandingSchedule {
+  /** The keeper's clock in milliseconds; the Effect clock when absent. */
+  readonly now?: () => number;
+  readonly wait: (
+    round: number,
+    delay: Duration.Duration,
+    woken: Effect.Effect<void>,
+  ) => Effect.Effect<void>;
+  readonly changed: (event: "kept" | "closed") => void;
+}
+
 export const MeshStandingSchedule = Context.Reference("t3/mesh/MeshStanding/Schedule", {
-  defaultValue: () => ({
-    wait: (round: number, every: Duration.Duration): Effect.Effect<void> =>
-      round === 0 ? Effect.void : Effect.sleep(every),
+  defaultValue: (): StandingSchedule => ({
+    wait: (round, delay, woken) =>
+      round === 0
+        ? Effect.void
+        : woken.pipe(Effect.timeoutOrElse({ duration: delay, orElse: () => Effect.void })),
+    changed: () => {},
   }),
 });
 
-const utf8 = new TextEncoder();
+/** The hello naming this machine in a channel whose handshake hash it is given. */
+export const meshHelloStatement =
+  (identityPrivateKey: Uint8Array, environmentId: EnvironmentId) => (handshakeHash: Uint8Array) =>
+    utf8.encode(
+      JSON.stringify(
+        signMeshInitiatorHello({
+          identityPrivateKey,
+          environmentId,
+          handshakeHash,
+        }),
+      ),
+    );
+
 const utf8Decoder = new TextDecoder();
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
@@ -60,13 +95,17 @@ interface Kept {
   channel: MeshChannel | undefined;
   failures: number;
   retryAtMillis: number;
+  /** Whether the machine said it relays, and until when that answer stands. */
+  relays: boolean | undefined;
+  relaysKnownUntilMillis: number;
 }
 
 /**
- * Keeps one outbound channel to each machine this one pinned that takes it as a relay, so a relay
- * can open streams down it when it has no route here. Each channel names this machine with a hello
- * bound to its handshake; streams the relay opens are served as this server's own, from no address.
- * The relay's idle close and lifetime apply, and this machine opens a fresh channel after.
+ * Keeps one outbound channel to each machine this one pinned that says it relays, so it can open
+ * streams down the channel when it has no route here. Each channel names this machine with a
+ * hello bound to its handshake; streams the relay opens are served as this server's own, from the
+ * ends of the connection the channel runs on. The relay's idle close and lifetime apply, and this
+ * machine opens a fresh channel after.
  */
 const keepChannels = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
@@ -77,9 +116,11 @@ const keepChannels = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const { server } = yield* MeshListener;
   const limits = yield* MeshStandingLimits;
+  const schedule = yield* MeshStandingSchedule;
   const clock = yield* Clock.Clock;
-  const now = () => clock.currentTimeMillisUnsafe();
+  const now = schedule.now ?? (() => clock.currentTimeMillisUnsafe());
   const kept = new Map<string, Kept>();
+  const woken = yield* Queue.unbounded<void>();
 
   const backoff = (failures: number) =>
     Math.min(
@@ -87,24 +128,15 @@ const keepChannels = Effect.gen(function* () {
       Duration.toMillis(limits.backoffFirst) * 2 ** Math.max(0, failures - 1),
     );
 
-  const accept = (streamId: number, channel: MeshChannel) => {
-    const stream = new MeshStreamSocket(channel);
+  const accept = (streamId: number, channel: MeshChannel, addresses: MeshStreamAddresses) => {
+    const stream = new MeshStreamSocket(channel, addresses);
     stream.attach(streamId);
     markMeshStream(stream, { server, relayed: false });
     server.emit("connection", stream);
     return stream.handlers;
   };
 
-  const statement = (handshakeHash: Uint8Array) =>
-    utf8.encode(
-      JSON.stringify(
-        signMeshInitiatorHello({
-          identityPrivateKey: identity.privateKey,
-          environmentId,
-          handshakeHash,
-        }),
-      ),
-    );
+  const statement = meshHelloStatement(identity.privateKey, environmentId);
 
   const keep = Effect.fn("MeshStanding.keep")(function* (fingerprint: string, state: Kept) {
     const answer = Deferred.makeUnsafe<boolean>();
@@ -120,6 +152,8 @@ const keepChannels = Effect.gen(function* () {
           if (state.channel !== channel) return;
           state.channel = undefined;
           state.retryAtMillis = Math.max(state.retryAtMillis, now() + backoff(state.failures));
+          schedule.changed("closed");
+          Queue.offerUnsafe(woken, undefined);
         },
       })
       .pipe(Effect.option);
@@ -131,9 +165,13 @@ const keepChannels = Effect.gen(function* () {
     const taken = yield* Deferred.await(answer).pipe(Effect.timeoutOption(limits.answerDeadline));
     if (Option.isSome(taken) && taken.value) {
       state.failures = 0;
+      schedule.changed("kept");
       return;
     }
+    // Refused or unanswered: not asked again, nor counted as a relay, until its answer is stale.
     state.retryAtMillis = now() + Duration.toMillis(limits.refusedWait);
+    state.relays = false;
+    state.relaysKnownUntilMillis = state.retryAtMillis;
     opened.value.close();
   });
 
@@ -145,19 +183,37 @@ const keepChannels = Effect.gen(function* () {
       (config.privateNetworkOnly !== true || current.meshRelayEnabled);
     const pinned = allowed ? yield* pinnedLinks(links) : [];
     const wanted = new Set<string>();
-    for (const { fingerprint } of pinned) {
+    for (const { fingerprint, environmentId: linked } of pinned) {
+      // Only machines that relay count towards the cap, so links that do not never crowd one out.
       if (wanted.size >= limits.maxRelays) break;
-      wanted.add(fingerprint);
-      const state = kept.get(fingerprint) ?? { channel: undefined, failures: 0, retryAtMillis: 0 };
+      const state = kept.get(fingerprint) ?? {
+        channel: undefined,
+        failures: 0,
+        retryAtMillis: 0,
+        relays: undefined,
+        relaysKnownUntilMillis: 0,
+      };
       kept.set(fingerprint, state);
+      if (state.relays === undefined || now() >= state.relaysKnownUntilMillis) {
+        const resolved = yield* links.resolve(linked).pipe(Effect.option);
+        // Unreached, it says nothing; it is asked again at the next check.
+        if (Option.isSome(resolved)) {
+          state.relays = resolved.value.capabilities.meshRelay === true;
+          state.relaysKnownUntilMillis = now() + Duration.toMillis(limits.refusedWait);
+        }
+      }
+      if (state.relays !== true) continue;
+      wanted.add(fingerprint);
       if (state.channel !== undefined || now() < state.retryAtMillis) continue;
       // Counted before it opens: a channel that closes at once backs off like one that failed.
       state.failures += 1;
       yield* keep(fingerprint, state);
     }
+    // What a link answered is kept while it is pinned, so a refusal is remembered.
+    const stillPinned = new Set(pinned.map((link) => link.fingerprint));
     for (const [fingerprint, state] of kept) {
       if (wanted.has(fingerprint)) continue;
-      kept.delete(fingerprint);
+      if (!stillPinned.has(fingerprint)) kept.delete(fingerprint);
       state.channel?.close();
     }
   }).pipe(Effect.ignore);
@@ -167,10 +223,18 @@ const keepChannels = Effect.gen(function* () {
       for (const state of kept.values()) state.channel?.close();
     }),
   );
-  const schedule = yield* MeshStandingSchedule;
+  // The next check: the usual interval, or sooner when a channel is due to be reopened before it.
+  const nextDelay = () => {
+    const due = [...kept.values()]
+      .filter((state) => state.relays === true && state.channel === undefined)
+      .map((state) => state.retryAtMillis - now());
+    return Duration.millis(
+      Math.max(0, Math.min(Duration.toMillis(limits.checkEvery), ...due)),
+    );
+  };
   yield* Effect.gen(function* () {
     for (let round = 0; ; round += 1) {
-      yield* schedule.wait(round, limits.checkEvery);
+      yield* schedule.wait(round, nextDelay(), Queue.take(woken));
       yield* check;
     }
   }).pipe(Effect.forkScoped);
@@ -184,6 +248,15 @@ const adoptChannels = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const paths = yield* MeshChannels.MeshChannelPaths;
   const settings = yield* ServerSettings.ServerSettingsService;
+  // Stopping relaying ends the routes it took, not only the ones it would take.
+  yield* settings.streamChanges.pipe(
+    Stream.runForEach((changed) =>
+      changed.linkedEnvironmentsEnabled && changed.meshRelayEnabled
+        ? Effect.void
+        : paths.closeInbound,
+    ),
+    Effect.forkScoped,
+  );
   return MeshInbound.of({
     hello: Effect.fn("MeshStanding.hello")(function* (input) {
       const current = yield* settings.getSettings.pipe(Effect.option);
