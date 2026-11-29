@@ -948,6 +948,63 @@ describe("a refused upgrade whose answer the parser refuses", () => {
     ]);
   });
 
+  it.each([
+    ["a chunk size that is not hex", "zz\r\n"],
+    ["a chunk size past the body bound", "ffffffffffffffffff\r\n"],
+  ])(
+    "carries a refused answer's retry-after when %s arrives with its head",
+    async (_name, body) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      void link
+        .accepted()
+        .then((far) =>
+          server(far).handshake(() =>
+            encoder.encode(
+              `HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nTransfer-Encoding: chunked\r\n\r\n${body}`,
+            ),
+          ),
+        );
+      const result = await connectMeshWebSocket(stream, {
+        url: URL_,
+        random: countingRandom().random,
+      }).then(
+        () => "no error",
+        (error: unknown) =>
+          isMeshWebSocketError(error)
+            ? { reason: error.reason, status: error.answer?.status, headers: error.answer?.headers }
+            : error,
+      );
+      expect(result).toMatchObject({ reason: "handshake_failed", status: 503 });
+      expect(result).toHaveProperty("headers", expect.arrayContaining([["retry-after", "7"]]));
+    },
+  );
+
+  it.each([
+    [
+      "a 100 with both framings",
+      "HTTP/1.1 100 Continue\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ],
+    [
+      "a 103 with a repeated content-length",
+      "HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+    ],
+  ])(
+    "carries no answer for %s, which is an interim response and not the answer",
+    async (_name, answer) => {
+      const link = meshChannelPair();
+      const { stream } = link.open();
+      void link.accepted().then((far) => server(far).handshake(() => encoder.encode(answer)));
+      expect(
+        await connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }).then(
+          () => "no error",
+          (error: unknown) =>
+            isMeshWebSocketError(error) ? { reason: error.reason, answer: error.answer } : error,
+        ),
+      ).toEqual({ reason: "handshake_failed", answer: undefined });
+    },
+  );
+
   it("carries no answer for a 101 whose framing the parser refuses", async () => {
     const link = meshChannelPair();
     const { stream } = link.open();

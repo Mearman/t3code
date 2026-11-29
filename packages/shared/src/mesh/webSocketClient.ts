@@ -108,7 +108,7 @@ function closePayload(code: number, reason: Uint8Array = EMPTY): Uint8Array {
 }
 
 /**
- * Opens a WebSocket over `stream` with the RFC 6455 handshake. A refusal of the caller's own options (`invalid_input`) comes before anything is sent and leaves the stream the caller's, as `sendMeshHttpRequest` does; every other failure resets it. A failure says why: `handshake_failed` only when the server answered with something other than a valid WebSocket handshake (with the status and headers in `answer` when it answered with a status other than 101), `stream_failed` when the stream went away first, and `aborted` when the caller's signal ended it.
+ * Opens a WebSocket over `stream` with the RFC 6455 handshake. A refusal of the caller's own options (`invalid_input`) comes before anything is sent and leaves the stream the caller's, as `sendMeshHttpRequest` does; every other failure resets it. A failure says why: `handshake_failed` only when the server answered with something other than a valid WebSocket handshake (with the status and headers in `answer` when it answered with a final status other than 101), `stream_failed` when the stream went away first, and `aborted` when the caller's signal ended it.
  */
 export async function connectMeshWebSocket(
   stream: ByteStream,
@@ -155,7 +155,7 @@ export async function connectMeshWebSocket(
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   }).catch((error: unknown) => {
     if (!isMeshHttpError(error)) throw error;
-    // A status other than 101 whose framing the parser refused is still a refusal with a known answer.
+    // The parser carries a final head it read before refusing that response's framing or body; any status but 101 is still a refusal with a known answer.
     const answer =
       error.head !== undefined && error.head.status !== 101
         ? { status: error.head.status, headers: error.head.headers }

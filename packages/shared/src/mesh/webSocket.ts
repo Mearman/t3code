@@ -60,7 +60,7 @@ const MeshWebSocketRefusal = Schema.Struct({
 export type MeshWebSocketRefusal = typeof MeshWebSocketRefusal.Type;
 
 /**
- * A WebSocket handshake, frame or call failed; `closeCode` is what the connection fails with. `answer` is set exactly when the server answered the upgrade with an HTTP status other than 101 whose status line and fields the parser could read (`handshake_failed`), including an answer whose body framing it refuses, so a caller can tell a refused credential (401), a fault (500) or a busy machine (503, with its `retry-after`) from a peer that cannot speak WebSocket.
+ * A WebSocket handshake, frame or call failed; `closeCode` is what the connection fails with. `answer` is set exactly when the server answered the upgrade with a final HTTP status other than 101 (not an interim 1xx) whose status line and fields the parser could read (`handshake_failed`), including an answer whose framing or body the parser then refuses, so a caller can tell a refused credential (401), a fault (500) or a busy machine (503, with its `retry-after`) from a peer that cannot speak WebSocket.
  */
 export class MeshWebSocketError extends Schema.TaggedError<MeshWebSocketError>()(
   "MeshWebSocketError",
