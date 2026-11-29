@@ -123,8 +123,8 @@ export interface MeshRouteFailure {
   readonly url: string;
 }
 
-// An impostor and a certificate past its date both mean this identity was not reached.
-const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFailure => {
+/** What a link reports for each way the initiator failed: an impostor and a certificate past its date both mean the approved identity was not reached. */
+export const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFailure => {
   switch (failure) {
     case "identity_refused":
     case "certificate_expired":
