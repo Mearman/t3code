@@ -105,8 +105,15 @@ const make = Effect.gen(function* () {
   const heard = yield* Ref.make<ReadonlyMap<string, DiscoveredEntry>>(new Map());
   // Channels reach what was heard here; turning discovery off forgets it, and so the routes.
   yield* channels.setRoutes(() => [...Ref.getUnsafe(heard).values()]);
-  const lastAnswer = yield* Ref.make(0);
-  const lastWrite = yield* Ref.make(0);
+  // Monotonic times, so a wall-clock step never holds back an answer or a save; none yet at first.
+  const lastAnswer = yield* Ref.make<bigint | undefined>(undefined);
+  const lastWrite = yield* Ref.make<bigint | undefined>(undefined);
+  /** Whether `spacing` has passed on the monotonic clock since `since`, or nothing came before. */
+  const spaced = (since: bigint | undefined, spacing: Duration.Duration) =>
+    Effect.map(
+      Clock.monotonicTimeNanos,
+      (now) => since === undefined || now - since >= Duration.toNanosUnsafe(spacing),
+    );
   // Set when what was heard changed without a write, so the next sweep saves it.
   const unsaved = yield* Ref.make(false);
   const session = yield* Ref.make(Option.none<Session>());
@@ -121,7 +128,7 @@ const make = Effect.gen(function* () {
 
   const persist = Effect.gen(function* () {
     yield* Ref.set(unsaved, false);
-    yield* Ref.set(lastWrite, yield* Clock.currentTimeMillis);
+    yield* Ref.set(lastWrite, yield* Clock.monotonicTimeNanos);
     yield* writeDiscoveredFile(config.stateDir, [...(yield* Ref.get(heard)).values()]);
   }).pipe(
     Effect.provideContext(files),
@@ -186,9 +193,8 @@ const make = Effect.gen(function* () {
     if (packet === undefined) return;
     const nowMillis = yield* Clock.currentTimeMillis;
     if (packet.type === "query") {
-      const previous = yield* Ref.get(lastAnswer);
-      if (nowMillis - previous < Duration.toMillis(QUERY_ANSWER_SPACING)) return;
-      yield* Ref.set(lastAnswer, nowMillis);
+      if (!(yield* spaced(yield* Ref.get(lastAnswer), QUERY_ANSWER_SPACING))) return;
+      yield* Ref.set(lastAnswer, yield* Clock.monotonicTimeNanos);
       return yield* announce;
     }
     const verified = verifyMeshPresence(packet.presence, Math.floor(nowMillis / 1000));
@@ -219,9 +225,8 @@ const make = Effect.gen(function* () {
     if (after === before) return;
     yield* Ref.set(heard, after);
     // A newcomer is saved at once unless the file was just written; the sweep saves the rest.
-    const spaced =
-      nowMillis - (yield* Ref.get(lastWrite)) >= Duration.toMillis(MESH_DISCOVERED_SAVE_SPACING);
-    yield* previous === undefined && spaced ? persist : Ref.set(unsaved, true);
+    const saveNow = yield* spaced(yield* Ref.get(lastWrite), MESH_DISCOVERED_SAVE_SPACING);
+    yield* previous === undefined && saveNow ? persist : Ref.set(unsaved, true);
   });
 
   const handlers: MeshDiscoveryTransport.MeshDiscoveryHandlers = {
