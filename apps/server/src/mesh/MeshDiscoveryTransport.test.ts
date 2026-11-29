@@ -59,9 +59,10 @@ describe("discovery source filter", () => {
 });
 
 /**
- * Options for a transport on real sockets. The kernel picks each receiver's port as it binds, since
- * a port chosen beforehand can be taken before then, and `port` says which it picked. Bridge facts
- * are left out so the transport reads the interfaces these tests chose, whatever sysfs says.
+ * Options for real sockets. The kernel picks each receiver's port as it binds, since one chosen
+ * beforehand can be taken first, and `port` says which. Receivers bind unshared: between sharing
+ * sockets Linux can pick a port already held. Bridge facts are empty, so sysfs plays no part in
+ * which interfaces the transport reads.
  */
 const realSockets = () => {
   const receivers = new Map<NodeDgram.SocketType, NodeDgram.Socket>();
@@ -70,8 +71,9 @@ const realSockets = () => {
       port: 0,
       readBridges: () => Effect.succeed(NO_LINUX_BRIDGES),
       createSocket: (socketOptions: NodeDgram.SocketOptions) => {
-        const socket = NodeDgram.createSocket(socketOptions);
-        if (socketOptions.reuseAddr === true) receivers.set(socketOptions.type, socket);
+        const receiver = socketOptions.reuseAddr === true;
+        const socket = NodeDgram.createSocket({ ...socketOptions, reuseAddr: false });
+        if (receiver) receivers.set(socketOptions.type, socket);
         return socket;
       },
     },
@@ -92,20 +94,20 @@ const sendFrom = (address: string, to: string, port: number, text: string) =>
     socket.bind({ address, port: 0 }, () => socket.send(Buffer.from(text), port, to, done));
   });
 
-/** This machine's first IPv4 address the transport reads from, as the test host has one. */
+/**
+ * This machine's first IPv4 address on a real network that the transport reads from, as the test
+ * host has one. A container bridge is no such network, and can rewrite the source of a datagram sent
+ * to its own address.
+ */
 const hostInterface = () => {
-  // A tunnel does not loop a datagram to its own address back, so none is chosen.
-  for (const { name, entries, tunnel } of realInterfaceGroups(
-    NodeOS.networkInterfaces(),
-    "linux",
-  )) {
+  for (const { name, entries } of realInterfaceGroups(NodeOS.networkInterfaces(), "linux")) {
     const found = entries.find(
       (entry) =>
         entry.family === "IPv4" &&
         !entry.internal &&
         acceptsDiscoverySource(entry.address, [entry]),
     );
-    if (!tunnel && found !== undefined) return { name, entry: found };
+    if (found !== undefined) return { name, entry: found };
   }
   throw new Error("The test host has no IPv4 interface on a real network.");
 };
