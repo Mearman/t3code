@@ -1292,6 +1292,33 @@ describe("mesh socket failures", () => {
     },
   );
 
+  it("refuses a socket offering a subprotocol that is not a token, as a request the caller got wrong", async () => {
+    const { machine, transport } = setup();
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: ["not a token"],
+      signal: new AbortController().signal,
+    });
+    expect(await failureOf(socket)).toBe("invalid_request");
+  });
+
+  it("fails a socket whose random source fails once its channel is open, as random_failed", async () => {
+    const random = seededRandom(9);
+    let failing = false;
+    const { machine, transport } = setup({
+      randomBytes: (length) => {
+        if (failing) throw new Error("no entropy");
+        return random.randomBytes(length);
+      },
+    });
+    await transport.fetch(`${machine.origin}/`);
+    failing = true;
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: new AbortController().signal,
+    });
+    expect(await failureOf(socket)).toBe("random_failed");
+  });
+
   it("rejects a socket aborted during its upgrade with the signal's reason", async () => {
     const { machine, network, transport } = setup();
     const counted = countingSignal();
