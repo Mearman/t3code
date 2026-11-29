@@ -410,7 +410,10 @@ export default defineConfig(({ command }) => {
                   // Keep the client's Host: OAuth metadata, cookie Origin checks and DPoP proofs
                   // all compare against the URL the client used.
                   changeOrigin: false,
-                  ...(prefix === "/ws" || prefix === "/api" ? { ws: true } : {}),
+                  // `/.well-known` carries the mesh channel's WebSocket for browsers.
+                  ...(prefix === "/ws" || prefix === "/api" || prefix === "/.well-known"
+                    ? { ws: true }
+                    : {}),
                 },
               ]),
             ),
