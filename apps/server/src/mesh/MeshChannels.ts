@@ -131,6 +131,7 @@ export const initiatorFailure = (failure: MeshInitiatorFailure): MeshChannelFail
       return "identity_refused";
     case "closed":
     case "random_failed":
+    case "internal":
       return "unreachable";
   }
 };

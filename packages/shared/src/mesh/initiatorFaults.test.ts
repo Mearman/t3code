@@ -1,0 +1,265 @@
+import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
+
+import { createMeshRecordReader, MESH_FEATURE_KEEPALIVE, meshRecord } from "./channel.ts";
+import { type MeshCrypto, nobleMeshCrypto } from "./crypto.ts";
+import { signMeshStaticKeyCertificate } from "./identity.ts";
+import {
+  environmentId,
+  failureOf,
+  initiatorHooks,
+  memoryTransportPair,
+  NOW,
+  openInitiator,
+  pinnedResponder,
+  seededRandom,
+  serveResponder,
+} from "./initiator.testkit.ts";
+import { createNkResponder } from "./noise.ts";
+import type { MeshRecordTransport } from "./transport.ts";
+
+const encoder = new TextEncoder();
+const EMPTY = new Uint8Array(0);
+const silentStream = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
+
+/** Runs microtasks as usual, collecting what any of them throws instead of letting it escape. */
+function collectingMicrotaskErrors() {
+  const errors: Array<unknown> = [];
+  const original = queueMicrotask;
+  const spy = vi.spyOn(globalThis, "queueMicrotask").mockImplementation((task) =>
+    original(() => {
+      try {
+        task();
+      } catch (error) {
+        errors.push(error);
+      }
+    }),
+  );
+  return { errors, [Symbol.dispose]: () => spy.mockRestore() };
+}
+
+const bug = new Error("caller bug");
+
+describe("a fault on this side during the handshake", () => {
+  it("rejects typed and resets the transport when a primitive throws", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    const crypto: MeshCrypto = {
+      ...seededRandom().crypto,
+      x25519SharedSecret: () => {
+        throw new Error("native module failed");
+      },
+    };
+    const failure = await failureOf(
+      openInitiator(a.transport, pinned.identity.publicKey, { crypto }).opening,
+    );
+    expect({ failure, written: a.written.length, resets: a.resets }).toEqual({
+      failure: "internal",
+      written: 0,
+      resets: ["local"],
+    });
+  });
+
+  it("rejects typed and resets the transport when the keepalive timer throws", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: MESH_FEATURE_KEEPALIVE });
+    const failure = await failureOf(
+      openInitiator(a.transport, pinned.identity.publicKey, {
+        every: () => {
+          throw new Error("timer bug");
+        },
+      }).opening,
+    );
+    expect({ failure, resets: a.resets }).toEqual({ failure: "internal", resets: ["local"] });
+  });
+
+  it("fails random_failed, writing nothing, when the source gives something other than bytes", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    // A JavaScript caller can hand back anything: here something of the right length that is no Uint8Array.
+    const notBytes = (length: number) =>
+      new Proxy(new Uint8Array(length), { getPrototypeOf: () => Array.prototype });
+    const failure = await failureOf(
+      openInitiator(a.transport, pinned.identity.publicKey, { crypto: nobleMeshCrypto(notBytes) })
+        .opening,
+    );
+    expect({ failure, written: a.written.length, resets: a.resets }).toEqual({
+      failure: "random_failed",
+      written: 0,
+      resets: ["local"],
+    });
+  });
+
+  it("fails closed when the first message cannot be written", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    const failing: MeshRecordTransport = {
+      read: () => a.transport.read(),
+      write: () => Promise.reject(new Error("gone")),
+      reset: (reason) => a.transport.reset(reason),
+    };
+    expect(await failureOf(openInitiator(failing, pinned.identity.publicKey).opening)).toBe(
+      "closed",
+    );
+  });
+});
+
+describe("a hook that throws", () => {
+  it.each([
+    ["onDrain", "drain"],
+    ["onTicket", "ticket abc"],
+  ] as const)("in %s leaves the channel open and surfaces as the caller's", async (hook, text) => {
+    using microtasks = collectingMicrotaskErrors();
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    let refused: () => void = () => {};
+    const noticeRefused = new Promise<void>((resolve) => {
+      refused = resolve;
+    });
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) =>
+        served.channel.open("control", encoder.encode(text), {
+          ...silentStream,
+          reset: () => refused(),
+        }),
+    });
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+      [hook]: () => {
+        throw bug;
+      },
+    }).opening;
+    await noticeRefused;
+    await Promise.resolve();
+    expect({ closed: channel.closed, resets: a.resets, errors: microtasks.errors }).toEqual({
+      closed: false,
+      resets: [],
+      errors: [bug],
+    });
+  });
+
+  it("in onClose after a violation still resets the transport, and surfaces as the caller's", async () => {
+    using microtasks = collectingMicrotaskErrors();
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) =>
+        served.raw({ type: "pong", streamId: 0, data: new Uint8Array(8) }),
+    });
+    let closeCalled: () => void = () => {};
+    const closing = new Promise<void>((resolve) => {
+      closeCalled = resolve;
+    });
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+      onClose: () => {
+        closeCalled();
+        throw bug;
+      },
+    }).opening;
+    await closing;
+    await Promise.resolve();
+    expect({ closed: channel.closed, resets: a.resets, errors: microtasks.errors }).toEqual({
+      closed: true,
+      resets: ["violation"],
+      errors: [bug],
+    });
+  });
+});
+
+describe("what the responder sends", () => {
+  it("is read as a notice only on a control stream", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const heard = initiatorHooks();
+    let refusals = 0;
+    let allRefused: () => void = () => {};
+    const refused = new Promise<void>((resolve) => {
+      allRefused = resolve;
+    });
+    const counting = {
+      ...silentStream,
+      reset: () => {
+        refusals += 1;
+        if (refusals === 2) allRefused();
+      },
+    };
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        served.channel.open("http", encoder.encode("drain"), counting);
+        served.channel.open("http", encoder.encode("ticket abc"), counting);
+      },
+    });
+    await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
+    await refused;
+    expect({ drains: heard.heard.drains, tickets: heard.heard.tickets }).toEqual({
+      drains: 0,
+      tickets: [],
+    });
+  });
+
+  it("is refused as a certificate when longer than the certificate bound, unread", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const certificate = signMeshStaticKeyCertificate({
+      identityPrivateKey: pinned.identity.privateKey,
+      environmentId,
+      staticPublicKey: pinned.staticKey.publicKey,
+      notAfter: NOW + 60,
+    });
+    // A genuine certificate padded past the bound with whitespace JSON ignores.
+    const padded = encoder.encode(`${JSON.stringify(certificate)}${" ".repeat(1024)}`);
+    serveResponder(b.transport, { ...pinned, certificate: meshRecord(padded), features: 0 });
+    const failure = await failureOf(openInitiator(a.transport, pinned.identity.publicKey).opening);
+    expect({ failure, written: a.written.length }).toEqual({
+      failure: "identity_refused",
+      written: 0,
+    });
+  });
+
+  it.each([1, 2, 3])("offers nothing in a reply payload of %i bytes", async (length) => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    void b.transport.write(pinned.certificate);
+    void (async () => {
+      const chunk = await b.transport.read();
+      const [first] = createMeshRecordReader().push(chunk ?? EMPTY);
+      if (first === undefined) return;
+      const responder = createNkResponder({ staticKey: pinned.staticKey });
+      responder.readFirst(first);
+      void b.transport.write(
+        meshRecord(responder.writeSecond(new Uint8Array(length).fill(0xff)).message),
+      );
+    })();
+    const { opening, heard } = openInitiator(a.transport, pinned.identity.publicKey);
+    await opening;
+    expect(heard.heard.timers).toEqual([]);
+  });
+});
+
+describe("closing the channel here", () => {
+  it("runs onClose and resets the transport once, however often it is called", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const heard = initiatorHooks();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard })
+      .opening;
+    channel.close();
+    channel.close();
+    await heard.closed;
+    await Promise.resolve();
+    expect({ closes: heard.heard.closes, resets: a.resets }).toEqual({
+      closes: [undefined],
+      resets: ["local"],
+    });
+  });
+});

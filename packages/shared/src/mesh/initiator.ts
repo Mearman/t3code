@@ -25,6 +25,8 @@ const MeshInitiatorFailure = Schema.Literals([
   "closed",
   /** The random-bytes function threw, or gave other than the bytes asked for. */
   "random_failed",
+  /** Something on this side threw during the handshake: a primitive, the timer or the transport. */
+  "internal",
 ]);
 export type MeshInitiatorFailure = typeof MeshInitiatorFailure.Type;
 
@@ -63,6 +65,11 @@ export interface MeshInitiatorOptions {
   readonly onClose: (channel: MeshChannel, violation: unknown) => void;
 }
 
+// Each hook runs in its own microtask, so one that throws can neither be read as the responder's violation nor stop the channel's own bookkeeping; its error surfaces as the caller's, as a throwing event listener's does.
+const callHook = (hook: () => void) => queueMicrotask(hook);
+
+const describeError = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
 const KEY_BYTES = 32;
 const TICKET_NOTICE = "ticket ";
 const decoder = new TextDecoder();
@@ -74,7 +81,14 @@ function drawEphemeralKey(crypto: MeshCrypto): Uint8Array | MeshInitiatorError {
   } catch (cause) {
     return new MeshInitiatorError({
       failure: "random_failed",
-      detail: `The random-bytes function threw: ${cause instanceof Error ? cause.message : String(cause)}`,
+      detail: `The random-bytes function threw: ${describeError(cause)}`,
+    });
+  }
+  // The type promises bytes, but a JavaScript caller can hand back anything.
+  if (!(bytes instanceof Uint8Array)) {
+    return new MeshInitiatorError({
+      failure: "random_failed",
+      detail: "The random-bytes function gave something other than a Uint8Array.",
     });
   }
   if (bytes.length !== KEY_BYTES) {
@@ -93,7 +107,7 @@ type Phase =
   | { readonly step: "done" };
 
 /**
- * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, and `drain` and `ticket` notices reach the caller. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport.
+ * Opens the mesh channel as its initiator over any transport. It reads the responder's certificate and uses only a static key the pinned identity certified for the environment; until that verifies, it writes nothing, and then only the first handshake message. A certificate whose signature does not verify is `identity_refused` whatever its dates, so only the identity's own certificate can be `certificate_expired`. Features are what the encrypted reply offered; keepalives run only when offered. Every stream the responder opens is refused once read, and `drain` and `ticket` notices reach the caller. Resolves with the channel, or rejects with `MeshInitiatorError` after resetting the transport, whatever throws on the way: a primitive, the timer or the transport is `internal`. Hooks run in their own microtasks, so a hook that throws is the caller's error and never the responder's violation.
  */
 export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshChannel> {
   const { transport } = options;
@@ -102,25 +116,63 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
     let phase: Phase = { step: "certificate" };
     // A function, not a test of `phase` inline: the hooks below change it, which narrowing cannot see.
     const finished = () => phase.step === "done";
+    let settled = false;
     let stopKeepalive: (() => void) | undefined;
 
     const refuse = (error: MeshInitiatorError, reason?: "violation") => {
       phase = { step: "done" };
-      transport.reset(reason);
+      settled = true;
       reject(error);
+      transport.reset(reason);
+    };
+
+    // Anything that throws outside the channel's own handling ends here. Before the channel is handed over it fails the opening; after, only a caller's transport can throw, and its error is the caller's.
+    const fault = (cause: unknown) => {
+      if (settled)
+        return callHook(() => {
+          throw cause;
+        });
+      stopKeepalive?.();
+      phase = { step: "done" };
+      settled = true;
+      reject(
+        isMeshInitiatorError(cause)
+          ? cause
+          : new MeshInitiatorError({
+              failure: "internal",
+              detail: `The handshake failed on this side: ${describeError(cause)}`,
+            }),
+      );
+      try {
+        transport.reset();
+      } catch (error) {
+        callHook(() => {
+          throw error;
+        });
+      }
+    };
+
+    const contained = (step: () => void) => {
+      try {
+        step();
+      } catch (cause) {
+        fault(cause);
+      }
     };
 
     const write = (record: Uint8Array<ArrayBuffer>) => {
-      transport.write(record).catch((cause: unknown) => {
-        if (phase.step === "open") return phase.channel.close();
-        if (phase.step === "done") return;
-        refuse(
-          new MeshInitiatorError({
-            failure: "closed",
-            detail: `The transport failed during the handshake: ${String(cause)}`,
-          }),
-        );
-      });
+      transport.write(record).catch((cause: unknown) =>
+        contained(() => {
+          if (phase.step === "open") return phase.channel.close();
+          if (phase.step === "done") return;
+          refuse(
+            new MeshInitiatorError({
+              failure: "closed",
+              detail: `The transport failed during the handshake: ${String(cause)}`,
+            }),
+          );
+        }),
+      );
     };
 
     const readCertificate = (record: Uint8Array) => {
@@ -174,13 +226,14 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         role: "initiator",
         features,
         write,
-        onMissed: options.onMissed,
+        onMissed: () => callHook(options.onMissed),
         accept: (_streamId, kind, head) => {
           if (kind === "control") {
             const notice = decoder.decode(head);
-            if (notice === "drain") options.onDrain();
+            if (notice === "drain") callHook(options.onDrain);
             else if (notice.startsWith(TICKET_NOTICE)) {
-              options.onTicket(notice.slice(TICKET_NOTICE.length));
+              const ticket = notice.slice(TICKET_NOTICE.length);
+              callHook(() => options.onTicket(ticket));
             }
           }
           return undefined;
@@ -188,8 +241,8 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         onClose: (violation) => {
           stopKeepalive?.();
           phase = { step: "done" };
+          callHook(() => options.onClose(channel, violation));
           transport.reset(violation === undefined ? undefined : "violation");
-          options.onClose(channel, violation);
         },
       });
       phase = { step: "open", channel };
@@ -197,6 +250,7 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
       if ((features & MESH_FEATURE_KEEPALIVE) !== 0) {
         stopKeepalive = options.every(MESH_KEEPALIVE_INTERVAL_MS, () => channel.keepaliveTick());
       }
+      settled = true;
       resolve(channel);
     };
 
@@ -241,6 +295,6 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         }
       }
     };
-    void pump();
+    pump().catch(fault);
   });
 }
