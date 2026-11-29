@@ -1,3 +1,4 @@
+import type { MeshPrimitives } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
 import {
   createNkInitiatorCore,
@@ -36,11 +37,21 @@ export interface NkInitiator {
 export function createNkInitiator(options: {
   readonly responderStaticPublicKey: Uint8Array;
 }): NkInitiator {
-  const core = createNkInitiatorCore({
-    prologue: MESH_NOISE_PROLOGUE,
+  return createNkInitiatorWith({
     responderStaticPublicKey: options.responderStaticPublicKey,
     ephemeralPrivateKey: randomNoisePrivateKey(),
   });
+}
+
+/**
+ * `createNkInitiator` with its ephemeral private key given, drawn by the caller from the platform's random-bytes function, and its primitives given, so nothing in the handshake reads a global.
+ */
+export function createNkInitiatorWith(options: {
+  readonly responderStaticPublicKey: Uint8Array;
+  readonly ephemeralPrivateKey: Uint8Array;
+  readonly primitives?: MeshPrimitives;
+}): NkInitiator {
+  const core = createNkInitiatorCore({ prologue: MESH_NOISE_PROLOGUE, ...options });
   return { writeFirst: () => core.writeFirst(EMPTY), readSecond: core.readSecond };
 }
 

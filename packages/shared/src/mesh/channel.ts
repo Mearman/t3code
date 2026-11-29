@@ -455,3 +455,6 @@ export function createMeshChannel(options: {
     close: () => close(undefined),
   };
 }
+
+/** What the shared initiator (`initiator.ts`) builds its handshake from. */
+export { decodeFeatures as decodeMeshFeatures, parseCertificate as parseMeshCertificate };
