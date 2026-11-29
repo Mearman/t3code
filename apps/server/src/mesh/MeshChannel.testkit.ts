@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - A raw initiator speaks to the route over a socket.
 import * as NodeNet from "node:net";
-import * as NodeTimers from "node:timers";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import {
@@ -393,18 +392,6 @@ export const rawChannel = (
           );
         }),
     ),
-  );
-
-/** Whether the connection closed within `ms` of real time, whatever the test clock says. */
-export const closesWithin = (raw: RawChannel, ms: number) =>
-  Effect.promise(() =>
-    Promise.race([
-      raw.closed.then(() => true),
-      new Promise<boolean>((settle) =>
-        // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
-        NodeTimers.setTimeout(() => settle(false), ms).unref(),
-      ),
-    ]),
   );
 
 /** Sends one HTTP/1.1 request on a new stream of `channel`; resolves with the whole response. */

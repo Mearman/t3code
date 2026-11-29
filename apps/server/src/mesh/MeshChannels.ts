@@ -193,9 +193,9 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
             transport: handshake.transport,
             role: "initiator",
             features: handshake.features,
-            // Unbounded, unlike the responder's outbox: stream data waits on the peer's credit, and
-            // the rest are a few small control frames, since a PING here closes the channel and
-            // this side never answers one. So what queues is bounded by credit already.
+            // Unbounded, unlike the responder's outbox: stream data waits on the peer's credit, a
+            // PING here closes the channel, and the only other replies the peer can provoke are
+            // refusals of its OPENs, capped at MESH_MAX_REFUSED_STREAMS before the channel closes.
             write: (bytes) => {
               socket.write(bytes);
             },
@@ -528,25 +528,40 @@ export class MeshChannels extends Context.Service<
   }
 >()("t3/mesh/MeshChannels") {}
 
+/** Runs `tick` every `ms` on the layer's clock, as a fiber, until the returned cancel runs. */
+const everyOnClock = (
+  ms: number,
+  tick: () => void,
+  runFork: <A, E>(effect: Effect.Effect<A, E>) => Fiber.Fiber<A, E>,
+) => {
+  const fiber = runFork(
+    Effect.sleep(Duration.millis(ms)).pipe(Effect.andThen(Effect.sync(tick)), Effect.forever),
+  );
+  return () => {
+    runFork(Fiber.interrupt(fiber));
+  };
+};
+
+/**
+ * When each channel's keepalive check runs: `everyOnClock` unless a test supplies a schedule it
+ * steps by hand, so a check runs exactly when the test says, with no clock to settle.
+ */
+export const MeshKeepaliveSchedule = Context.Reference("t3/mesh/MeshChannels/KeepaliveSchedule", {
+  defaultValue: () => everyOnClock,
+});
+
 /** The channels; `layerHttpClient` is the client that sends mesh origins through them. */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const clock = yield* Clock.Clock;
     const failures = yield* PubSub.unbounded<MeshRouteFailure>();
-    // Keepalive ticks run as fibers on this layer's clock, so tests drive them with TestClock.
+    const schedule = yield* MeshKeepaliveSchedule;
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     let routes: () => ReadonlyArray<MeshRouteEntry> = () => [];
     const channels = makeMeshChannels({
       routes: () => routes(),
       nowSeconds: () => Math.floor(clock.currentTimeMillisUnsafe() / 1000),
-      every: (ms, tick) => {
-        const fiber = runFork(
-          Effect.sleep(Duration.millis(ms)).pipe(Effect.andThen(Effect.sync(tick)), Effect.forever),
-        );
-        return () => {
-          runFork(Fiber.interrupt(fiber));
-        };
-      },
+      every: (ms, tick) => schedule(ms, tick, runFork),
       onRouteFailed: (failure) => {
         PubSub.publishUnsafe(failures, failure);
       },

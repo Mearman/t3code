@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - A proxy that can go dark stands in for a dead route.
 import * as NodeNet from "node:net";
-import * as NodeTimers from "node:timers";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import {
@@ -13,18 +12,17 @@ import {
 } from "@t3tools/shared/mesh/keepalive";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { expect, it } from "@effect/vitest";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import {
   certified,
-  closesWithin,
   entryFor,
   linking,
   meshSettings,
@@ -33,6 +31,7 @@ import {
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 import { MeshChannelLimits } from "./MeshChannelRoute.ts";
+import { MeshKeepaliveSchedule } from "./MeshChannels.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
@@ -96,9 +95,6 @@ const darkeningProxy = (url: string) =>
       }),
   );
 
-// Real time a closed connection has to show it is closed; the idle limit runs on the test clock.
-const SETTLE_MS = 2_000;
-
 /** Settles true with the socket's next bytes, false if it closes first: an event, not a wait. */
 const nextData = (socket: NodeNet.Socket) =>
   Effect.promise(
@@ -109,26 +105,6 @@ const nextData = (socket: NodeNet.Socket) =>
         socket.once("close", () => resolve(false));
       }),
   );
-
-/** Moves the test clock in steps no longer than one interval, so each tick runs and re-arms. */
-const advance = (ms: number) =>
-  Effect.gen(function* () {
-    for (let left = ms; left > 0; left -= MESH_KEEPALIVE_INTERVAL_MS) {
-      yield* TestClock.adjust(Duration.millis(Math.min(left, MESH_KEEPALIVE_INTERVAL_MS)));
-      yield* settle;
-    }
-  });
-
-/**
- * Lets fibers the clock just woke run to their next sleep: a few turns of the event loop, which
- * the layer's fibers are scheduled on, with no time passing on either clock.
- */
-const settle = Effect.gen(function* () {
-  for (let turn = 0; turn < 5; turn += 1) {
-    yield* Effect.yieldNow;
-    yield* Effect.promise(() => new Promise<void>((resolve) => NodeTimers.setImmediate(resolve)));
-  }
-});
 
 const LONG_ANONYMOUS = {
   ...MeshChannelLimits.defaultValue().anonymous,
@@ -158,39 +134,51 @@ const machine = (features?: number) =>
   });
 
 /**
- * The test clock, counting the keepalive sleeps pending on it: one per channel whose keepalive is
- * running, so a keepalive left behind by a closed channel shows.
+ * A keepalive schedule the test steps by hand: each channel's check runs exactly when `tick` is
+ * called, never on a clock. It records the interval each was given, and which are still running.
  */
-const countingClock = Effect.gen(function* () {
-  const base = yield* Clock.Clock;
-  let pending = 0;
-  const clock: Clock.Clock = {
-    currentTimeMillisUnsafe: () => base.currentTimeMillisUnsafe(),
-    currentTimeMillis: base.currentTimeMillis,
-    currentTimeNanosUnsafe: () => base.currentTimeNanosUnsafe(),
-    currentTimeNanos: base.currentTimeNanos,
-    monotonicTimeNanosUnsafe: () => base.monotonicTimeNanosUnsafe(),
-    monotonicTimeNanos: base.monotonicTimeNanos,
-    sleep: (duration) =>
-      Duration.toMillis(duration) === MESH_KEEPALIVE_INTERVAL_MS
-        ? Effect.suspend(() => {
-            pending += 1;
-            return base.sleep(duration).pipe(Effect.ensuring(Effect.sync(() => (pending -= 1))));
-          })
-        : base.sleep(duration),
+const handSchedule = () => {
+  const running = new Set<() => void>();
+  const intervals: Array<number> = [];
+  const idleWaiters: Array<() => void> = [];
+  const schedule = (ms: number, tick: () => void) => {
+    intervals.push(ms);
+    running.add(tick);
+    return () => {
+      running.delete(tick);
+      if (running.size === 0) for (const settle of idleWaiters.splice(0)) settle();
+    };
   };
-  return { clock, pending: () => pending };
-});
+  return {
+    schedule,
+    intervals,
+    running: () => running.size,
+    /** Settles once no channel's check is running, as when the last channel has closed. */
+    idle: () =>
+      Effect.promise(
+        () =>
+          new Promise<void>((settle) => {
+            if (running.size === 0) settle();
+            else idleWaiters.push(settle);
+          }),
+      ),
+    /** One check on every running channel, as one interval passing; a check may stop its own. */
+    tick: () => {
+      for (const check of running) check();
+    },
+  };
+};
 
 const initiator = Effect.gen(function* () {
-  const counting = yield* countingClock;
-  const a = yield* linking(laptop).pipe(Effect.provideService(Clock.Clock, counting.clock));
-  const seen: Array<{ readonly fingerprint: string; readonly url: string }> = [];
+  const ticks = handSchedule();
+  const a = yield* linking(laptop).pipe(
+    Effect.provideService(MeshKeepaliveSchedule, ticks.schedule),
+  );
+  const failures = yield* Queue.unbounded<{ readonly fingerprint: string; readonly url: string }>();
   yield* a.channels.routeFailures.pipe(
-    Stream.runForEach((failure) => Effect.sync(() => seen.push(failure))),
+    Stream.runForEach((failure) => Queue.offer(failures, failure)),
     Effect.forkScoped,
   );
-  yield* settle;
   const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
   const get = (fingerprint: string) =>
     Effect.promise(() =>
@@ -199,7 +187,7 @@ const initiator = Effect.gen(function* () {
         () => 0,
       ),
     );
-  return { a, seen, get, keepalivesRunning: counting.pending };
+  return { a, ticks, failures, get };
 });
 
 it("states the keepalive interval and miss limit a deployment relies on", () => {
@@ -209,31 +197,35 @@ it("states the keepalive interval and miss limit a deployment relies on", () => 
   ]);
 });
 
-it.effect("a dark route is reported once, after exactly the miss limit, then reopened fresh", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const m = yield* machine();
-      const i = yield* initiator;
-      yield* i.a.channels.setRoutes(() => [m.entry]);
-      expect(yield* i.get(m.entry.fingerprint)).toBe(200);
-      m.proxy.setDark(true);
-      // The first check sees the answer just read; each later one pings and hears nothing.
-      const reportAt = (STATED_MAX_MISSES + 2) * STATED_INTERVAL_MS;
-      yield* advance(reportAt - 1);
-      expect(i.seen).toEqual([]);
-      yield* advance(1);
-      expect(i.seen).toEqual([
-        { fingerprint: meshIdentityFingerprint(m.identity.publicKey), url: m.proxy.url },
-      ]);
-      // Reported once, and the channel is gone: the next request opens a new connection.
-      yield* advance(10 * MESH_KEEPALIVE_INTERVAL_MS);
-      expect(i.seen).toHaveLength(1);
-      m.proxy.setDark(false);
-      expect(m.proxy.connections()).toBe(1);
-      expect(yield* i.get(m.entry.fingerprint)).toBe(200);
-      expect(m.proxy.connections()).toBe(2);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+it.effect(
+  "a dark route is reported once, after the miss limit, and the next request reopens it",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const m = yield* machine();
+        const i = yield* initiator;
+        yield* i.a.channels.setRoutes(() => [m.entry]);
+        expect(yield* i.get(m.entry.fingerprint)).toBe(200);
+        // Each channel's check runs at the stated interval.
+        expect(i.ticks.intervals).toEqual([STATED_INTERVAL_MS]);
+        m.proxy.setDark(true);
+        // The first check sees the answer just read; each later one pings and hears nothing.
+        for (let tick = 0; tick < STATED_MAX_MISSES + 1; tick += 1) i.ticks.tick();
+        expect(i.ticks.running()).toBe(1);
+        i.ticks.tick();
+        // Reported, and its keepalive stopped with the channel.
+        expect(yield* Queue.take(i.failures)).toEqual({
+          fingerprint: meshIdentityFingerprint(m.identity.publicKey),
+          url: m.proxy.url,
+        });
+        expect(i.ticks.running()).toBe(0);
+        m.proxy.setDark(false);
+        expect(m.proxy.connections()).toBe(1);
+        expect(yield* i.get(m.entry.fingerprint)).toBe(200);
+        expect(m.proxy.connections()).toBe(2);
+        expect(yield* Queue.size(i.failures)).toBe(0);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("a channel closed for another reason stops its keepalive and reports nothing", () =>
@@ -243,25 +235,26 @@ it.effect("a channel closed for another reason stops its keepalive and reports n
       const i = yield* initiator;
       yield* i.a.channels.setRoutes(() => [m.entry]);
       expect(yield* i.get(m.entry.fingerprint)).toBe(200);
-      // The responder closes every channel when linking turns off there.
-      const closed = Effect.promise(
-        () =>
-          new Promise<void>((resolve) => {
-            for (const socket of m.proxy.sockets) socket.once("close", () => resolve());
-          }),
+      expect(i.ticks.running()).toBe(1);
+      const sockets = [...m.proxy.sockets];
+      const closed = Promise.all(
+        sockets.map(
+          (socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())),
+        ),
       );
-      expect(i.keepalivesRunning()).toBe(1);
+      // The responder closes every channel when linking turns off there.
       yield* m.settings.setLinking(false);
-      yield* closed;
-      yield* advance((STATED_MAX_MISSES + 2) * 4 * MESH_KEEPALIVE_INTERVAL_MS);
-      expect(i.seen).toEqual([]);
-      expect(i.keepalivesRunning()).toBe(0);
+      yield* Effect.promise(() => closed);
+      // The initiator's channel closes, and its check stops with it.
+      yield* i.ticks.idle();
+      for (let tick = 0; tick < (STATED_MAX_MISSES + 2) * 4; tick += 1) i.ticks.tick();
+      expect(yield* Queue.size(i.failures)).toBe(0);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(
-  "a responder that offers no keepalive is never sent one, so a dark route is never reported",
+  "a responder that offers no keepalive is never sent one, and runs no keepalive check",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -269,9 +262,10 @@ it.effect(
         const i = yield* initiator;
         yield* i.a.channels.setRoutes(() => [m.entry]);
         expect(yield* i.get(m.entry.fingerprint)).toBe(200);
+        expect(i.ticks.running()).toBe(0);
         m.proxy.setDark(true);
-        yield* advance((STATED_MAX_MISSES + 2) * 4 * MESH_KEEPALIVE_INTERVAL_MS);
-        expect(i.seen).toEqual([]);
+        for (let tick = 0; tick < (STATED_MAX_MISSES + 2) * 4; tick += 1) i.ticks.tick();
+        expect(yield* Queue.size(i.failures)).toBe(0);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -280,21 +274,21 @@ it.effect("routes that fail while their reader is busy are all reported, none dr
   Effect.scoped(
     Effect.gen(function* () {
       const machines = [yield* machine(), yield* machine(), yield* machine()];
-      const a = yield* linking(laptop);
+      const ticks = handSchedule();
+      const a = yield* linking(laptop).pipe(
+        Effect.provideService(MeshKeepaliveSchedule, ticks.schedule),
+      );
       // A reader that holds the first report until every route has failed.
       const gate = yield* Deferred.make<void>();
-      const seen: Array<string> = [];
+      const seen = yield* Queue.unbounded<string>();
       yield* a.channels.routeFailures.pipe(
         Stream.runForEach((failure) =>
-          Effect.sync(() => seen.push(failure.url)).pipe(
-            Effect.andThen(
-              Effect.suspend(() => (seen.length === 1 ? Deferred.await(gate) : Effect.void)),
-            ),
+          Queue.offer(seen, failure.url).pipe(
+            Effect.andThen(Effect.suspend(() => Deferred.await(gate))),
           ),
         ),
         Effect.forkScoped,
       );
-      yield* settle;
       yield* a.channels.setRoutes(() => machines.map((m) => m.entry));
       const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
       for (const m of machines) {
@@ -306,10 +300,40 @@ it.effect("routes that fail while their reader is busy are all reported, none dr
         expect(status).toBe(200);
         m.proxy.setDark(true);
       }
-      yield* advance((STATED_MAX_MISSES + 2) * MESH_KEEPALIVE_INTERVAL_MS);
+      for (let tick = 0; tick < STATED_MAX_MISSES + 2; tick += 1) ticks.tick();
+      const first = yield* Queue.take(seen);
       yield* Deferred.succeed(gate, undefined);
-      yield* settle;
-      expect(new Set(seen)).toEqual(new Set(machines.map((m) => m.proxy.url)));
+      const rest = [yield* Queue.take(seen), yield* Queue.take(seen)];
+      expect(new Set([first, ...rest])).toEqual(new Set(machines.map((m) => m.proxy.url)));
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("by default a dark route is reported on the layer's clock, at the stated interval", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* machine();
+      const a = yield* linking(laptop);
+      const failures = yield* Queue.unbounded<string>();
+      yield* a.channels.routeFailures.pipe(
+        Stream.runForEach((failure) => Queue.offer(failures, failure.url)),
+        Effect.forkScoped,
+      );
+      yield* a.channels.setRoutes(() => [m.entry]);
+      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+      const status = yield* Effect.promise(() =>
+        meshFetch(`${meshOriginFor(m.entry.fingerprint)}/.well-known/t3/environment`).then(
+          (response) => response.status,
+        ),
+      );
+      expect(status).toBe(200);
+      m.proxy.setDark(true);
+      // One check finds the answer just read, then one ping per check for the miss limit.
+      const reportAt = (STATED_MAX_MISSES + 2) * STATED_INTERVAL_MS;
+      yield* TestClock.adjust(Duration.millis(reportAt - 1));
+      expect(yield* Queue.size(failures)).toBe(0);
+      yield* TestClock.adjust(Duration.millis(1));
+      expect(yield* Queue.take(failures)).toBe(m.proxy.url);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -335,7 +359,7 @@ it.effect("keepalives alone do not hold an idle channel open", () =>
         if (!(yield* answered)) break;
         yield* TestClock.adjust(step);
       }
-      expect(yield* closesWithin(raw, SETTLE_MS)).toBe(true);
+      yield* Effect.promise(() => raw.closed);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
