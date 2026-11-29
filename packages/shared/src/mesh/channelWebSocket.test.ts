@@ -183,6 +183,26 @@ describe("the WebSocket transport", () => {
     ]);
   });
 
+  it("closes non-buffer data with 4003 where the page has no SharedArrayBuffer, as an ordinary browser page has not", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "SharedArrayBuffer");
+    Reflect.deleteProperty(globalThis, "SharedArrayBuffer");
+    try {
+      for (const data of ["text", new Blob([Uint8Array.of(1)]), null]) {
+        const { ws, closes } = socket();
+        const read = ws.transport.read();
+        ws.message(data);
+        await expect(read).rejects.toMatchObject({ reason: "text_message" });
+        expect(closes).toEqual([MeshWebSocketCloseCode.textMessage]);
+      }
+      const { ws } = socket();
+      ws.message(Uint8Array.of(7).buffer);
+      expect(await ws.transport.read()).toEqual(Uint8Array.of(7));
+    } finally {
+      if (descriptor !== undefined)
+        Object.defineProperty(globalThis, "SharedArrayBuffer", descriptor);
+    }
+  });
+
   it("closes with 4003 on data it cannot read synchronously, never reading it as empty", async () => {
     const { ws, closes } = socket();
     const read = ws.transport.read();
