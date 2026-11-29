@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
-import { vi } from "vite-plus/test";
+import { countCopies } from "./copies.testkit.ts";
 
 import {
   buildHttpRequestHead,
@@ -670,26 +670,12 @@ describe("framing edge cases a lenient reader gets wrong", () => {
       ...bytes(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`),
       ...body,
     ]);
-    const set = vi.spyOn(Uint8Array.prototype, "set");
-    const slice = vi.spyOn(Uint8Array.prototype, "slice");
-    try {
-      const events = response().push(input);
-      const copied =
-        set.mock.calls.reduce((total, [source]) => total + lengthOf(source), 0) +
-        slice.mock.results.reduce((total, result) => total + lengthOf(result.value), 0);
-      expect(
-        events
-          .filter((event) => event.type === "body")
-          .reduce((total, event) => total + (event.type === "body" ? event.data.length : 0), 0),
-      ).toBe(body.length);
-      // Only the head is copied, into the line buffer.
-      expect(copied).toBeLessThan(body.length);
-    } finally {
-      set.mockRestore();
-      slice.mockRestore();
-    }
+    // Only the head is copied, into the line buffer.
+    const { result: events } = countCopies(body.length - 1, () => response().push(input));
+    expect(
+      events
+        .filter((event) => event.type === "body")
+        .reduce((total, event) => total + (event.type === "body" ? event.data.length : 0), 0),
+    ).toBe(body.length);
   });
 });
-
-const lengthOf = (value: unknown) =>
-  value instanceof Uint8Array || Array.isArray(value) ? value.length : 0;
