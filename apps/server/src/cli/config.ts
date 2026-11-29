@@ -29,7 +29,7 @@ import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
-import { defaultPrivateNetworkHost } from "../startupAccess.ts";
+import { defaultPrivateNetworkHost, readUnstableIpv6 } from "../startupAccess.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
 
 const modeFlag = Flag.Literals("mode", ServerConfig.RuntimeMode.literals).pipe(
@@ -437,9 +437,12 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
           Effect.orElseSucceed(() => false),
         ));
   const networkInterfaces = yield* HostProcess.NetworkInterfaces;
+  const hostPlatform = yield* HostProcess.Platform;
+  const unstableIpv6 =
+    privateNetworkOnly && hostPlatform === "linux" ? yield* readUnstableIpv6() : new Set<string>();
   const host = Option.getOrElse(explicitHost, () =>
     privateNetworkOnly
-      ? defaultPrivateNetworkHost(networkInterfaces)
+      ? defaultPrivateNetworkHost(networkInterfaces, hostPlatform, unstableIpv6)
       : mode === "desktop"
         ? "127.0.0.1"
         : undefined,

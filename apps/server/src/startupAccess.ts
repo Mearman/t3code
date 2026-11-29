@@ -7,6 +7,7 @@ import {
   formatHostForUrl,
   isPrivateNetworkHost,
   isSharedAddressSpaceHost,
+  canonicalIpv6,
   isUniqueLocalIpv6,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
@@ -15,6 +16,7 @@ import { QrCode } from "@t3tools/shared/qrCode";
 import { buildPairingAppLink } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
@@ -49,7 +51,7 @@ export const isLoopbackHost = (host: string | undefined): boolean => {
  * as `br0` or `vmbr0` carries the LAN address, so it stays listed.
  */
 const VIRTUAL_INTERFACE =
-  /^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|lxcbr|lxdbr|bridge[1-9]\d\d|awdl|llw|cilium|kube-ipvs|weave|nebula|zt|vxlan|geneve|tunl|incus|lxc|lxd|vmnet)/;
+  /^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|lxcbr|lxdbr|bridge[1-9]\d\d|awdl|llw|cilium|kube-ipvs|weave|nebula|zt|vxlan|geneve|tunl|incus|lxc|lxd)/;
 
 // VirtualBox and VMware host-only adapters on Windows. Their names are mutable; Linux bridges can inherit these MACs.
 const WINDOWS_HOST_ADAPTER_MAC = /^(0a:00:27|00:50:56:c0:00):/i;
@@ -153,14 +155,57 @@ export const acceptsPrivateNetworkConnection = (socket: {
       address !== undefined && (isPrivateNetworkAddress(address) || isPrivateIpv6Address(address)),
   );
 
+// IFA_F_TEMPORARY, IFA_F_DADFAILED, IFA_F_DEPRECATED and IFA_F_TENTATIVE: addresses that rotate
+// daily, linger for days after rotating, or cannot yet be used.
+const UNSTABLE_IPV6_FLAGS = 0x01 | 0x08 | 0x20 | 0x40;
+
 /**
- * The host a private-network service binds: every IPv4 and IPv6 interface (`::`, which also takes
- * IPv4 peers as mapped addresses) where the host has IPv6 on a network, else every IPv4 one. The
- * connection gate decides who is served either way.
+ * The IPv6 addresses the kernel flags as temporary, deprecated or tentative, in canonical form,
+ * from `/proc/net/if_inet6` (address, index, prefix length, scope, flags, name per line). Only
+ * Linux says so: Node's interface data does not, so elsewhere a held temporary address can be
+ * listed until the interface drops it.
  */
-export const defaultPrivateNetworkHost = (interfaces: NetworkInterfacesMap): string =>
-  Object.values(interfaces).some((entries) =>
-    entries?.some((entry) => entry.family === "IPv6" && !entry.internal),
+export const readUnstableIpv6 = Effect.fn("startupAccess.readUnstableIpv6")(function* (
+  path = "/proc/net/if_inet6",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
+  const unstable = new Set<string>();
+  for (const line of text.split("\n")) {
+    const [hex, , , , flags] = line.trim().split(/\s+/u);
+    if (hex === undefined || hex.length !== 32 || flags === undefined) continue;
+    if ((Number.parseInt(flags, 16) & UNSTABLE_IPV6_FLAGS) === 0) continue;
+    const groups = hex.match(/.{4}/gu);
+    const canonical = groups === null ? null : canonicalIpv6(groups.join(":"));
+    if (canonical !== null) unstable.add(canonical);
+  }
+  return unstable;
+});
+
+const isStableUniqueLocal = (address: string, unstable: ReadonlySet<string>): boolean => {
+  const canonical = canonicalIpv6(address);
+  return isUniqueLocalIpv6(address) && (canonical === null || !unstable.has(canonical));
+};
+
+/**
+ * The service binds `::` only when a real, non-tunnel interface holds a stable unique-local
+ * address at start, else `0.0.0.0`: a `::` listener completes TCP handshakes with any routable
+ * IPv6 peer before the gate closes them. A unique-local address that arrives later needs a restart.
+ */
+export const defaultPrivateNetworkHost = (
+  interfaces: NetworkInterfacesMap,
+  platform: NodeJS.Platform,
+  unstable: ReadonlySet<string> = new Set(),
+): string =>
+  realInterfaceGroups(interfaces, platform).some(
+    ({ entries, tunnel }) =>
+      !tunnel &&
+      entries.some(
+        (entry) =>
+          entry.family === "IPv6" &&
+          !entry.internal &&
+          isStableUniqueLocal(entry.address, unstable),
+      ),
   )
     ? "::"
     : "0.0.0.0";
@@ -221,14 +266,21 @@ const loopbackAddressFor = (host: string | undefined): string =>
   host !== undefined && normalizeHost(host) === "::" ? "::1" : "127.0.0.1";
 
 /** The origin a browser on this machine uses to reach a server bound to `host`. */
-export const resolveLocalOrigin = (host: string | undefined, port: number): string =>
-  `http://${formatHostForUrl(host && !isWildcardHost(host) ? normalizeHost(host) : loopbackAddressFor(host))}:${port}`;
+export const resolveLocalOrigin = (
+  host: string | undefined,
+  port: number,
+  privateNetworkOnly = false,
+): string =>
+  // The service's dual-stack `::` listener also takes 127.0.0.1, so its origin stays IPv4 and the
+  // browser state saved under it survives the default host change.
+  `http://${formatHostForUrl(privateNetworkOnly ? "127.0.0.1" : host && !isWildcardHost(host) ? normalizeHost(host) : loopbackAddressFor(host))}:${port}`;
 
 const resolveHeadlessConnectionHost = (
   host: string | undefined,
   interfaces: NetworkInterfacesMap,
   privateNetworkOnly: boolean,
   platform: NodeJS.Platform,
+  unstable: ReadonlySet<string>,
 ): string => {
   if (!host) {
     return loopbackAddressFor(host);
@@ -258,14 +310,17 @@ const resolveHeadlessConnectionHost = (
     return externalIpv4.address;
   }
   if (privateNetworkOnly) {
-    // An IPv6-only network has no IPv4 address to give, and a unique-local one is private.
-    const privateIpv6 = interfaceEntries.find(
-      (entry) =>
-        !entry.internal &&
-        isIpv6Family(entry.family) &&
-        isUniqueLocalIpv6(entry.address) &&
-        !(platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)),
-    );
+    // An IPv6-only network has no IPv4 address to give: use a stable unique-local address of a real,
+    // non-tunnel interface, by the rule discovery and direct endpoints share.
+    const privateIpv6 = realInterfaceGroups(interfaces, platform)
+      .filter(({ tunnel }) => !tunnel)
+      .flatMap(({ entries }) => entries)
+      .find(
+        (entry) =>
+          isIpv6Family(entry.family) &&
+          !entry.internal &&
+          isStableUniqueLocal(entry.address, unstable),
+      );
     return privateIpv6 ? normalizeHost(privateIpv6.address) : loopbackAddressFor(host);
   }
 
@@ -282,6 +337,8 @@ export const resolveHeadlessConnectionString = (
     readonly interfaces?: NetworkInterfacesMap;
     readonly privateNetworkOnly?: boolean | undefined;
     readonly platform: NodeJS.Platform;
+    /** Canonical IPv6 addresses the kernel flags as temporary or deprecated; see `readUnstableIpv6`. */
+    readonly unstableIpv6?: ReadonlySet<string>;
   },
 ): string => {
   const connectionHost = resolveHeadlessConnectionHost(
@@ -289,6 +346,7 @@ export const resolveHeadlessConnectionString = (
     options.interfaces ?? NodeOS.networkInterfaces(),
     options.privateNetworkOnly === true,
     options.platform,
+    options.unstableIpv6 ?? new Set(),
   );
   return `http://${formatHostForUrl(connectionHost)}:${port}`;
 };
