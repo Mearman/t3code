@@ -166,6 +166,9 @@ const ridesFirstChannel = (a: Linking, identity: MeshIdentityKeyPair, tap: Tap) 
 /** A delay per chunk far above a loaded machine's handshake jitter, for routes meant to be equal. */
 const EQUAL_PATH_MS = 40;
 
+/** Measuring rounds that give an open route's price its full window of handshakes. */
+const PRICING_ROUNDS = 3;
+
 const bytesSent = (tap: { readonly sent: ReadonlyArray<Buffer> }) =>
   tap.sent.reduce((total, chunk) => total + chunk.length, 0);
 
@@ -237,15 +240,46 @@ it.effect("reopens at the best route once the machine ends a channel at its life
 it.effect("measures the active route over its open channel, without another handshake", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine();
+      // Long-lived, so the machine's idle limit does not end the channel between rounds.
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
       const live = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, live.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
+      // Its price first takes a full window of handshakes; after that only its channel is checked.
+      for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
+      const priced = live.connections();
       const sent = bytesSent(live);
-      for (let round = 0; round < 3; round++) yield* nextRound(a);
-      expect(live.connections()).toBe(1);
+      // Rounds inside the re-pricing interval, which alone would handshake it again.
+      const rounds =
+        Math.floor(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS) - PRICING_ROUNDS;
+      for (let round = 0; round < rounds; round++) yield* nextRound(a);
+      expect(live.connections()).toBe(priced);
       expect(bytesSent(live)).toBeGreaterThan(sent);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("prices the open route fully even while other routes take the whole budget", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const live = yield* tapTo(b.url);
+      // As many other routes as the burst, all announced from the start, so each round has more
+      // routes due than the budget earns.
+      const others = yield* Effect.forEach(Array.from({ length: MESH_ROUTE_PROBE_BURST }), () =>
+        tapTo(b.url),
+      );
+      const entry = yield* entryFor(box, identity, live.url, ...others.map((tap) => tap.url));
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // The open route reaches a full window of handshakes within that many rounds, and is
+      // handshaken again once its price is older than the re-pricing interval.
+      for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
+      expect(live.connections()).toBe(PRICING_ROUNDS);
+      const repriceRounds = Math.ceil(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS);
+      for (let round = 0; round < repriceRounds; round++) yield* nextRound(a);
+      expect(live.connections()).toBeGreaterThan(PRICING_ROUNDS);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -260,18 +294,24 @@ it.effect("spends the handshake budget on the other routes, not on the open chan
       );
       const entry = yield* entryFor(box, identity, live.url, ...others.map((tap) => tap.url));
       yield* a.channels.setRoutes(() => [entry]);
-      // The request opens the channel; the round after it spends the whole burst on the others.
       expect(yield* askThrough(a, identity)).toBe(200);
-      yield* a.channels.probe;
-      const dialled = () => others.reduce((total, tap) => total + tap.connections(), 0);
-      expect(dialled()).toBe(MESH_ROUTE_PROBE_BURST);
-
-      // One interval earns this many handshakes, and every route is due again; the open channel's
-      // route comes first, so a check charged to the budget would take one of them.
+      // The opening dial is its first sample; the rounds after give it the rest of its window.
+      for (let round = 0; round < PRICING_ROUNDS - 1; round++) yield* nextRound(a);
+      // Inside the re-pricing interval each round earns this many handshakes, every one spent on
+      // the others; checking the open channel takes none, and opens nothing over its route.
       const earned = Math.floor(MESH_ROUTE_PROBE_INTERVAL_MS / MESH_ROUTE_PROBE_REFILL_MS);
-      yield* nextRound(a);
-      expect(dialled()).toBe(MESH_ROUTE_PROBE_BURST + earned);
-      expect(live.connections()).toBe(1);
+      const dialled = () => others.reduce((total, tap) => total + tap.connections(), 0);
+      const priced = live.connections();
+      // The layer's own ticks may price it as early as its second tick, so of the rounds inside
+      // the re-pricing interval, two fewer than it holds are safely clear of its next handshake.
+      const rounds = Math.floor(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS) - 2;
+      expect(rounds).toBeGreaterThanOrEqual(2);
+      const before = dialled();
+      for (let round = 0; round < rounds; round++) yield* nextRound(a);
+      // Over the window, exactly as earned: per round the layer's own ticks can split a share
+      // between neighbours, but not the total. A check charged to the budget would take one.
+      expect(dialled() - before).toBe(earned * rounds);
+      expect(live.connections()).toBe(priced);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -392,7 +432,11 @@ it.effect("fails a request stuck on the only route once that route is found down
 it.effect("lets a request in flight finish on the old route when a cheaper one takes over", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      // No keepalive, whose pings a held reply would leave unanswered: only the chooser moves it.
+      const { identity, b, a } = yield* routedMachine(
+        { ...LONG_LIVED, features: 0 },
+        { quickProbe: true },
+      );
       // Each chunk takes this long each way over the slow route, so the fast one is clearly
       // cheaper.
       const slow = yield* tapTo(b.url, { delayMs: 40 });
@@ -400,14 +444,21 @@ it.effect("lets a request in flight finish on the old route when a cheaper one t
       let entries = [yield* entryFor(box, identity, slow.url)];
       yield* a.channels.setRoutes(() => entries);
       expect(yield* askThrough(a, identity)).toBe(200);
-
+      // The slow route's price is settled first; the fast one is then priced one handshake short
+      // of a full window, so it cannot take over yet.
+      for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
       entries = [yield* entryFor(box, identity, slow.url, fast.url)];
+      for (let round = 0; round < PRICING_ROUNDS - 1; round++) yield* nextRound(a);
+      const beforeSwitch = bytesSent(fast);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      expect(bytesSent(fast)).toBe(beforeSwitch);
+
+      // A request is held on the slow route while the fast one's last handshake makes it cheaper.
       slow.hold();
       const held = slow.held();
       const inFlight = yield* Effect.forkChild(askThrough(a, identity));
       yield* Effect.promise(() => held);
-      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_SWITCH_DWELL_MS));
-      yield* a.channels.probe;
+      yield* nextRound(a);
       const before = bytesSent(fast);
       slow.release();
       const ended = yield* exitWithin(inFlight, SETTLE_MS);
@@ -429,6 +480,8 @@ it.effect("measures nothing for a machine no request has used lately", () =>
       expect(yield* askThrough(a, identity)).toBe(200);
 
       yield* TestClock.adjust(MeshChannels.MESH_IN_USE_WINDOW);
+      // Rounds run one at a time, so this waits out any the clock jump started while still in use.
+      yield* a.channels.probe;
       const connections = live.connections();
       const sent = bytesSent(live);
       yield* nextRound(a);
@@ -715,6 +768,26 @@ it.effect("keeps routing state for a bounded number of machines, dropping idle o
       expect(dark.connections()).toBe(before + 1);
     }),
   ),
+);
+
+it.effect("measures a machine again once a request uses it after its window lapsed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine({ features: 0 });
+      const live = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      yield* TestClock.adjust(MeshChannels.MESH_IN_USE_WINDOW);
+      yield* a.channels.probe;
+      // A request puts it back in use, so the next round measures it again.
+      expect(yield* askAfterClose(a, identity)).toBe(200);
+      const sent = bytesSent(live);
+      const connections = live.connections();
+      yield* nextRound(a);
+      expect(bytesSent(live) + live.connections()).toBeGreaterThan(sent + connections);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("keeps reaching a machine at an address that worked after its announcement lapses", () =>
