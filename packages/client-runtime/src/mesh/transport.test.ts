@@ -910,6 +910,38 @@ describe("mesh tickets", () => {
     expect((await next).status).toBe(200);
   });
 
+  it("never lets a save that answers after its bound overwrite a newer ticket", async () => {
+    let saves = 0;
+    let releaseFirst: () => void = () => {};
+    const machine = meshMachine();
+    const { clock, network, tickets, transport } = setup({
+      machine,
+      store: (memory) => ({
+        ...memory,
+        save: (fingerprint, ticket) => {
+          saves += 1;
+          if (saves > 1) return memory.save(fingerprint, ticket);
+          return new Promise<void>((resolve) => {
+            releaseFirst = () => void memory.save(fingerprint, ticket).then(resolve);
+          });
+        },
+      }),
+    });
+    await transport.fetch(`${machine.origin}/`);
+    network.served[0]?.notice("ticket t-1");
+    await settle();
+    clock.fire(MESH_TICKET_STORE_TIMEOUT_MS);
+    network.served[0]?.notice("ticket t-2");
+    await settle();
+    releaseFirst();
+    await settle();
+    expect(tickets.stored.get(machine.fingerprint)?.ticket).toBe("t-2");
+  });
+
+  it("bounds a store call within a route's own handshake bound", () => {
+    expect(MESH_TICKET_STORE_TIMEOUT_MS).toBeLessThan(MESH_CHANNEL_OPEN_TIMEOUT_MS);
+  });
+
   it("keeps working when the failure callback itself throws", async () => {
     let loads = 0;
     const machine = meshMachine();

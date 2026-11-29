@@ -206,33 +206,36 @@ export function createMeshClientTransport(
   const reportStoreFailure = (error: unknown) =>
     queueMicrotask(() => options.onTicketStoreFailure(error));
   /**
-   * Runs ticket store calls one after another, so a ticket saved while an old one is being forgotten survives. A call that fails, throws or does not answer within the store bound is reported and resolves undefined, and the next call still runs.
+   * Runs ticket store calls strictly one after another: each starts only once the one before it has really answered, however late, so a ticket saved while an old one is being forgotten survives and no late answer overwrites a later call's. The caller waits at most the store bound: a call that fails, throws or has not answered by then is reported once and resolves undefined, so an opening goes on without the ticket. A store that never answers holds later store calls, never an opening.
    */
   const ticketCall = <A>(call: () => Promise<A>): Promise<A | undefined> => {
-    const result = ticketCalls.then(
-      () =>
-        new Promise<A | undefined>((resolve) => {
-          const cancel = after(options.every, MESH_TICKET_STORE_TIMEOUT_MS, () => {
-            reportStoreFailure(new Error("The ticket store did not answer in time."));
-            resolve(undefined);
-          });
-          Promise.resolve()
-            .then(call)
-            .then(
-              (value) => {
-                cancel();
-                resolve(value);
-              },
-              (error: unknown) => {
-                cancel();
-                reportStoreFailure(error);
-                resolve(undefined);
-              },
-            );
-        }),
+    const run = ticketCalls.then(call);
+    ticketCalls = run.then(
+      () => undefined,
+      () => undefined,
     );
-    ticketCalls = result;
-    return result;
+    return new Promise<A | undefined>((resolve) => {
+      let settled = false;
+      const settle = (value: A | undefined, failure?: { readonly error: unknown }) => {
+        if (settled) return;
+        settled = true;
+        if (failure !== undefined) reportStoreFailure(failure.error);
+        resolve(value);
+      };
+      const cancel = after(options.every, MESH_TICKET_STORE_TIMEOUT_MS, () =>
+        settle(undefined, { error: new Error("The ticket store did not answer in time.") }),
+      );
+      run.then(
+        (value) => {
+          cancel();
+          settle(value);
+        },
+        (error: unknown) => {
+          cancel();
+          settle(undefined, { error });
+        },
+      );
+    });
   };
 
   // Route failures that came from the pinned machine itself, which end the opening as they are.
