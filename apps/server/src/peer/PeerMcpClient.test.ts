@@ -19,7 +19,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -446,4 +446,69 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     yield* Deferred.succeed(answer, undefined);
     expect(yield* Fiber.join(waiting)).toEqual({ modes: "approval-required/plan" });
   }),
+);
+
+/** One `probe` call through `callAt` at a resolved address, answered by `http`. */
+const probeAt = Effect.fn(function* (http: HttpClient.HttpClient) {
+  const box = descriptorOf("environment-box", "Box");
+  const context = yield* Layer.build(
+    PeerMcpClient.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(HttpClient.HttpClient, http),
+          Layer.mock(PeerLinks.PeerLinks)({ recordOutcome: () => Effect.void }),
+        ),
+      ),
+    ),
+  );
+  return yield* Context.get(context, PeerMcpClient.PeerMcpClient).callAt(
+    {
+      link: {
+        environmentId: box.environmentId,
+        label: box.label,
+        urls: ["https://peer.example"],
+        access: "auto",
+        linkedAt: DateTime.makeUnsafe(0),
+        expiresAt: DateTime.makeUnsafe(1),
+        lastReachedAt: null,
+        lastError: null,
+      },
+      url: "https://peer.example",
+      token: "fixture",
+      capabilities: box.capabilities,
+    },
+    {
+      tool: "probe",
+      arguments: {},
+      limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+      success: Result,
+    },
+  );
+});
+
+it.effect("a call at an address tells a dropped or stalled connection apart from a refusal", () =>
+  Effect.gen(function* () {
+    // A connection that fails outright, and a handshake that never answers within its bound.
+    const failing = HttpClient.make((request) =>
+      Effect.fail(
+        new HttpClientError.HttpClientError({
+          reason: new HttpClientError.TransportError({ request, cause: new Error("reset") }),
+        }),
+      ),
+    );
+    expect(yield* probeAt(failing).pipe(Effect.flip)).toMatchObject({ _tag: "PeerCallDropped" });
+    const stalled = yield* probeAt(HttpClient.make(() => Effect.never)).pipe(
+      Effect.flip,
+      Effect.forkScoped,
+    );
+    yield* TestClock.adjust(PeerLinks.probeTimeout("https://peer.example"));
+    expect(yield* Fiber.join(stalled)).toMatchObject({ _tag: "PeerCallDropped" });
+    // A peer that answers and refuses is not a dropped connection.
+    const refusing = HttpClient.make((request) =>
+      Effect.succeed(HttpClientResponse.fromWeb(request, new Response("", { status: 403 }))),
+    );
+    expect(yield* probeAt(refusing).pipe(Effect.flip)).toMatchObject({
+      _tag: "OrchestratorMcpFailure",
+    });
+  }).pipe(Effect.scoped),
 );
