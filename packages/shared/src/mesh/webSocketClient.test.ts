@@ -851,3 +851,43 @@ describe("why a connect failed", () => {
     });
   });
 });
+
+describe("what a refused upgrade says", () => {
+  /** The refusal's error, with its answer as the client exposes it. */
+  const refusal = async (answer: string) => {
+    const link = meshChannelPair();
+    const { stream } = link.open();
+    void link.accepted().then((far) => server(far).handshake(() => encoder.encode(answer)));
+    return connectMeshWebSocket(stream, { url: URL_, random: countingRandom().random }).then(
+      () => "no error",
+      (error: unknown) =>
+        isMeshWebSocketError(error) ? { reason: error.reason, answer: error.answer } : error,
+    );
+  };
+
+  it.each([401, 403, 404, 426, 500, 503])(
+    "carries a %i answer's status and headers, so a caller can tell a credential, a fault or a busy machine from an incompatible one",
+    async (status) => {
+      expect(
+        await refusal(`HTTP/1.1 ${status} No\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n`),
+      ).toEqual({
+        reason: "handshake_failed",
+        answer: {
+          status,
+          headers: [
+            ["retry-after", "7"],
+            ["content-length", "0"],
+          ],
+        },
+      });
+    },
+  );
+
+  it("carries no answer when the server switched protocols but failed the handshake", async () => {
+    expect(
+      await refusal(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n",
+      ),
+    ).toEqual({ reason: "handshake_failed", answer: undefined });
+  });
+});

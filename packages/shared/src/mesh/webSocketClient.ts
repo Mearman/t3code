@@ -108,7 +108,7 @@ function closePayload(code: number, reason: Uint8Array = EMPTY): Uint8Array {
 }
 
 /**
- * Opens a WebSocket over `stream` with the RFC 6455 handshake. A refusal of the caller's own options (`invalid_input`) comes before anything is sent and leaves the stream the caller's, as `sendMeshHttpRequest` does; every other failure resets it. A failure says why: `handshake_failed` only when the server answered with something other than a valid WebSocket handshake, `stream_failed` when the stream went away first, and `aborted` when the caller's signal ended it.
+ * Opens a WebSocket over `stream` with the RFC 6455 handshake. A refusal of the caller's own options (`invalid_input`) comes before anything is sent and leaves the stream the caller's, as `sendMeshHttpRequest` does; every other failure resets it. A failure says why: `handshake_failed` only when the server answered with something other than a valid WebSocket handshake (with the status and headers in `answer` when it answered with a status other than 101), `stream_failed` when the stream went away first, and `aborted` when the caller's signal ended it.
  */
 export async function connectMeshWebSocket(
   stream: ByteStream,
@@ -164,6 +164,7 @@ export async function connectMeshWebSocket(
     throw new MeshWebSocketError({
       reason: "handshake_failed",
       detail: `The server answered ${upgraded.response.status}.`,
+      answer: { status: upgraded.response.status, headers: upgraded.response.headers },
     });
   }
   let protocol: string | undefined;
