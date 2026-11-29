@@ -4,7 +4,7 @@ import {
   meshIdentityFingerprint,
   type MeshIdentityKeyPair,
 } from "@t3tools/shared/mesh/identity";
-import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/channel";
+import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/mux";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import {
   MESH_ROUTE_BUSY_LIMIT,
