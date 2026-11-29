@@ -1,7 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 
-import { createMeshRecordReader, MESH_FEATURE_KEEPALIVE, meshRecord } from "./channel.ts";
+import {
+  createMeshRecordReader,
+  MESH_FEATURE_KEEPALIVE,
+  MESH_MAX_REFUSED_STREAMS,
+  meshRecord,
+} from "./channel.ts";
 import { type MeshCrypto, nobleMeshCrypto } from "./crypto.ts";
 import { signMeshStaticKeyCertificate } from "./identity.ts";
 import {
@@ -290,6 +295,39 @@ describe("what the responder sends", () => {
       });
     },
   );
+});
+
+describe("a responder that floods the initiator with streams", () => {
+  it("gets a bounded number of refusals written back, then the channel closes as a violation", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const heard = initiatorHooks();
+    const flood = 10 * MESH_MAX_REFUSED_STREAMS;
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        for (let index = 0; index < flood; index += 1) {
+          served.raw({ type: "open", streamId: 2 * index + 2, kind: "http", head: EMPTY });
+        }
+      },
+    });
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard })
+      .opening;
+    const atOpen = a.written.length;
+    await heard.closed;
+    expect({
+      refusals: a.written.length - atOpen,
+      closed: channel.closed,
+      resets: a.resets,
+      violation: heard.heard.closes[0],
+    }).toEqual({
+      refusals: MESH_MAX_REFUSED_STREAMS,
+      closed: true,
+      resets: ["violation"],
+      violation: expect.objectContaining({ reason: "stream_state" }),
+    });
+  });
 });
 
 describe("closing the channel here", () => {
