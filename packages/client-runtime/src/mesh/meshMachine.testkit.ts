@@ -43,6 +43,16 @@ const isMeshByteStreamError = Schema.is(MeshByteStreamError);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+function concatBytes(parts: ReadonlyArray<Uint8Array>): Uint8Array {
+  const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
 /** A seeded, deterministic random source, counting its draws. */
 export function seededRandom(seed = 7) {
   let state = seed;
@@ -356,13 +366,18 @@ export function fakeMeshNetwork(
           first: record,
           features,
         });
-        socket.deliver(accepted.reply);
+        // With a ticket at open, the reply and the notice go in one message, as a socket may deliver them together.
+        const batch: Array<Uint8Array> | undefined =
+          behaviour.ticketOnOpen === undefined ? undefined : [accepted.reply];
+        if (batch === undefined) socket.deliver(accepted.reply);
         let entry: ServedChannel | undefined;
+        let flushed = false;
         const responder: MeshChannel = createMeshChannel({
           transport: accepted.transport,
           role: "responder",
           features: accepted.features,
-          write: (bytes) => socket.deliver(bytes),
+          write: (bytes) =>
+            batch !== undefined && !flushed ? batch.push(bytes) : socket.deliver(bytes),
           accept: (streamId, kind) => {
             if (kind !== "http" || entry?.refuseStreams === true) return undefined;
             const stream = meshByteStream(responder);
@@ -395,6 +410,10 @@ export function fakeMeshNetwork(
         };
         served.push(entry);
         if (behaviour.ticketOnOpen !== undefined) entry.notice(`ticket ${behaviour.ticketOnOpen}`);
+        if (batch !== undefined) {
+          flushed = true;
+          socket.deliver(concatBytes(batch));
+        }
         if (behaviour.closeOnOpen === true) responder.close();
         for (const waiter of servedWaiters.splice(0)) waiter();
       }
@@ -514,8 +533,8 @@ export async function settle(turns = 50) {
   for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
 }
 
-/** An abort signal that counts the listeners on it, and aborts with a reason of its own. */
-export function countingSignal() {
+/** An abort signal that counts the listeners on it, and aborts with a reason of its own; with `abortOnRemove`, it aborts the moment its first listener is removed. */
+export function countingSignal(options: { readonly abortOnRemove?: boolean } = {}) {
   const listeners = new Set<() => void>();
   const counts = { added: 0 };
   const signal = {
@@ -525,16 +544,20 @@ export function countingSignal() {
       counts.added += 1;
       listeners.add(listener);
     },
-    removeEventListener: (_type: "abort", listener: () => void) => void listeners.delete(listener),
+    removeEventListener: (_type: "abort", listener: () => void) => {
+      listeners.delete(listener);
+      if (options.abortOnRemove === true && !signal.aborted) abort();
+    },
+  };
+  const abort = () => {
+    signal.aborted = true;
+    for (const listener of listeners) listener();
   };
   return {
     signal,
     counts,
     /** Listeners still attached. */
     live: () => listeners.size,
-    abort() {
-      signal.aborted = true;
-      for (const listener of listeners) listener();
-    },
+    abort,
   };
 }

@@ -513,6 +513,50 @@ describe("mesh channels", () => {
     ).toBe(false);
   });
 
+  // The signal aborts the moment the channel's own wait lets go of it, so the request reaches the queue already aborted.
+  it("rejects with the reason a socket aborted between its channel and the queue", async () => {
+    const { machine, network, transport } = setup({ answer: () => new Promise<never>(() => {}) });
+    const held = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`).catch(() => undefined),
+    );
+    while (network.heard.length < 32) await settle(1);
+    const counted = countingSignal({ abortOnRemove: true });
+    const queued = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/ws`, {
+      protocols: [],
+      signal: counted.signal,
+    });
+    await expect(queued).rejects.toBe(counted.signal.reason);
+    expect(counted.live()).toBe(0);
+    transport.close();
+    await Promise.all(held);
+  });
+
+  // A server that ends first wakes a waiter before this side has ended, so its slot is not free yet: that waiter keeps its place at the front.
+  it("serves queued requests in the order they came, whatever end frees the slot", async () => {
+    const releases = new Map<string, () => void>();
+    const { machine, network, transport } = setup({
+      answer: ({ head }) =>
+        new Promise((resolve) => releases.set(head.target, () => resolve({ status: 200 }))),
+    });
+    const busy = Array.from({ length: 32 }, (_, index) =>
+      transport.fetch(`${machine.origin}/${index}`),
+    );
+    while (network.heard.length < 32) await settle(1);
+    const queued = ["/a", "/b", "/c"].map((path) =>
+      transport.fetch(`${machine.origin}${path}`).catch(() => undefined),
+    );
+    await settle();
+    releases.get("/0")?.();
+    await busy[0];
+    while (network.heard.length < 33) await settle(1);
+    releases.get("/1")?.();
+    await busy[1];
+    while (network.heard.length < 34) await settle(1);
+    expect(network.heard.slice(32).map((exchange) => exchange.head.target)).toEqual(["/a", "/b"]);
+    transport.close();
+    await Promise.allSettled([...busy, ...queued]);
+  });
+
   it("rejects a request aborted on its way to the queue", async () => {
     const { machine, network, transport } = setup({ answer: () => new Promise<never>(() => {}) });
     const held = Array.from({ length: 32 }, (_, index) =>
@@ -1231,6 +1275,18 @@ describe("mesh socket failures", () => {
       signal: new AbortController().signal,
     });
     expect(await failureOf(socket)).toBe("closed");
+  });
+
+  it("rejects a socket aborted during its upgrade with the signal's reason", async () => {
+    const { machine, network, transport } = setup();
+    const counted = countingSignal();
+    const socket = transport.connectWebSocket(`${machine.origin.replace("http:", "ws:")}/held`, {
+      protocols: [],
+      signal: counted.signal,
+    });
+    while (network.heard.length < 1) await settle(1);
+    counted.abort();
+    await expect(socket).rejects.toBe(counted.signal.reason);
   });
 
   it("gives a socket whose channel closes during the upgrade a transient kind", async () => {
