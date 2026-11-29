@@ -397,18 +397,22 @@ export const DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS = 5_000;
 /** How long one bundled CLI run that issues or lists attached-server sessions may take. */
 export const DESKTOP_ATTACHED_SESSION_CLI_TIMEOUT_MS = 30_000;
 
+// One attached-server probe cycle with one stale session to revoke: five owner checks, the session
+// CLI run to issue and to list, and three requests (cached token, new token, revoke).
+const DESKTOP_ATTACHED_PROBE_CYCLE_MAX_MS =
+  5 * DESKTOP_HOME_OWNER_PROBE_TIMEOUT_MS +
+  2 * DESKTOP_ATTACHED_SESSION_CLI_TIMEOUT_MS +
+  3 * DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS;
+
 /**
- * A desktop window waits for the local environment's address until the main process reports the
- * primary failing, or for at most this long. It covers the readiness bound, the probe interval and
- * a cycle that probes the owner twice, runs the session CLI to issue and to list, and checks and
- * revokes a token; revoking more stale sessions can take longer.
+ * The longest a desktop window waits for the local environment's address if main never reports it
+ * failing. Main's clock starts after its first unready cycle and is read after each, so its last
+ * cycle can begin one interval past the bound; revoking more sessions can take longer.
  */
 export const DESKTOP_PRIMARY_ADDRESS_SAFETY_CAP_MS =
   DESKTOP_BACKEND_READINESS_TIMEOUT_MS +
   DESKTOP_ATTACHED_SERVER_PROBE_INTERVAL_MS +
-  2 * DESKTOP_HOME_OWNER_PROBE_TIMEOUT_MS +
-  2 * DESKTOP_ATTACHED_SESSION_CLI_TIMEOUT_MS +
-  2 * DESKTOP_ATTACHED_SERVER_REQUEST_TIMEOUT_MS;
+  2 * DESKTOP_ATTACHED_PROBE_CYCLE_MAX_MS;
 
 export interface DesktopEnvironmentBootstrap {
   // Stable backend identity used to reopen routed projects.
