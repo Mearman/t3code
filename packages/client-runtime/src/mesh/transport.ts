@@ -498,7 +498,7 @@ export function createMeshClientTransport(
     fingerprint: string,
     identity: MeshPinnedIdentity,
     signal: MeshQueueSignal,
-    run: (stream: ByteStream, ended: () => boolean) => Promise<A>,
+    run: (stream: ByteStream) => Promise<A>,
   ): Promise<A> => {
     for (let attempt = 0; ; attempt += 1) {
       // Before every attempt: an aborted request dials nothing, and a retry follows an await the abort may have come in.
@@ -511,8 +511,6 @@ export function createMeshClientTransport(
       };
       let answered = false;
       let refused = false;
-      // The stream was reset or its channel closed: the request failed for the channel, not the protocol.
-      let reset = false;
       // A slot frees when the stream closes, which is whichever end comes last: this side's end or reset, or the peer's.
       const port: MeshStreamPort = {
         send: (streamId, data) => channel.send(streamId, data),
@@ -541,7 +539,6 @@ export function createMeshClientTransport(
         reset: (code: string) => {
           // A refusal before any answer means the responder never saw the request.
           refused = code === "refused" && !answered;
-          reset = true;
           stream.handlers.reset(code);
           slotFreed(channel);
         },
@@ -554,7 +551,7 @@ export function createMeshClientTransport(
       }
       stream.attach(streamId);
       try {
-        return await run(stream.stream, () => reset || channel.closed);
+        return await run(stream.stream);
       } catch (error) {
         if (!refused || attempt > 0) throw error;
         // The responder takes no new streams on that channel: the next attempt opens a fresh one.
@@ -630,7 +627,7 @@ export function createMeshClientTransport(
     // With frame parts on, the server sends no message over one part, so that is this socket's bound; without them the WebSocket client's own bound holds.
     const framed = target.url.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
     const { signal } = socketOptions;
-    const socket = await onStream(target.fingerprint, identity, signal, (stream, ended) =>
+    const socket = await onStream(target.fingerprint, identity, signal, (stream) =>
       connectMeshWebSocket(stream, {
         url: upgradeUrl.href,
         random: options.crypto.randomBytes,
@@ -638,10 +635,7 @@ export function createMeshClientTransport(
         signal,
         ...(framed ? { maxMessageBytes: SOCKET_FRAME_PART_BYTES } : {}),
       }).catch((error: unknown) => {
-        // The client reports every failed upgrade as a handshake failure; an abort, a reset stream or a closed channel is the same transient end a fetch gets.
-        if (signal.aborted) throw signal.reason;
-        if (ended()) throw failed("closed", `The socket's stream ended: ${String(error)}`);
-        throw webSocketFailure(error);
+        throw webSocketFailure(error, signal);
       }),
     );
     return withBoundedClose(socket, options.every);
@@ -711,7 +705,8 @@ function httpFailure(error: unknown, signal: AbortSignal): unknown {
   }
 }
 
-function webSocketFailure(error: unknown): unknown {
+/** The socket's failure as a fetch's would be: an abort rejects with the signal's reason, a stream that went away is transient, and only the upgrade's own refusal or a protocol fault is the machine being incompatible. */
+function webSocketFailure(error: unknown, signal: MeshQueueSignal): unknown {
   if (isMeshTransportError(error)) return error;
   if (!isMeshWebSocketError(error)) return error;
   switch (error.reason) {
@@ -726,5 +721,7 @@ function webSocketFailure(error: unknown): unknown {
       return failed("incompatible", error.detail);
     case "stream_failed":
       return failed("closed", error.detail);
+    case "aborted":
+      return signal.reason;
   }
 }

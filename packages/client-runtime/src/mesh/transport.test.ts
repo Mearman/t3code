@@ -1277,6 +1277,21 @@ describe("mesh socket failures", () => {
     expect(await failureOf(socket)).toBe("closed");
   });
 
+  it.each(["/status/403", "/status/404", "/status/503", "/bad-accept"])(
+    "reports a socket upgrade refused at %s as an incompatible machine",
+    async (path) => {
+      const { machine, transport } = setup();
+      const socket = transport.connectWebSocket(
+        `${machine.origin.replace("http:", "ws:")}${path}`,
+        {
+          protocols: [],
+          signal: new AbortController().signal,
+        },
+      );
+      expect(await failureOf(socket)).toBe("incompatible");
+    },
+  );
+
   it("rejects a socket aborted during its upgrade with the signal's reason", async () => {
     const { machine, network, transport } = setup();
     const counted = countingSignal();

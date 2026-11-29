@@ -240,8 +240,35 @@ async function serveStream(
   if (head === undefined) return;
   heard.push({ head, body: Uint8Array.from(body) });
   if (httpHeaderValues(head.headers, "upgrade")[0]?.toLowerCase() === "websocket") {
-    // An upgrade to a path under /held is never answered.
+    // An upgrade to a path under /held is never answered; one under /status/<n> is refused with that status; /bad-accept gets a 101 with the wrong accept key.
     if (head.target.startsWith("/held")) return;
+    const status = /^\/status\/(\d{3})/u.exec(head.target)?.[1];
+    if (status !== undefined) {
+      await stream.write(
+        buildHttpResponseHead({
+          status: Number(status),
+          reason: "Refused",
+          headers: [],
+          framing: { type: "length", length: 0 },
+        }),
+      );
+      return void (await stream.end().catch(() => {}));
+    }
+    if (head.target.startsWith("/bad-accept")) {
+      await stream.write(
+        buildHttpResponseHead({
+          status: 101,
+          reason: "Switching Protocols",
+          headers: [
+            ["upgrade", "websocket"],
+            ["connection", "Upgrade"],
+            ["sec-websocket-accept", "AAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+          ],
+          framing: { type: "none" },
+        }),
+      );
+      return;
+    }
     return echoWebSocket(stream, head, rest);
   }
   const reply = await answer({ head, body: Uint8Array.from(body) });
