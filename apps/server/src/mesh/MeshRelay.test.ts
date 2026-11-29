@@ -3,9 +3,12 @@ import * as NodeStream from "node:stream";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
+import { openMeshInitiator } from "@t3tools/shared/mesh/initiator";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { MESH_RELAY_DEFAULT_LIMITS } from "@t3tools/shared/mesh/relay";
 import { expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -14,16 +17,17 @@ import * as Ref from "effect/Ref";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
+import { meshSocketTransport, nodeMeshCrypto } from "./MeshSocketTransport.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import {
   ask,
-  closedOf,
   countingTo,
   cuttableTo,
   entryAt,
   flipTagOfRecord,
   linkedLabels,
   machine,
+  type Machine,
   NO_ROUTE,
   askInChannel,
   rawRelayRequest,
@@ -388,6 +392,29 @@ it.live("a relay goes onward only over a channel of its own, never through anoth
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+/** Opens a channel from `from` to `target` through `via`; `closed` completes when it closes. */
+const liveChannelThrough = (from: Machine, via: Machine, target: Machine) =>
+  Effect.gen(function* () {
+    const stream = yield* ask(from, via, target);
+    const nowSeconds = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    const closed = yield* Deferred.make<void>();
+    yield* Effect.promise(() =>
+      openMeshInitiator({
+        transport: meshSocketTransport(stream.socket, stream.head),
+        identityPublicKey: target.identity.publicKey,
+        environmentId: target.descriptor.environmentId,
+        nowSeconds,
+        crypto: nodeMeshCrypto,
+        every: () => () => {},
+        onDrain: () => {},
+        onTicket: (ticket) => {},
+        onMissed: () => {},
+        onClose: () => Deferred.doneUnsafe(closed, Effect.void),
+      }),
+    );
+    return Deferred.await(closed);
+  });
+
 it.live("a relayed channel ends when relaying is turned off or the caller is unlinked", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -396,16 +423,15 @@ it.live("a relayed channel ends when relaying is turned off or the caller is unl
       const a = yield* machine("a");
       yield* trust(b, c);
       yield* trust(a, b);
-      const first = yield* ask(a, b, c);
-      const firstClosed = closedOf(first.socket);
+      // Each is a live channel to C through B, so only B ending the carry closes it in time.
+      const firstClosed = yield* liveChannelThrough(a, b, c);
       yield* b.served.settings.updateSettings({ meshRelayEnabled: false });
-      yield* Effect.promise(() => firstClosed);
+      yield* firstClosed;
       yield* b.served.settings.updateSettings({ meshRelayEnabled: true });
-      const second = yield* ask(a, b, c);
-      const secondClosed = closedOf(second.socket);
+      const secondClosed = yield* liveChannelThrough(a, b, c);
       // A unlinks B, which ends A's link session there.
       yield* a.links.unlink(b.descriptor.environmentId).pipe(Effect.provide(a.context));
-      yield* Effect.promise(() => secondClosed);
+      yield* secondClosed;
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
