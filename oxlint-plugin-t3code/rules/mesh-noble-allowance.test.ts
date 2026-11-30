@@ -11,6 +11,9 @@ const unlisted = createOxlintRuleHarness("t3code/mesh-noble-allowance", {
 const server = createOxlintRuleHarness("t3code/mesh-noble-allowance", {
   filename: "apps/server/src/mesh/Example.ts",
 });
+const loader = createOxlintRuleHarness("t3code/mesh-noble-allowance", {
+  filename: "apps/server/src/workflows/WorkflowRuntime.ts",
+});
 const testkit = createOxlintRuleHarness("t3code/mesh-noble-allowance", {
   filename: "packages/shared/src/mesh/keys.testkit.ts",
 });
@@ -38,6 +41,14 @@ describe("t3code/mesh-noble-allowance", () => {
     `${CURVE}
      export const key = (secret: Uint8Array) => x25519.getPublicKey(secret);
      export const other = (x25519: { utils: unknown }) => x25519.utils;`,
+  );
+  loader.valid(
+    "allows a computed dynamic import where a module is loaded by URL",
+    "export const load = (url: string) => import(url);",
+  );
+  loader.invalid(
+    "still reports noble where computed imports are allowed",
+    'export const load = () => import("@noble/hashes/sha2");',
   );
   testkit.valid("leaves test support alone", 'import * as utils from "@noble/hashes/utils";');
   elsewhere.valid("leaves other code alone", 'import * as utils from "@noble/hashes/utils";');
@@ -72,6 +83,10 @@ describe("t3code/mesh-noble-allowance", () => {
     "export const load = (name: string) => import(`@noble/hashes/${name}`);",
   );
   crypto.invalid(
+    "reports a specifier kept in a template",
+    "export const name = `@noble/hashes/utils`;",
+  );
+  crypto.invalid(
     "reports a require",
     'declare const require: (name: string) => unknown;\nexport const utils = require("@noble/hashes/utils");',
   );
@@ -81,7 +96,10 @@ describe("t3code/mesh-noble-allowance", () => {
     "reports a path into the installed package",
     'import { sha256 } from "../../node_modules/@noble/hashes/sha2";',
   );
-  crypto.invalid("reports an aliased name", 'import { sha256 as digest } from "@noble/hashes/sha2";');
+  crypto.invalid(
+    "reports an aliased name",
+    'import { sha256 as digest } from "@noble/hashes/sha2";',
+  );
   crypto.invalid(
     "reports a name the allowance does not give",
     'import { sha512 } from "@noble/hashes/sha2";',
@@ -119,8 +137,12 @@ describe("t3code/mesh-noble-allowance", () => {
     `${CURVE}\nexport const key = () => x25519.utils.randomPrivateKey();`,
   );
   crypto.invalid(
-    "reports a computed member",
-    `${CURVE}\nexport const call = (name: "getPublicKey") => x25519[name](new Uint8Array(32));`,
+    "reports a computed member, even one naming a variable like an allowed member",
+    `${CURVE}\nexport const call = (getPublicKey: "utils") => x25519[getPublicKey]();`,
+  );
+  crypto.invalid(
+    "reports a call to a member the allowance does not list",
+    `${CURVE}\nexport const key = () => x25519.keygen();`,
   );
   crypto.invalid(
     "reports an allowed member taken without calling it",
@@ -136,5 +158,8 @@ describe("t3code/mesh-noble-allowance", () => {
   );
   crypto.invalid("reports a curve object passed on", `${CURVE}\nexport const curve = x25519;`);
   crypto.invalid("reports a curve object exported", `${CURVE}\nexport { x25519 };`);
-  crypto.invalid("reports a curve object as the default export", `${CURVE}\nexport default x25519;`);
+  crypto.invalid(
+    "reports a curve object as the default export",
+    `${CURVE}\nexport default x25519;`,
+  );
 });
