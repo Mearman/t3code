@@ -702,6 +702,11 @@ const holdingTap = (url: string) =>
           readonly hold: (on: boolean) => void;
           /** Settles when the responder's next bytes reach the proxy, held or not. */
           readonly nextFromResponder: () => Promise<void>;
+          /** The next connection gets `response` from the proxy itself, once it has sent its upgrade. */
+          readonly answerNext: (response: string) => void;
+          /** Stops listening, so connections are refused, until `listen` runs; open ones stay. */
+          readonly pause: () => void;
+          readonly listen: () => Promise<void>;
           readonly server: NodeNet.Server;
           readonly sockets: Set<NodeNet.Socket>;
         }>((resolve) => {
@@ -712,7 +717,18 @@ const holdingTap = (url: string) =>
           const held: Array<() => void> = [];
           const waiters: Array<() => void> = [];
           let holding = false;
+          const answers: Array<string> = [];
+          let port = 0;
           const server = NodeNet.createServer((client) => {
+            const answer = answers.shift();
+            if (answer !== undefined) {
+              client.on("error", () => {});
+              client.once("data", (chunk: Buffer) => {
+                upgrades.push(chunk.toString("latin1"));
+                client.end(answer);
+              });
+              return;
+            }
             clients.push(client);
             const upstream = NodeNet.connect(Number(target.port), target.hostname);
             let first = true;
@@ -738,7 +754,7 @@ const holdingTap = (url: string) =>
           });
           server.listen(0, "127.0.0.1", () => {
             const address = server.address();
-            const port = typeof address === "object" && address !== null ? address.port : 0;
+            port = typeof address === "object" && address !== null ? address.port : 0;
             resolve({
               url: `http://127.0.0.1:${port}/`,
               upgrades,
@@ -748,6 +764,10 @@ const holdingTap = (url: string) =>
                 if (!on) for (const deliver of held.splice(0)) deliver();
               },
               nextFromResponder: () => new Promise<void>((settle) => waiters.push(settle)),
+              answerNext: (response) => answers.push(response),
+              // Accepting stops at once; the callback, which waits for open connections, is not needed.
+              pause: () => void server.close(),
+              listen: () => new Promise<void>((settle) => server.listen(port, "127.0.0.1", settle)),
               server,
               sockets,
             });
@@ -865,74 +885,127 @@ it.effect("a request whose stream is reset after it was read is never sent again
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a ticket whose upgrade found the machine full is offered again on the next", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const identity = generateMeshIdentityKeyPair();
-      const one = { maxOpen: 1, maxPerSource: 1 };
-      const defaults = MeshChannelLimits.defaultValue();
-      const b = yield* serveMachine({
-        descriptor: withIdentity(box, identity),
-        proof: identity,
-        channel: certified(identity, box.environmentId),
-        limits: {
-          anonymous: { ...defaults.anonymous, ...one },
-          authenticated: { ...defaults.authenticated, ...one },
-        },
-      });
-      const tap = yield* holdingTap(b.url);
-      const a = yield* linking;
-      const entry = yield* entryFor(box, identity, tap.url);
-      yield* a.channels.setRoutes(() => [{ ...entry, urls: [tap.url] }]);
-      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
-      const session = yield* b.auth.issueMcpClientSession({
-        label: "T3 Code · Laptop",
-        access: "read-only",
-        peerLink: true,
-        client: { deviceType: "bot" },
-      });
-      const bearer = `authorization: Bearer ${session.token}\r\n`;
-      const authenticated = () =>
-        meshFetch(`${meshOriginFor(entry.fingerprint)}/test/authenticated`, {
-          headers: { authorization: `Bearer ${session.token}` },
-        }).then(
-          (response) => response.status,
-          () => 0,
-        );
-      expect(yield* Effect.promise(authenticated)).toBe(200);
-      // The ticket notice has crossed once a second request on the channel is answered.
-      expect(yield* Effect.promise(authenticated)).toBe(200);
-      const dropped = [...tap.sockets];
-      for (const socket of dropped) socket.destroy();
-      yield* Effect.promise(() =>
-        Promise.all(
-          dropped.map(
-            (socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())),
-          ),
+/**
+ * A linked machine, through a holding proxy, that has earned a ticket on a channel which then
+ * dropped. `limits` are both pools' caps; `early` reads which upgrades carried an early message.
+ */
+const earnedThroughTap = (cap: { readonly maxOpen: number; readonly maxPerSource: number }) =>
+  Effect.gen(function* () {
+    const identity = generateMeshIdentityKeyPair();
+    const defaults = MeshChannelLimits.defaultValue();
+    const b = yield* serveMachine({
+      descriptor: withIdentity(box, identity),
+      proof: identity,
+      channel: certified(identity, box.environmentId),
+      limits: {
+        anonymous: { ...defaults.anonymous, ...cap },
+        authenticated: { ...defaults.authenticated, ...cap },
+      },
+    });
+    const tap = yield* holdingTap(b.url);
+    const a = yield* linking;
+    const entry = yield* entryFor(box, identity, tap.url);
+    yield* a.channels.setRoutes(() => [{ ...entry, urls: [tap.url] }]);
+    const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+    const session = yield* b.auth.issueMcpClientSession({
+      label: "T3 Code · Laptop",
+      access: "read-only",
+      peerLink: true,
+      client: { deviceType: "bot" },
+    });
+    const authenticated = () =>
+      meshFetch(`${meshOriginFor(entry.fingerprint)}/test/authenticated`, {
+        headers: { authorization: `Bearer ${session.token}` },
+      }).then(
+        (response) => response.status,
+        () => 0,
+      );
+    expect(yield* Effect.promise(authenticated)).toBe(200);
+    // The ticket notice has crossed once a second request on the channel is answered.
+    expect(yield* Effect.promise(authenticated)).toBe(200);
+    const dropped = [...tap.sockets];
+    for (const socket of dropped) socket.destroy();
+    yield* Effect.promise(() =>
+      Promise.all(
+        dropped.map(
+          (socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())),
         ),
-      );
-      // Both pools full: a credentialed channel holds the authenticated slot, a squatter the other.
-      const holder = yield* rawChannel(b.url, identity, box.environmentId);
-      if (holder.channel === undefined) return yield* Effect.die("no channel");
-      yield* requestOver(
-        holder.channel,
-        `GET /test/authenticated HTTP/1.1\r\nHost: x\r\n${bearer}\r\n`,
-      );
-      expect((yield* rawChannel(b.url, identity, box.environmentId)).channel).toBeDefined();
-      expect(yield* Effect.promise(authenticated)).toBe(0);
-      // The holder goes; the ticket the full machine never read buys its slot.
-      holder.socket.destroy();
-      yield* Effect.promise(() => holder.closed);
-      expect(yield* Effect.promise(authenticated)).toBe(200);
-      const early = tap.upgrades.map(
+      ),
+    );
+    const early = () =>
+      tap.upgrades.map(
         (upgrade) =>
           meshEarlyFirstMessage(/t3-mesh-ticket: ([A-Za-z0-9_-]+)/iu.exec(upgrade)?.[1]) !==
           undefined,
       );
+    return {
+      b,
+      identity,
+      tap,
+      authenticated,
+      early,
+      bearer: `authorization: Bearer ${session.token}\r\n`,
+    };
+  });
+
+it.effect("a ticket whose upgrade was answered 503 is offered again on the next", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* earnedThroughTap({ maxOpen: 1, maxPerSource: 1 });
+      // Both pools full: a credentialed channel holds the authenticated slot, a squatter the other.
+      const holder = yield* rawChannel(m.b.url, m.identity, box.environmentId);
+      if (holder.channel === undefined) return yield* Effect.die("no channel");
+      yield* requestOver(
+        holder.channel,
+        `GET /test/authenticated HTTP/1.1\r\nHost: x\r\n${m.bearer}\r\n`,
+      );
+      expect((yield* rawChannel(m.b.url, m.identity, box.environmentId)).channel).toBeDefined();
+      expect(yield* Effect.promise(m.authenticated)).toBe(0);
+      // The holder goes; the ticket both sides kept on the 503 buys its slot.
+      holder.socket.destroy();
+      yield* Effect.promise(() => holder.closed);
+      expect(yield* Effect.promise(m.authenticated)).toBe(200);
+      const early = m.early();
       // Earned on the first; every upgrade after it, the refused one included, carries it.
       expect(early[0]).toBe(false);
       expect(early.length).toBeGreaterThanOrEqual(3);
       expect(early.slice(1).every(Boolean)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a ticket whose upgrade never went out is offered on the next", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* earnedThroughTap({ maxOpen: 4, maxPerSource: 4 });
+      // The route is down: each connection is refused before anything is sent. The first request
+      // may instead fail on the dropped channel, if this side has not yet seen it close, so a
+      // second one certainly dials.
+      m.tap.pause();
+      expect(yield* Effect.promise(m.authenticated)).toBe(0);
+      expect(yield* Effect.promise(m.authenticated)).toBe(0);
+      yield* Effect.promise(m.tap.listen);
+      expect(yield* Effect.promise(m.authenticated)).toBe(200);
+      // Earned on the first; the refused connection sent nothing; the next carries the ticket.
+      expect(m.early()).toEqual([false, true]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a ticket whose upgrade was answered any other way is never offered again", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const m = yield* earnedThroughTap({ maxOpen: 4, maxPerSource: 4 });
+      // Something at the route reads the upgrade and refuses it, neither 503 nor a channel.
+      m.tap.answerNext("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+      // The first request may fail on the dropped channel instead, if this side has not yet seen
+      // it close; the proxy has the answered upgrade once a dial has reached it.
+      while (m.tap.upgrades.length < 2) {
+        expect(yield* Effect.promise(m.authenticated)).toBe(0);
+      }
+      expect(yield* Effect.promise(m.authenticated)).toBe(200);
+      // The answered upgrade carried it; the one after carries nothing, its ticket given up.
+      expect(m.early()).toEqual([false, true, false]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
