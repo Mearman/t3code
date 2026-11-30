@@ -2,6 +2,7 @@ import { definePlugin } from "@oxlint/plugins";
 
 import explicitRunOrigin from "./rules/explicit-run-origin.ts";
 import maxSettingsDescriptionLength from "./rules/max-settings-description-length.ts";
+import meshNobleAllowance from "./rules/mesh-noble-allowance.ts";
 import namespaceNodeImports from "./rules/namespace-node-imports.ts";
 import noDomTestEnvironment from "./rules/no-dom-test-environment.ts";
 import noEmDashCopy from "./rules/no-em-dash-copy.ts";
@@ -13,6 +14,7 @@ import noInlineSchemaCompile from "./rules/no-inline-schema-compile.ts";
 import noLowValueComments from "./rules/no-low-value-comments.ts";
 import noManualMemo from "./rules/no-manual-memo.ts";
 import noManualEffectRuntimeInTests from "./rules/no-manual-effect-runtime-in-tests.ts";
+import noMeshTestkitImport from "./rules/no-mesh-testkit-import.ts";
 import noMobileUniwindThemeEscapeHatches from "./rules/no-mobile-uniwind-theme-escape-hatches.ts";
 import noAmbiguousDetailNavigation from "./rules/no-ambiguous-detail-navigation.ts";
 import noMobilePullRequestGlyphLiterals from "./rules/no-mobile-pull-request-glyph-literals.ts";
@@ -45,6 +47,7 @@ export default definePlugin({
   rules: {
     "explicit-run-origin": explicitRunOrigin,
     "max-settings-description-length": maxSettingsDescriptionLength,
+    "mesh-noble-allowance": meshNobleAllowance,
     "namespace-node-imports": namespaceNodeImports,
     "no-dom-test-environment": noDomTestEnvironment,
     "no-em-dash-copy": noEmDashCopy,
@@ -56,6 +59,7 @@ export default definePlugin({
     "no-low-value-comments": noLowValueComments,
     "no-manual-effect-runtime-in-tests": noManualEffectRuntimeInTests,
     "no-manual-memo": noManualMemo,
+    "no-mesh-testkit-import": noMeshTestkitImport,
     "no-mobile-uniwind-theme-escape-hatches": noMobileUniwindThemeEscapeHatches,
     "no-ambiguous-detail-navigation": noAmbiguousDetailNavigation,
     "no-mobile-pull-request-glyph-literals": noMobilePullRequestGlyphLiterals,
