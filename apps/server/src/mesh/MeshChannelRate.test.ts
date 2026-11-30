@@ -7,7 +7,7 @@ const limits = { admissionBurst: 3, admissionRefill: Duration.seconds(2) };
 
 const rated = () => {
   let t = 0;
-  const rate = makeAdmissionRate(limits, () => t);
+  const rate = makeAdmissionRate(limits, () => t, "shared");
   return {
     rate,
     advance: (ms: number) => {
@@ -41,7 +41,7 @@ describe("makeAdmissionRate", () => {
 
   it("a source gains nothing from a clock that steps backwards, and refills a refill later", () => {
     let t = Duration.toMillis(Duration.hours(2));
-    const rate = makeAdmissionRate(limits, () => t);
+    const rate = makeAdmissionRate(limits, () => t, "shared");
     expect(takes(() => rate.take("192.168.1.5"), 10)).toBe(limits.admissionBurst);
     // An NTP correction or a resumed machine: the clock goes back an hour.
     t -= Duration.toMillis(Duration.hours(1));
@@ -90,6 +90,7 @@ describe("a full table of sources", () => {
     const rate = makeAdmissionRate(
       { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
       () => t,
+      "shared",
     );
     const cycled = sources(MAX_RATED_SOURCES + 1);
     let admitted = 0;
@@ -105,6 +106,7 @@ describe("a full table of sources", () => {
     const rate = makeAdmissionRate(
       { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
       () => t,
+      "shared",
     );
     const tracked = sources(MAX_RATED_SOURCES);
     for (const source of tracked) expect(rate.take(source)).toBe(true);
@@ -124,6 +126,7 @@ describe("a full table of sources", () => {
     const rate = makeAdmissionRate(
       { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
       () => t,
+      "shared",
     );
     for (const source of sources(MAX_RATED_SOURCES)) expect(rate.take(source)).toBe(true);
     // The newcomer is admitted from the shared bucket; tracked, it would hold a burst of its own.
@@ -137,6 +140,7 @@ describe("a full table of sources", () => {
     const rate = makeAdmissionRate(
       { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
       () => t,
+      "shared",
     );
     // Every tracked source spends its whole burst, so none refills before the shared bucket does.
     for (const source of sources(MAX_RATED_SOURCES)) {
@@ -155,6 +159,7 @@ describe("a full table of sources", () => {
     const rate = makeAdmissionRate(
       { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
       () => t,
+      "shared",
     );
     // Every tracked source spends its whole burst, so it needs two refills to be forgotten.
     for (const source of sources(MAX_RATED_SOURCES)) {
@@ -172,6 +177,7 @@ describe("a full table of sources", () => {
     const rate = makeAdmissionRate(
       { admissionBurst: 1, admissionRefill: Duration.seconds(2) },
       () => t,
+      "shared",
     );
     const tracked = sources(MAX_RATED_SOURCES);
     for (const source of tracked) {
@@ -185,5 +191,26 @@ describe("a full table of sources", () => {
       expect(rate.take(newcomer), newcomer).toBe(true);
     }
     expect(rate.take(tracked[0] ?? "")).toBe(false);
+  });
+
+  it("with eviction, holds one source to its own burst and never refuses one for another's takes", () => {
+    let t = 0;
+    const rate = makeAdmissionRate(
+      { admissionBurst: BURST, admissionRefill: Duration.seconds(2) },
+      () => t,
+      "evict",
+    );
+    const linked = "192.0.2.1";
+    expect(rate.take(linked)).toBe(true);
+    // Far more sources than the table holds, each spending its whole burst, and no time passing.
+    for (const source of sources(MAX_RATED_SOURCES * 16)) {
+      expect(takes(() => rate.take(source), BURST + 1)).toBe(BURST);
+    }
+    // Forgotten long since, the linked source starts again with a whole burst.
+    expect(takes(() => rate.take(linked), BURST + 1)).toBe(BURST);
+    // One source is still held to its own: no burst back until it refills.
+    expect(rate.take(linked)).toBe(false);
+    t += Duration.toMillis(Duration.seconds(2));
+    expect(rate.take(linked)).toBe(true);
   });
 });

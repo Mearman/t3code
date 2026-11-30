@@ -7,11 +7,13 @@ import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequ
 import { MESH_CHANNEL_PROTOCOL, MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
 import { meshEarlyFirstMessage, RESUME_NOTICE } from "@t3tools/shared/mesh/resumption";
 import {
+  acceptMeshEarlyFirstMessage,
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
   MESH_SUPPORTED_FEATURES,
   MESH_TICKET_BYTES,
+  type MeshAcceptedInitiator,
   type MeshChannel,
   MESH_RECORD_HEADER_BYTES,
 } from "@t3tools/shared/mesh/channel";
@@ -139,15 +141,16 @@ export const makeChannelAdmissions = (limits: Pick<PoolLimits, "maxOpen" | "maxP
   };
 };
 
-/** Sources whose rate is tracked at once; beyond them, untracked sources share one bucket. */
+/** Sources whose rate is tracked at once; what happens beyond them is the rate's `overflow`. */
 export const MAX_RATED_SOURCES = 4096;
 
 /**
- * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through. While a sender keeps the table full of sources still refilling, a new or forgotten legitimate source shares that one bucket with the sender: the bound on key agreements is kept at the cost of such sources' first channels. The route keeps two: anonymous admissions, and early first messages (`ticketRate`), so a source's key agreements per refill are bounded by both together.
+ * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, `overflow` decides. With `"shared"`, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through; while a sender keeps the table full of sources still refilling, a new or forgotten legitimate source shares that bucket with the sender, so the bound is kept at the cost of such sources' first channels. With `"evict"`, the least recent source is forgotten and the newcomer starts with a full burst, so no source's take ever depends on another's: a source is refused only for its own takes, and forgetting it can only give it a fresh burst. The total is then bounded per source, not overall.
  */
 export const makeAdmissionRate = (
   limits: { readonly admissionBurst: number; readonly admissionRefill: Duration.Duration },
   now: () => number,
+  overflow: "shared" | "evict",
 ) => {
   type Bucket = { tokens: number; at: number };
   // In order of last use: every take moves its source to the end, so the first has waited longest.
@@ -168,6 +171,7 @@ export const makeAdmissionRate = (
       if (bucket === undefined && buckets.size >= MAX_RATED_SOURCES) {
         const leastRecent = buckets.entries().next();
         if (
+          overflow === "shared" &&
           leastRecent.done !== true &&
           tokensAt(leastRecent.value[1], t) < limits.admissionBurst
         ) {
@@ -186,7 +190,7 @@ export const makeAdmissionRate = (
     /** Gives back the token the last `take` for `address` spent, in the same synchronous step. */
     refund(address: string) {
       const bucket = buckets.get(sourceOf(address));
-      // A source `take` did not track was charged to the shared bucket.
+      // A source `take` did not track was charged to the shared bucket, only with `"shared"`.
       const charged = bucket ?? untracked;
       charged.tokens = Math.min(limits.admissionBurst, charged.tokens + 1);
     },
@@ -279,8 +283,8 @@ interface RouteState {
   readonly authenticated: ReturnType<typeof makeChannelAdmissions>;
   readonly rate: ReturnType<typeof makeAdmissionRate>;
   /**
-   * Key agreements spent reading early first messages, given back for good tickets, so only a
-   * false-ticket sender runs dry; a second table, so the total for untracked sources is one more.
+   * Early first messages read per source, each one X25519 agreement, given back for good
+   * tickets, so only a source sending false ones runs dry; never shared between sources.
    */
   readonly ticketRate: ReturnType<typeof makeAdmissionRate>;
   readonly origins: typeof MeshChannelOrigins.Service;
@@ -312,7 +316,7 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
      * ticket that bought `release`, an authenticated slot: the reply goes out in place of the
      * certificate. Undefined for any other upgrade, which runs the handshake after it.
      */
-    readonly resumed: ReturnType<typeof acceptMeshInitiator> | undefined;
+    readonly resumed: MeshAcceptedInitiator | undefined;
   },
 ) {
   const { key, limits } = state;
@@ -566,31 +570,37 @@ const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
 });
 
 /**
- * The handshake answered at the upgrade, with the free authenticated slot a good ticket in `early` bought, spending it in that step. Reading a ticket costs a key agreement, so it spends a ticket-rate token, given back for any good ticket. Undefined otherwise: a first contact.
+ * Reads an early first message at the upgrade. A good ticket buys a free authenticated slot, and only then is the reply written (`resumed`); a good ticket that finds the pool full is returned as `good` alone, for the caller to spend unless it answers 503. A false or spent ticket costs one X25519 agreement and a ticket-rate token from its own source; a good one gives the token back. Undefined for no early message or a source out of tokens.
  */
 const resume = (state: RouteState, clientAddress: string, early: Uint8Array | undefined) => {
   if (early === undefined || !state.ticketRate.take(clientAddress)) return undefined;
-  let accepted: ReturnType<typeof acceptMeshInitiator>;
+  let good: Uint8Array | undefined;
+  let release: (() => void) | undefined;
+  let accepted: MeshAcceptedInitiator | undefined;
   try {
-    accepted = acceptMeshInitiator({
+    accepted = acceptMeshEarlyFirstMessage({
       staticKey: state.key.staticKey,
       first: early,
       features: state.limits.features,
       crypto: nodeMeshCrypto,
-      allowTicket: true,
+      admits: (ticket) => {
+        if (!state.tickets.valid(ticket)) return false;
+        good = ticket;
+        state.ticketRate.refund(clientAddress);
+        // A free slot only: a ticket alone never takes another ticket-only channel's, which only
+        // a credential may.
+        release = state.authenticated.acquire(clientAddress);
+        return release !== undefined;
+      },
     });
   } catch {
     return undefined;
   }
-  const ticket = accepted.ticket;
-  if (ticket === undefined || !state.tickets.valid(ticket)) return undefined;
-  state.ticketRate.refund(clientAddress);
-  // A free slot only: a ticket alone never takes another ticket-only channel's, which only a
-  // credential may.
-  const release = state.authenticated.acquire(clientAddress);
-  if (release === undefined) return undefined;
-  state.tickets.spend(ticket);
-  return { release, accepted };
+  if (good === undefined) return undefined;
+  return {
+    good,
+    resumed: accepted !== undefined && release !== undefined ? { release, accepted } : undefined,
+  };
 };
 
 /** An anonymous slot for an upgrade not resumed on a ticket, spending an admission from the source's rate; none when the pool or the rate is spent. */
@@ -644,14 +654,18 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   // early first message, an earlier build's clear ticket included, is ignored, never refused, so
   // that build's upgrade is admitted as any first contact is.
   const field = offer?.ticket ?? request.headers[TICKET_FIELD];
-  const resumed = resume(state, clientAddress, meshEarlyFirstMessage(field));
+  const read = resume(state, clientAddress, meshEarlyFirstMessage(field));
+  const resumed = read?.resumed;
   const release = resumed?.release ?? acquireSlot(state, clientAddress);
+  // A good ticket answered 503 stays good, so the initiator may offer it again; answered
+  // anything else, here a resumption or a first contact, it is spent in this same step.
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,
       headers: { "retry-after": "30" },
     });
   }
+  if (read !== undefined) state.tickets.spend(read.good);
   const open = webSocket
     ? acceptMeshWebSocket(incoming, connection)
     : Effect.gen(function* () {
@@ -708,8 +722,9 @@ export const layer = Layer.unwrap(
       anonymous: makeChannelAdmissions(limits.anonymous),
       authenticated: makeChannelAdmissions(limits.authenticated),
       // Monotonic, so a wall-clock step (an NTP correction, a resumed machine) never reaches the rate.
-      rate: makeAdmissionRate(limits.anonymous, () => monotonicMillis(clock)),
-      ticketRate: makeAdmissionRate(limits.anonymous, () => monotonicMillis(clock)),
+      rate: makeAdmissionRate(limits.anonymous, () => monotonicMillis(clock), "shared"),
+      // Never shared between sources: a linked machine's good ticket meets only its own source's.
+      ticketRate: makeAdmissionRate(limits.anonymous, () => monotonicMillis(clock), "evict"),
       origins,
       tickets: makeTickets(limits.ticketLifetime, () => monotonicMillis(clock)),
       key,
