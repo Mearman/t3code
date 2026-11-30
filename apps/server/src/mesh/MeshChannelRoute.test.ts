@@ -9,7 +9,11 @@ import {
   MESH_TICKET_BYTES,
   meshRecord,
 } from "@t3tools/shared/mesh/channel";
-import { type MeshResumption, startMeshResumption } from "@t3tools/shared/mesh/resumption";
+import {
+  MESH_EARLY_FIRST_MESSAGE_BYTES,
+  type MeshResumption,
+  startMeshResumption,
+} from "@t3tools/shared/mesh/resumption";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
 import { assert, expect, it } from "@effect/vitest";
@@ -729,6 +733,114 @@ both("a fault writing the resumed reply gives its slot back and spends the ticke
       // The slot came back: a credential on the faulted channel takes it, and earns a ticket.
       yield* requestOver(faulted.channel, GET("/test/authenticated", bearer));
       expect(yield* ticketOf(faulted)).toBeDefined();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both(
+  "a fault writing the resumed reply, then a 503, keeps the ticket and gives the slot back",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* machine({
+          limits: {
+            anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 },
+            authenticated: { ...DEFAULTS.authenticated, maxOpen: 1, maxPerSource: 1 },
+          },
+        });
+        const bearer = yield* linkBearer(b);
+        const ticket = yield* earnedTicket(open, b, bearer);
+        expect(
+          (yield* open(b, { headers: "X-Forwarded-For: 10.220.0.1\r\n" })).channel,
+        ).toBeDefined();
+        // As above, the responder's own key derivation fails, here with the anonymous pool full.
+        const derive = nodeMeshCrypto.x25519PublicKey;
+        const fault = vi
+          .spyOn(nodeMeshCrypto, "x25519PublicKey")
+          .mockImplementationOnce(derive)
+          .mockImplementationOnce(() => {
+            throw new Error("the provider failed");
+          });
+        const faulted = yield* open(b, ticket);
+        fault.mockRestore();
+        expect(faulted.status).toContain(" 503 ");
+        // Answered 503, so kept; and the slot came back, so the same ticket now buys it.
+        const elsewhere = { ...ticket, headers: "X-Forwarded-For: 10.221.0.1\r\n" };
+        expect((yield* open(b, elsewhere)).channel).toBeDefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both(
+  "a fault reading an early message gives its source's token back and leaves the ticket good",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // A ticket-rate burst of one, so the faulted read's token decides whether the next is read.
+        const b = yield* machine({
+          limits: {
+            anonymous: {
+              ...LONG_LIVED_ANONYMOUS,
+              maxOpen: 2,
+              maxPerSource: 1,
+              admissionBurst: 1,
+              admissionRefill: Duration.days(1),
+            },
+          },
+        });
+        const bearer = yield* linkBearer(b);
+        const ticket = yield* earnedTicket(open, b, bearer);
+        const linked = { ...ticket, headers: "X-Forwarded-For: 10.240.0.1\r\n" };
+        // The initiator's agreement first, then the responder's, reading the message, fails.
+        const agree = nodeMeshCrypto.x25519SharedSecret;
+        const fault = vi
+          .spyOn(nodeMeshCrypto, "x25519SharedSecret")
+          .mockImplementationOnce(agree)
+          .mockImplementationOnce(() => {
+            throw new Error("the provider failed");
+          });
+        const faulted = yield* open(b, linked);
+        fault.mockRestore();
+        // Unread, it goes on as a first contact; another source then fills the anonymous pool.
+        expect(faulted.channel).toBeDefined();
+        expect(
+          (yield* open(b, { headers: "X-Forwarded-For: 10.241.0.1\r\n" })).channel,
+        ).toBeDefined();
+        // The token came back and the ticket is still good: read again, it buys the free slot.
+        expect((yield* open(b, linked)).channel).toBeDefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both("fields that fail to read run a source's ticket rate out, as false tickets do", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const burst = 2;
+      const b = yield* machine({
+        limits: {
+          anonymous: {
+            ...LONG_LIVED_ANONYMOUS,
+            maxOpen: 1,
+            maxPerSource: 1,
+            admissionBurst: burst + 2,
+            admissionRefill: Duration.days(1),
+          },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      const good = yield* earnedTicket(open, b, bearer);
+      expect((yield* open(b)).channel).toBeDefined();
+      // An early message's size and spelling, but bytes that do not decrypt: the peer's violation.
+      const garbage = Base64Url.encode(new Uint8Array(MESH_EARLY_FIRST_MESSAGE_BYTES).fill(0x5a));
+      const unreadable = {
+        headers: `t3-mesh-ticket: ${garbage}\r\n`,
+        protocols: `t3-mesh, t3-mesh-ticket.${garbage}`,
+      };
+      for (let index = 0; index < burst + 2; index += 1) {
+        expect((yield* open(b, unreadable)).status).toContain(" 503 ");
+      }
+      // Each kept its token spent, so the good ticket is not read, and the full pool turns it away.
+      expect((yield* open(b, good)).status).toContain(" 503 ");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
