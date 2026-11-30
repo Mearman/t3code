@@ -1101,6 +1101,56 @@ it.effect("presents a ticket only at the address that earned it", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+/**
+ * Stops `tap` taking connections, so a dial there is refused before anything goes out; open ones
+ * stay.
+ */
+const refuseNew = (tap: Tap) =>
+  Effect.sync(() => {
+    const port = Number(new URL(tap.url).port);
+    tap.server.close();
+    return Effect.promise(
+      () => new Promise<void>((listening) => tap.server.listen(port, "127.0.0.1", listening)),
+    );
+  });
+
+it.effect(
+  "offers a ticket given back by a dial that never went out on the next, before any wait",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+        const first = yield* tapTo(b.url);
+        const second = yield* tapTo(b.url);
+        const entry = yield* entryFor(box, identity, first.url, second.url);
+        yield* trust(a, entry, b);
+        const resolved = yield* a.links.resolve(box.environmentId).pipe(Effect.provide(a.context));
+        const client = yield* HttpClient.HttpClient.pipe(Effect.provide(a.context));
+        const authenticated = yield* client.execute(
+          HttpClientRequest.get(`${resolved.url}/test/authenticated`).pipe(
+            HttpClientRequest.bearerToken(resolved.token),
+          ),
+        );
+        expect(authenticated.status).toBe(200);
+        // The ticket notice has crossed once a second request on the channel is answered.
+        expect(yield* askThrough(a, identity)).toBe(200);
+        // The address that earned the ticket refuses connections and its channel ends: the request
+        // that reopens dials it with the ticket, refused before the upgrade went out, then the other.
+        const listen = yield* refuseNew(first);
+        yield* endChannel(first);
+        expect(yield* askAfterClose(a, identity)).toBe(200);
+        // One failure is short of a down route, so with no clock moved the next dial there is an
+        // ordinary one, not a last resort, and it carries the ticket the refused dial gave back.
+        yield* listen;
+        const sentFirst = first.sent.length;
+        second.goDark();
+        yield* endChannel(second);
+        expect(yield* askAfterClose(a, identity)).toBe(200);
+        expect(concatenated(first.sent.slice(sentFirst))).toContain("t3-mesh-ticket");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("a channel carrying its full share of streams is not counted down by its check", () =>
   Effect.scoped(
     Effect.gen(function* () {
