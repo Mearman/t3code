@@ -23,6 +23,7 @@ import {
 } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { meshEarlyFirstMessage } from "@t3tools/shared/mesh/resumption";
+import { MESH_ROUTE_PROBE_INTERVAL_MS } from "@t3tools/shared/mesh/routes";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
@@ -944,6 +945,9 @@ it.effect("a ticket whose upgrade never went out is offered on the next", () =>
       m.tap.pause();
       expect(yield* Effect.promise(m.authenticated)).toBe(0);
       expect(yield* Effect.promise(m.authenticated)).toBe(0);
+      // Two refused dials mark the only route down, and a request may try it again only once a
+      // measuring interval has passed. It passes while refused, so a measurement sends nothing.
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
       yield* Effect.promise(m.tap.listen);
       expect(yield* Effect.promise(m.authenticated)).toBe(200);
       // Earned on the first; the refused connection sent nothing; the next carries the ticket.
@@ -1047,6 +1051,9 @@ it.effect(
         for (const socket of tap.sockets) socket.destroy();
         expect(yield* Effect.promise(authenticated)).toBe(0);
         expect(yield* Effect.promise(authenticated)).toBe(0);
+        // Two failed dials mark the only route down, and a request may try it again only once a
+        // measuring interval has passed. It passes while TLS fails, so a measurement sends nothing.
+        yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
         tap.state.breaking = false;
         expect(yield* Effect.promise(authenticated)).toBe(200);
         const early = tap.upgrades.map(
@@ -1070,9 +1077,16 @@ it.effect("a ticket whose upgrade was answered any other way is never offered ag
       while (m.tap.upgrades.length < 2) {
         expect(yield* Effect.promise(m.authenticated)).toBe(0);
       }
+      // Those failures may mark the only route down, which a request tries again only once a
+      // measuring interval has passed.
+      yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
       expect(yield* Effect.promise(m.authenticated)).toBe(200);
-      // The answered upgrade carried it; the one after carries nothing, its ticket given up.
-      expect(m.early()).toEqual([false, true, false]);
+      // The answered upgrade carried it; none after it does, a measurement's included, as its
+      // ticket was given up.
+      const early = m.early();
+      expect(early.slice(0, 2)).toEqual([false, true]);
+      expect(early.length).toBeGreaterThanOrEqual(3);
+      expect(early.slice(2).some(Boolean)).toBe(false);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
