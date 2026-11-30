@@ -1052,7 +1052,13 @@ it.effect("only a request's dial spends a resumption ticket, never a measurement
         ),
       );
       expect(authenticated.status).toBe(200);
-      for (let round = 0; round < 3; round++) yield* nextRound(a);
+      // Measuring handshakes go to both addresses, the one that earned the ticket included, while
+      // its route is priced: none presents it.
+      const measuredFirst = first.connections();
+      const sentFirst = first.sent.length;
+      for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
+      expect(first.connections()).toBeGreaterThan(measuredFirst);
+      expect(concatenated(first.sent.slice(sentFirst))).not.toContain("t3-mesh-ticket");
       expect(concatenated(second.sent)).not.toContain("t3-mesh-ticket");
 
       // The channel ends; the request that reopens it presents the ticket the measurements left.
@@ -1067,7 +1073,7 @@ it.effect("only a request's dial spends a resumption ticket, never a measurement
 it.effect("presents a ticket only at the address that earned it", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+      const { identity, b, a } = yield* routedMachine(LONG_LIVED, { quickProbe: true });
       const first = yield* tapTo(b.url);
       const second = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, first.url, second.url);
@@ -1081,13 +1087,15 @@ it.effect("presents a ticket only at the address that earned it", () =>
         ),
       );
       expect(authenticated.status).toBe(200);
-      // The channel ends and its address stops answering, so the reopening request goes on to the
-      // other address, which another host could hold: the ticket stays with the one that earned it.
-      const sentSecond = second.sent.length;
-      yield* endChannel(first);
+      // The address that earned it stops answering and its checks find it down, so the next request
+      // dials only the other address, which another host could hold: it is offered no ticket.
       first.goDark();
+      for (let round = 0; round <= MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
+      const dialsFirst = first.connections();
+      const sentSecond = second.sent.length;
       expect(yield* askAfterClose(a, identity)).toBe(200);
-      expect(second.connections()).toBeGreaterThan(0);
+      expect(first.connections()).toBe(dialsFirst);
+      expect(concatenated(second.sent.slice(sentSecond))).toContain("Upgrade");
       expect(concatenated(second.sent.slice(sentSecond))).not.toContain("t3-mesh-ticket");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
