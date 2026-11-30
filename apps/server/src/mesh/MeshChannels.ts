@@ -444,6 +444,8 @@ const makeMeshChannels = (options: {
 
   // Only a request's dial takes a ticket: measuring moves no channel between the machine's pools.
   const tickets = makeMeshTickets();
+  // Channels whose keepalives run: their misses show a dead route, whatever a handshake says.
+  const keptAlive = new WeakSet<MeshChannel>();
 
   /** A channel that takes no new streams: requests go to a fresh one, its own streams finish. */
   const onDrain = (machine: Machine, channel: MeshChannel) => {
@@ -460,8 +462,16 @@ const makeMeshChannels = (options: {
     if (machine.current?.channel === channel) machine.current = undefined;
   };
 
-  /** One handshake over `route`, timed and recorded; nothing but the handshake is sent. */
-  const measure = async (machine: Machine, route: DirectRoute, forRequest: boolean) => {
+  /**
+   * One handshake over `route`, timed and recorded; nothing but the handshake is sent. A failure is
+   * counted against the route unless `counted` is false, when the caller judges it.
+   */
+  const measure = async (
+    machine: Machine,
+    route: DirectRoute,
+    forRequest: boolean,
+    counted = true,
+  ) => {
     const startedAt = performance.now();
     let opened: LiveChannel | undefined;
     // Single use: taken for the upgrade, and given back only when that upgrade never went out
@@ -476,6 +486,7 @@ const makeMeshChannels = (options: {
             crypto: nodeMeshCrypto,
           });
     let sent = false;
+    let keepalives = false;
     const onDrainOf = () => {
       if (opened !== undefined) onDrain(machine, opened.channel);
     };
@@ -496,7 +507,11 @@ const makeMeshChannels = (options: {
             sent = true;
           },
           onTicket: (issued) => tickets.earned(machine.fingerprint, issued, route.url),
-          every: options.every,
+          // The initiator schedules a check only when the responder agreed to keepalives.
+          every: (ms, tick) => {
+            keepalives = true;
+            return options.every(ms, tick);
+          },
           after: options.after,
           deadlineMs: options.dialTimeoutMs,
           onMissed: (failedUrl) => {
@@ -513,6 +528,7 @@ const makeMeshChannels = (options: {
       );
 
       machine.router.succeeded(route.key, performance.now() - startedAt, options.nowMillis());
+      if (keepalives) keptAlive.add(opened.channel);
       machine.worked = [route.url, ...machine.worked.filter((url) => url !== route.url)].slice(
         0,
         MESH_REMEMBERED_ADDRESSES,
@@ -522,17 +538,20 @@ const makeMeshChannels = (options: {
       if (kept !== undefined && resumption !== undefined && (!sent || isBusy(error))) {
         tickets.giveBack(machine.fingerprint, kept);
       }
-      recordFailure(machine, route.key, error, options.nowMillis());
+      if (counted) recordFailure(machine, route.key, error, options.nowMillis());
       throw error;
     }
   };
 
   /**
-   * Checks the open channel's route with one ordinary request inside it, costing no handshake and
-   * no slot at the machine. A channel whose route went dark answers nothing, which counts as
-   * failed; an answer only says the route works, since it is not priced like a handshake.
+   * Checks the open channel with one ordinary request inside it, costing no handshake and no slot
+   * at the machine: `answered` shows the channel works, which a handshake cannot, and `silent`
+   * counts the route failed. `refused` (no stream free here, or draining there) shows nothing.
    */
-  const measureOpen = async (machine: Machine, current: NonNullable<Machine["current"]>) => {
+  const measureOpen = async (
+    machine: Machine,
+    current: NonNullable<Machine["current"]>,
+  ): Promise<"answered" | "silent" | "refused"> => {
     const origin = meshOriginFor(machine.fingerprint);
     const signal = AbortSignal.timeout(options.probeTimeoutMs);
     try {
@@ -545,10 +564,12 @@ const makeMeshChannels = (options: {
       // A request's round trip includes the machine answering it, so it is not compared with the
       // handshakes that price every other route: it only says the route still works.
       machine.router.alive(current.key, options.nowMillis());
+      return "answered";
     } catch {
-      // Only silence is a route failure. A stream refused (the channel full here, or draining
-      // there) or reset was answered or never sent, so the route is judged by its next check.
-      if (signal.aborted) machine.router.failed(current.key, options.nowMillis());
+      // Only silence is a route failure. A stream refused or reset was answered or never sent.
+      if (!signal.aborted) return "refused";
+      machine.router.failed(current.key, options.nowMillis());
+      return "silent";
     }
   };
 
@@ -624,17 +645,32 @@ const makeMeshChannels = (options: {
     // The open channel is also checked inside it for free: only that shows the channel works.
     const free = new Set(current === undefined ? [] : [current.key]);
     const due = machine.router.dueProbes(nowMs, free);
-    const open = current === undefined ? undefined : due.find((r) => r.key === current.key);
     const openRoute = priceOpen
       ? machine.router.order().find((r) => r.key === current.key)
       : undefined;
-    const handshaken = [
-      ...(openRoute === undefined ? [] : [openRoute]),
-      ...due.filter((route) => !free.has(route.key)),
-    ];
-    // One handshake at a time, so probing a machine holds at most one of its per-source slots; the
-    // open channel is checked alongside, since that takes no slot.
+    // Checked whenever it is priced too, since only the check can outweigh a failed handshake.
+    const checked =
+      current !== undefined && (openRoute !== undefined || due.some((r) => r.key === current.key))
+        ? measureOpen(machine, current)
+        : undefined;
+    // A handshake there that fails counts against the route only when nothing shows the channel
+    // alive: its check not answered and no keepalives on it. Otherwise it is new connections that
+    // fail, as when the machine's handshake slots are taken, and the channel goes on working.
+    const priceOpenRoute = async () => {
+      if (current === undefined || openRoute === undefined) return;
+      await measure(machine, openRoute, false, false).then(
+        (channel) => void channel.close(),
+        async (error: unknown) => {
+          const alive = (await checked) === "answered" || keptAlive.has(current.channel);
+          if (!alive) recordFailure(machine, current.key, error, options.nowMillis());
+        },
+      );
+    };
+    const handshaken = due.filter((route) => !free.has(route.key));
+    // One handshake at a time, the open route's first, so probing a machine holds at most one of
+    // its per-source slots; the open channel is checked alongside, since that takes no slot.
     const handshakes = (async () => {
+      await priceOpenRoute();
       for (const route of handshaken) {
         const channel = await measure(machine, route, false).catch(() => undefined);
         if (channel === undefined) continue;
@@ -647,10 +683,7 @@ const makeMeshChannels = (options: {
         else channel.close();
       }
     })();
-    await Promise.all([
-      handshakes,
-      current !== undefined && open !== undefined ? measureOpen(machine, current) : undefined,
-    ]);
+    await Promise.all([handshakes, checked]);
     closeDead(machine);
   };
 

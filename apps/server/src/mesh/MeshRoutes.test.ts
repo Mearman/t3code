@@ -72,18 +72,18 @@ const QUICK_PROBE_TIMEOUT = Duration.millis(500);
 /** Real time a fiber or connection is given to settle once nothing should hold it. */
 const SETTLE_MS = 5_000;
 
-/** The machine that reaches others, measuring open channels within `probeTimeout`. */
 /** The dial deadline runs on the test clock too: a round's jump must not cut a real dial. */
 const UNHURRIED_DIAL = Duration.days(1);
 
-const linkingWith = (probeTimeout: Duration.Duration) =>
+/** The machine that reaches others, measuring open channels within `probeTimeout`. */
+const linkingWith = (probeTimeout: Duration.Duration, dialTimeout = UNHURRIED_DIAL) =>
   Layer.build(
     Layer.fresh(
       layerLinkingEnvironment(laptop).pipe(
         Layer.provide(
           Layer.succeed(MeshChannels.MeshChannelTimings, {
             probeTimeout,
-            dialTimeout: UNHURRIED_DIAL,
+            dialTimeout,
           }),
         ),
       ),
@@ -113,7 +113,9 @@ const LONG_LIVED = {
 };
 
 /**
- * The responder's handshake deadline runs on the test clock, so a round's jump would pass it while a dial the layer's own tick started is still on the real network. These tests are about routes.
+ * The responder's handshake deadline runs on the test clock, so a round's jump would pass it while
+ * a
+ * dial the layer's own tick started is still on the real network. These tests are about routes.
  */
 const UNHURRIED = { handshakeDeadline: Duration.days(1) };
 
@@ -135,6 +137,24 @@ const routedMachine = (
         ? QUICK_PROBE_TIMEOUT
         : MeshChannels.MeshChannelTimings.defaultValue().probeTimeout;
     return { identity, b, a: yield* linkingWith(probeTimeout) };
+  });
+
+/**
+ * A machine and the one that reaches it on every production deadline, the dial's and the
+ * responder's
+ * handshake's: measuring handshakes there fail by deadline whenever the clock jumps past one.
+ */
+const productionMachine = (features?: number) =>
+  Effect.gen(function* () {
+    const identity = generateMeshIdentityKeyPair();
+    const b = yield* serveMachine({
+      descriptor: withIdentity(box, identity),
+      proof: identity,
+      channel: certified(identity, box.environmentId),
+      limits: { ...LONG_LIVED, ...(features === undefined ? {} : { features }) },
+    });
+    const timings = MeshChannels.MeshChannelTimings.defaultValue();
+    return { identity, b, a: yield* linkingWith(timings.probeTimeout, timings.dialTimeout) };
   });
 
 /** One request to `identity`'s mesh origin, as link traffic makes it. */
@@ -1173,6 +1193,117 @@ it.effect("a channel carrying its full share of streams is not counted down by i
       if (first === undefined) return yield* Effect.die("no requests");
       // Still in flight: the channel it rides was not closed as a route found down.
       expect(Option.isNone(yield* exitWithin(first, 1_000))).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/**
+ * How long the address of an open channel goes without answering new connections in these tests.
+ */
+const HANDSHAKES_UNANSWERED_MS = 5 * 60_000;
+/** Test-clock steps short of every deadline, each given real time for the network to answer in. */
+const STEP_MS = 2_000;
+
+/**
+ * Steps the clock on while new connections to `tap` go unanswered, as a responder with no handshake
+ * slot free or a path dropping new flows; the channel already open there is untouched. Each step
+ * waits for `held` a little real time; true if it was still running after every step.
+ */
+const outlivesUnansweredHandshakes = (tap: Tap, held: Fiber.Fiber<number, unknown>) =>
+  Effect.gen(function* () {
+    const before = tap.connections();
+    tap.slowNew(10 * HANDSHAKES_UNANSWERED_MS);
+    for (let elapsed = 0; elapsed < HANDSHAKES_UNANSWERED_MS; elapsed += STEP_MS) {
+      yield* TestClock.adjust(Duration.millis(STEP_MS));
+      if (Option.isSome(yield* exitWithin(held, 30))) return false;
+    }
+    // Measuring went on and its handshakes went unanswered, so the test met the case it names.
+    expect(tap.connections() - before).toBeGreaterThanOrEqual(MESH_ROUTE_DOWN_AFTER_FAILURES);
+    return true;
+  });
+
+it.effect.each([
+  { label: "with keepalives", features: undefined },
+  { label: "without keepalives", features: 0 },
+] as const)(
+  "keeps a working channel whose address stops answering new handshakes, $label",
+  ({ label, features }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { identity, b, a } = yield* productionMachine(features);
+        const live = yield* tapTo(b.url);
+        const entry = yield* entryFor(box, identity, live.url);
+        yield* a.channels.setRoutes(() => [entry]);
+        expect(yield* askThrough(a, identity)).toBe(200);
+        for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
+        const entered = holdEntered(`unanswered-${label}`);
+        const held = yield* Effect.forkChild(
+          holdThrough(a, identity, 10 * HANDSHAKES_UNANSWERED_MS, `unanswered-${label}`),
+        );
+        yield* Effect.promise(() => entered);
+        // Its in-channel check answers, which a failed handshake to the address cannot outweigh.
+        expect(yield* outlivesUnansweredHandshakes(live, held)).toBe(true);
+        expect(yield* ridesFirstChannel(a, identity, live)).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps a full channel with keepalives whose address stops answering new handshakes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* productionMachine();
+      const live = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, live.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
+      // No stream is free for the in-channel check, so the keepalives answered show it works.
+      const held: Array<Fiber.Fiber<number, unknown>> = [];
+      for (let index = 0; index < MESH_MAX_STREAMS; index++) {
+        const entered = holdEntered(`kept-${index}`);
+        held.push(
+          yield* Effect.forkChild(
+            holdThrough(a, identity, 10 * HANDSHAKES_UNANSWERED_MS, `kept-${index}`),
+          ),
+        );
+        yield* Effect.promise(() => entered);
+      }
+      const first = held[0];
+      if (first === undefined) return yield* Effect.die("no requests");
+      expect(yield* outlivesUnansweredHandshakes(live, first)).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("fails the requests on a full channel without keepalives once its route goes dark", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* productionMachine(0);
+      const only = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, only.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
+      const held: Array<Fiber.Fiber<number, unknown>> = [];
+      for (let index = 0; index < MESH_MAX_STREAMS; index++) {
+        const entered = holdEntered(`dark-full-${index}`);
+        held.push(
+          yield* Effect.forkChild(holdThrough(a, identity, 6_000_000, `dark-full-${index}`)),
+        );
+        yield* Effect.promise(() => entered);
+      }
+      // Nothing can show this channel alive: no stream is free for its check and it has no
+      // keepalives, so failed handshakes to its address count, and it fails rather than hangs.
+      only.goDark();
+      const first = held[0];
+      if (first === undefined) return yield* Effect.die("no requests");
+      const rounds = Math.ceil(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS) + 1;
+      let ended = false;
+      for (let round = 0; round < rounds && !ended; round++) {
+        yield* nextRound(a);
+        ended = Option.isSome(yield* exitWithin(first, 300));
+      }
+      expect(ended).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
