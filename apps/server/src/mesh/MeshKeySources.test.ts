@@ -2,39 +2,54 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { nobleRandomDraws } from "@t3tools/shared/mesh/nobleRandomness.testkit";
+import { nobleImportViolations } from "@t3tools/shared/mesh/nobleImports.testkit";
 import { describe, expect, it } from "@effect/vitest";
 
-// The server draws every mesh key from Node's CSPRNG through the platform's random-bytes function, never noble's own source, directly or through the shared generators kept for tests.
+// The server takes nothing from noble: every mesh key it makes or draws comes from Node's CSPRNG through the platform's random-bytes function, and its cryptography goes through the shared primitives. No production module imports a testkit, where the key generators kept for tests live.
 const SOURCE_ROOT = NodePath.resolve(import.meta.dirname, "..");
 
 const productionSources = (directory: string): Array<string> =>
   NodeFS.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = NodePath.join(directory, entry.name);
-    if (entry.isDirectory()) return productionSources(path);
+    // Test support lives in testkit and testUtils directories as well as in testkit files.
+    if (entry.isDirectory()) {
+      return entry.name === "testkit" || entry.name === "testUtils" ? [] : productionSources(path);
+    }
     return /\.ts$/u.test(entry.name) && !/\.test\.ts$|\.testkit\.ts$/u.test(entry.name)
       ? [path]
       : [];
   });
 
-describe("the server's mesh keys", () => {
-  it("are never drawn from noble's own randomness", () => {
-    const draws = productionSources(SOURCE_ROOT).flatMap((path) =>
-      nobleRandomDraws(NodeFS.readFileSync(path, "utf8")).map(
-        ({ draw, inside }) => `${NodePath.relative(SOURCE_ROOT, path)}: ${inside}: ${draw}`,
-      ),
-    );
-    expect(draws).toEqual([]);
-  });
+const SOURCES = productionSources(SOURCE_ROOT).map((path) => ({
+  file: NodePath.relative(SOURCE_ROOT, path),
+  text: NodeFS.readFileSync(path, "utf8"),
+}));
 
-  it("reads every production source under the server's own tree, and no test", () => {
-    const files = productionSources(SOURCE_ROOT).map((path) =>
-      NodePath.relative(SOURCE_ROOT, path),
-    );
+describe("the server's production code", () => {
+  it("is read in full, the mesh key modules among it and no test", () => {
+    const files = SOURCES.map(({ file }) => file);
     expect({
       channelKey: files.includes(NodePath.join("mesh", "MeshChannelKey.ts")),
       identity: files.includes(NodePath.join("mesh", "MeshIdentity.ts")),
-      tests: files.filter((file) => /\.test\.ts$|\.testkit\.ts$/u.test(file)),
+      tests: files.filter((file) =>
+        /\.test\.ts$|\.testkit\.ts$|(?:^|[/\\])(?:testkit|testUtils)[/\\]/u.test(file),
+      ),
     }).toEqual({ channelKey: true, identity: true, tests: [] });
+  });
+
+  it("takes nothing from noble", () => {
+    expect(
+      SOURCES.flatMap(({ file, text }) =>
+        nobleImportViolations(text, {}).map((violation) => `${file}: ${violation}`),
+      ),
+    ).toEqual([]);
+  });
+
+  it("imports no testkit", () => {
+    expect(
+      SOURCES.filter(({ text }) => /from\s*["'][^"']*\.testkit(?:\.ts)?["']/u.test(text)).map(
+        ({ file }) => file,
+      ),
+    ).toEqual([]);
   });
 });

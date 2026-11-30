@@ -13,12 +13,12 @@ import {
   type MeshChannelStreamHandlers,
   meshRecord,
 } from "./channel.ts";
+import { generateNoiseKeyPair } from "./keys.testkit.ts";
 import { nobleMeshCrypto } from "./crypto.ts";
 import { reasonOf } from "./errors.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { encodeMeshFrame } from "./mux.ts";
 import { meshHandshakePair } from "./initiator.testkit.ts";
-import { generateNoiseKeyPair } from "./noise.ts";
 import { meshHostFingerprint, meshOriginFingerprint, meshOriginFor } from "./origin.ts";
 
 const lengthOf = (value: unknown) =>

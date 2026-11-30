@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 
+import { generateNoiseKeyPair } from "./keys.testkit.ts";
 import {
   createMeshRecordReader,
   MESH_CERTIFICATE_MAX_BYTES,
@@ -23,7 +24,7 @@ import {
   serveResponder,
 } from "./initiator.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
-import { createNkResponderWith, generateNoiseKeyPair } from "./noise.ts";
+import { createNkResponderWith } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 const encoder = new TextEncoder();

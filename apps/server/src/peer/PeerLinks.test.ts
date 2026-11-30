@@ -41,10 +41,8 @@ import {
   type ServedPeer,
 } from "./PeerLinks.testkit.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
-import {
-  generateMeshIdentityKeyPair,
-  meshIdentityFingerprint,
-} from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
+import { meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";

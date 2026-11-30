@@ -12,12 +12,12 @@ import {
   encodeMeshDiscoveryPacket,
 } from "@t3tools/shared/mesh/discovery";
 import {
-  generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
   type MeshIdentityKeyPair,
   signMeshPresence,
   verifyMeshPresence,
 } from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";

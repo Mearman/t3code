@@ -1,13 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";
 
+import { generateMeshIdentityKeyPair } from "./keys.testkit.ts";
 import {
   decodeMeshDiscoveryPacket,
   encodeMeshDiscoveryPacket,
   MESH_DISCOVERY_MAX_PACKET_BYTES,
 } from "./discovery.ts";
 import {
-  generateMeshIdentityKeyPair,
   MESH_PRESENCE_MAX_LABEL_LENGTH,
   MESH_PRESENCE_MAX_URL_LENGTH,
   MESH_PRESENCE_MAX_URLS,

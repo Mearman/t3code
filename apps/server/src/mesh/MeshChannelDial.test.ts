@@ -5,7 +5,6 @@ import * as NodeTimers from "node:timers";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import {
-  generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
   signMeshStaticKeyCertificate,
 } from "@t3tools/shared/mesh/identity";
@@ -14,7 +13,11 @@ import {
   meshCertificateRecord,
   meshRecord,
 } from "@t3tools/shared/mesh/channel";
-import { createNkResponderWith, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
+import {
+  generateMeshIdentityKeyPair,
+  generateNoiseKeyPair,
+} from "@t3tools/shared/mesh/keys.testkit";
+import { createNkResponderWith } from "@t3tools/shared/mesh/noise";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";

@@ -12,12 +12,12 @@ import {
   meshCertificateRecord,
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
+import { signMeshStaticKeyCertificate } from "@t3tools/shared/mesh/identity";
 import {
   generateMeshIdentityKeyPair,
-  signMeshStaticKeyCertificate,
-} from "@t3tools/shared/mesh/identity";
+  generateNoiseKeyPair,
+} from "@t3tools/shared/mesh/keys.testkit";
 import { nobleMeshCrypto } from "@t3tools/shared/mesh/crypto";
-import { generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import { MESH_MAX_MESSAGE_BYTES, meshMessageCuts } from "./meshMessageCuts.ts";

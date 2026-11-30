@@ -1,6 +1,6 @@
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { NodeHttpServer } from "@effect/platform-node";
 import { EventId, type OrchestrationV2StoredEvent, ThreadId } from "@t3tools/contracts";
-import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { expect, it } from "@effect/vitest";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";

@@ -3,13 +3,13 @@ import { describe, expect, it } from "@effect/vitest";
 import { x25519 } from "@noble/curves/ed25519";
 import { vi } from "vite-plus/test";
 
+import { generateMeshIdentityKeyPair, generateNoiseKeyPair } from "./keys.testkit.ts";
 import {
   createMeshRecordReader,
   MESH_FEATURE_KEEPALIVE,
   MESH_SUPPORTED_FEATURES,
 } from "./channel.ts";
 import { type MeshCrypto, nobleMeshCrypto, nobleMeshPrimitives } from "./crypto.ts";
-import { generateMeshIdentityKeyPair } from "./identity.ts";
 import {
   certificateRecordFor,
   failureOf,
@@ -24,7 +24,6 @@ import {
   ticketNotice,
 } from "./initiator.testkit.ts";
 import { MESH_KEEPALIVE_INTERVAL_MS, MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
-import { generateNoiseKeyPair } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 const encoder = new TextEncoder();

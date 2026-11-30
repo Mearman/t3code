@@ -3,12 +3,12 @@ import { chacha20poly1305 } from "@noble/ciphers/chacha";
 import * as Hex from "effect/encoding/Hex";
 import * as Result from "effect/Result";
 
+import { generateNoiseKeyPair } from "./keys.testkit.ts";
 import { CipherState, NOISE_MAX_NONCE } from "./cipherState.ts";
 import { failureOf, reasonOf } from "./errors.testkit.ts";
 import {
   createNkInitiatorWith,
   createNkResponderWith,
-  generateNoiseKeyPair,
   type NoiseKeyPair,
   NOISE_MAX_MESSAGE_BYTES,
   NOISE_MAX_PLAINTEXT_BYTES,

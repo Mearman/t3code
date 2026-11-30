@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { x25519 } from "@noble/curves/ed25519";
 
+import { generateNoiseKeyPair } from "./keys.testkit.ts";
 import { acceptMeshInitiator, createMeshRecordReader } from "./channel.ts";
 import { nobleMeshCrypto } from "./crypto.ts";
 import { reasonOf } from "./errors.testkit.ts";
@@ -11,7 +12,7 @@ import {
   seededRandom,
   serveResponder,
 } from "./initiator.testkit.ts";
-import { createNkInitiatorWith, generateNoiseKeyPair } from "./noise.ts";
+import { createNkInitiatorWith } from "./noise.ts";
 
 const firstMessage = (staticPublicKey: Uint8Array) =>
   createNkInitiatorWith({
