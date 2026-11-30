@@ -1,9 +1,6 @@
 import { NodeHttpServer } from "@effect/platform-node";
-import {
-  generateMeshIdentityKeyPair,
-  meshIdentityFingerprint,
-  type MeshIdentityKeyPair,
-} from "@t3tools/shared/mesh/identity";
+import { meshIdentityFingerprint, type MeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/mux";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import {
@@ -76,11 +73,19 @@ const QUICK_PROBE_TIMEOUT = Duration.millis(500);
 const SETTLE_MS = 5_000;
 
 /** The machine that reaches others, measuring open channels within `probeTimeout`. */
+/** The dial deadline runs on the test clock too: a round's jump must not cut a real dial. */
+const UNHURRIED_DIAL = Duration.days(1);
+
 const linkingWith = (probeTimeout: Duration.Duration) =>
   Layer.build(
     Layer.fresh(
       layerLinkingEnvironment(laptop).pipe(
-        Layer.provide(Layer.succeed(MeshChannels.MeshChannelTimings, { probeTimeout })),
+        Layer.provide(
+          Layer.succeed(MeshChannels.MeshChannelTimings, {
+            probeTimeout,
+            dialTimeout: UNHURRIED_DIAL,
+          }),
+        ),
       ),
     ),
   ).pipe(
@@ -196,12 +201,25 @@ const nextRound = (a: Linking) =>
     Effect.andThen(a.channels.probe),
   );
 
+/** Whether `promise` settles, either way, within `ms` of real time. */
+const settledWithin = (promise: Promise<unknown>, ms: number) =>
+  Effect.promise(() =>
+    settlesWithin(
+      promise.then(
+        () => true,
+        () => true,
+      ),
+      ms,
+      false,
+    ),
+  );
+
 /** Closes every connection through `tap`, as when the machine ends its channel. */
 const endChannel = (tap: Tap) =>
   Effect.gen(function* () {
     const closed = tap.nextClose();
     for (const socket of tap.sockets) socket.destroy();
-    yield* settlesWithin(closed, SETTLE_MS);
+    yield* settledWithin(closed, SETTLE_MS);
   });
 
 it("states the bounds a deployment relies on", () => {
@@ -535,7 +553,7 @@ it.effect("never opens a channel for a machine with none open: only a request do
       const closed = live.nextClose();
       yield* nextRound(a);
       expect(live.connections()).toBe(2);
-      expect(yield* settlesWithin(closed, SETTLE_MS)).toBe(true);
+      expect(yield* settledWithin(closed, SETTLE_MS)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -819,7 +837,7 @@ it.effect("measures a machine again once a request uses it after its window laps
       // Measured again, the route is found down and its channel closed.
       const closed = live.nextClose();
       for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
-      expect(yield* settlesWithin(closed, SETTLE_MS)).toBe(true);
+      expect(yield* settledWithin(closed, SETTLE_MS)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1046,7 +1064,7 @@ it.effect("only a request's dial spends a resumption ticket, never a measurement
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a ticket survives a dial that fails, and goes with the next one that completes", () =>
+it.effect("presents a ticket only at the address that earned it", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine(LONG_LIVED);
@@ -1063,13 +1081,14 @@ it.effect("a ticket survives a dial that fails, and goes with the next one that 
         ),
       );
       expect(authenticated.status).toBe(200);
-      // The channel ends and its address stops answering: the reopening request dials it first,
-      // with the ticket, and fails; the ticket is still held, and goes with its next dial.
+      // The channel ends and its address stops answering, so the reopening request goes on to the
+      // other address, which another host could hold: the ticket stays with the one that earned it.
       const sentSecond = second.sent.length;
       yield* endChannel(first);
       first.goDark();
       expect(yield* askAfterClose(a, identity)).toBe(200);
-      expect(concatenated(second.sent.slice(sentSecond))).toContain("t3-mesh-ticket");
+      expect(second.connections()).toBeGreaterThan(0);
+      expect(concatenated(second.sent.slice(sentSecond))).not.toContain("t3-mesh-ticket");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1165,7 +1184,12 @@ it.effect("re-prices the open route with a channel it then closes, keeping the o
       const rounds = Math.ceil(MESH_ROUTE_REPRICE_MS / MESH_ROUTE_PROBE_INTERVAL_MS) + 1;
       for (let round = 0; round < rounds; round++) yield* nextRound(a);
       expect(live.connections()).toBeGreaterThan(1);
-      // Requests still ride the first channel: the re-pricing one was closed, not adopted.
+      // The re-pricing channel was closed, not adopted, once it said what it says on opening.
+      for (let wait = 0; live.open() > 1 && wait < 4; wait++) {
+        yield* settledWithin(live.nextClose(), SETTLE_MS);
+      }
+      expect(live.open()).toBe(1);
+      // Requests still ride the first channel.
       const before = live.sentBy();
       expect(yield* askThrough(a, identity)).toBe(200);
       const after = live.sentBy();

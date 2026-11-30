@@ -335,7 +335,10 @@ export interface Tap {
   readonly answerBusy: (count?: number) => void;
   /** Connections the tap answered busy. */
   readonly busyAnswers: () => number;
-  /** Replies from the machine are held until `release`, so a request stays in flight. */
+  /**
+   * Replies from the machine on the connections open now are held until `release`, so a request
+   * on them stays in flight while new connections, a measuring handshake among them, carry on.
+   */
   readonly hold: () => void;
   readonly release: () => void;
   /**
@@ -377,7 +380,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
           let busy = 0;
           let busyAnswers = 0;
           let dark = false;
-          let holding = false;
+          const holding = new Set<number>();
           const heldReplies: Array<() => void> = [];
           const waiting: Array<() => void> = [];
           const holdWaiting: Array<() => void> = [];
@@ -428,7 +431,7 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               if (dark) return;
               received.push(chunk);
               const deliver = () => later(lag, () => client.write(chunk));
-              if (!holding) return deliver();
+              if (!holding.has(index)) return deliver();
               heldReplies.push(deliver);
               for (const wake of holdWaiting.splice(0)) wake();
             });
@@ -454,10 +457,10 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               },
               busyAnswers: () => busyAnswers,
               hold: () => {
-                holding = true;
+                for (let open = 0; open < perConnection.length; open++) holding.add(open);
               },
               release: () => {
-                holding = false;
+                holding.clear();
                 for (const deliver of heldReplies.splice(0)) deliver();
               },
               onConnection: (react) => {
@@ -499,15 +502,6 @@ export const exitWithin = <A, E>(fiber: Fiber.Fiber<A, E>, ms: number) =>
     Effect.asSome,
     Effect.raceFirst(realDelay(ms).pipe(Effect.as(Option.none<Exit.Exit<A, E>>()))),
   );
-
-/** Whether `promise` settles within `ms` of real time. */
-export const settlesWithin = (promise: Promise<unknown>, ms: number) =>
-  Effect.promise(() =>
-    promise.then(
-      () => true,
-      () => true,
-    ),
-  ).pipe(Effect.raceFirst(realDelay(ms).pipe(Effect.as(false))));
 
 /** Everything a tap recorded, as text, to search for what must not appear in clear. */
 export const concatenated = (chunks: ReadonlyArray<Buffer>) =>
