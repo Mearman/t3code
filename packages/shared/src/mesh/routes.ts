@@ -88,7 +88,8 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
   dueProbes(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
   /**
    * The routes a request may dial now, in order: down ones only once their wait has passed, or,
-   * when every route is down and waiting, the one least recently tried, at most once an interval.
+   * when every route is down and waiting, the one least recently tried, at most one such dial a
+   * measuring interval for the machine however many routes it has.
    */
   dialPlan(nowMs: number): ReadonlyArray<C>;
   /**
@@ -215,6 +216,8 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     // Right after a network change a failed measurement describes the new network: it is down.
     route.failures = route.stale ? MESH_ROUTE_DOWN_AFTER_FAILURES : route.failures + 1;
     route.stale = false;
+    // The route was tried now, whatever asked for it, so a down one waits from here.
+    route.askedAtMs = nowMs;
     choose(nowMs);
   };
 
@@ -278,15 +281,15 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       );
       if (ready.length > 0) return ready.map((route) => route.candidate);
       // Every route is down and waiting: a request may still try one, as the only way to reach
-      // the machine, but no more often than routes are measured, so a dead machine costs little.
-      const lastResort = all
-        .filter(
-          (route) =>
-            route.dialedAtMs === undefined ||
-            nowMs - route.dialedAtMs >= MESH_ROUTE_PROBE_INTERVAL_MS,
-        )
-        .sort((a, b) => (a.dialedAtMs ?? 0) - (b.dialedAtMs ?? 0))[0];
-      return lastResort === undefined ? [] : [lastResort.candidate];
+      // the machine, but once a measuring interval after the machine's latest dial to any route,
+      // so a dead machine costs little; a channel found dead clears its route's, to try it at once.
+      const latest = Math.max(...all.map((route) => route.dialedAtMs ?? Number.NEGATIVE_INFINITY));
+      const paced = nowMs - latest < MESH_ROUTE_PROBE_INTERVAL_MS;
+      const lastResort = [...all].sort(
+        (a, b) =>
+          (a.dialedAtMs ?? Number.NEGATIVE_INFINITY) - (b.dialedAtMs ?? Number.NEGATIVE_INFINITY),
+      )[0];
+      return paced || lastResort === undefined ? [] : [lastResort.candidate];
     },
     dialing(key, nowMs) {
       const route = routes.get(key);
