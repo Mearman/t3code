@@ -11,6 +11,7 @@ import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
+  isMeshPeerViolation,
   MESH_SUPPORTED_FEATURES,
   MESH_TICKET_BYTES,
   type MeshAcceptedInitiator,
@@ -570,7 +571,7 @@ const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
 });
 
 /**
- * Reads an early first message at the upgrade. A good ticket buys a free authenticated slot, and only then is the reply written (`resumed`); a good ticket that finds the pool full, or whose reply could not be written, is returned as `good` alone, for the caller to spend unless it answers 503. A false or spent ticket costs one X25519 agreement, one ChaCha20-Poly1305 open, a 32-byte random draw and a ticket-rate token from its own source; a good one gives the token back. Undefined for no early message, or for a source out of tokens, whose field is then not read at all: a good ticket in it stays good until it expires.
+ * Reads an early first message at the upgrade. A good ticket buys a free authenticated slot, and only then is the reply written (`resumed`); a good ticket that finds the pool full, or whose reply could not be written, is returned as `good` alone, for the caller to spend unless it answers 503. A false or spent ticket costs one X25519 agreement, one ChaCha20-Poly1305 open, a 32-byte random draw and a ticket-rate token from its own source; a good one gives the token back. Undefined, the caller then admitting a first contact or answering 503, for: no early message; a source out of tokens, whose field is not read; a field that fails to read, a false or malformed one keeping its token spent, a fault on this side (the provider or the random draw) giving it back; and a false or spent ticket. A field not read leaves a good ticket in it good until it expires.
  */
 const resume = (state: RouteState, clientAddress: string, early: Uint8Array | undefined) => {
   if (early === undefined || !state.ticketRate.take(clientAddress)) return undefined;
@@ -593,11 +594,15 @@ const resume = (state: RouteState, clientAddress: string, early: Uint8Array | un
         return release !== undefined;
       },
     });
-  } catch {
-    // A fault writing the reply, the provider failing on this side after `admits` took a slot:
-    // the slot goes back, and a good ticket is settled as one that bought none.
+  } catch (error) {
+    // After `admits` took a good ticket, only a fault on this side writing the reply: the slot
+    // goes back, and the ticket is settled as one that bought none.
     release?.();
-    return good === undefined ? undefined : { good, resumed: undefined };
+    if (good !== undefined) return { good, resumed: undefined };
+    // A false or malformed field keeps its token spent. A fault on this side reading one read
+    // nothing: the token goes back, and the ticket, unread, stays good.
+    if (!isMeshPeerViolation(error)) state.ticketRate.refund(clientAddress);
+    return undefined;
   }
   if (good === undefined) return undefined;
   return {
@@ -660,9 +665,9 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   const read = resume(state, clientAddress, meshEarlyFirstMessage(field));
   const resumed = read?.resumed;
   const release = resumed?.release ?? acquireSlot(state, clientAddress);
-  // A good ticket read here and answered 503 stays good, so the initiator may offer it again;
-  // answered anything else, a resumption or a first contact, it is spent in this same step. A
-  // field not read (refused before, or its source's ticket rate spent) leaves its ticket good.
+  // A good ticket read here and answered 503 stays good; answered anything else, it is spent in
+  // this step. A field not read (refused before, its source's tokens spent, a fault reading it,
+  // or a connection lost first) leaves its ticket good until it expires.
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,

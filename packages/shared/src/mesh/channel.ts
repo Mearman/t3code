@@ -1,3 +1,5 @@
+import * as Schema from "effect/Schema";
+
 import type { MeshCrypto } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
 import { createMeshKeepalive } from "./keepalive.ts";
@@ -199,6 +201,17 @@ function drawResponderKey(crypto: MeshCrypto): Uint8Array {
     });
   }
   return bytes;
+}
+
+const isMeshProtocolError = Schema.is(MeshProtocolError);
+
+/**
+ * Whether `error`, thrown while reading what a peer sent, is that peer's violation (a message that
+ * does not decrypt or has the wrong shape) rather than a fault on this side, such as the crypto
+ * provider or the random draw failing.
+ */
+export function isMeshPeerViolation(error: unknown): boolean {
+  return isMeshProtocolError(error) && error.channelFatal;
 }
 
 /** A responder's answer to an initiator's first handshake message. */
