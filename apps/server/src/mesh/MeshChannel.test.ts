@@ -1078,15 +1078,14 @@ it.effect("a ticket whose upgrade was answered any other way is never offered ag
         expect(yield* Effect.promise(m.authenticated)).toBe(0);
       }
       // Those failures may mark the only route down, which a request tries again only once a
-      // measuring interval has passed.
+      // measuring interval has passed. It passes while nothing is accepted, so a measurement then
+      // sends no upgrade and the request's is the only one after the answered one.
+      m.tap.pause();
       yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
+      yield* Effect.promise(m.tap.listen);
       expect(yield* Effect.promise(m.authenticated)).toBe(200);
-      // The answered upgrade carried it; none after it does, a measurement's included, as its
-      // ticket was given up.
-      const early = m.early();
-      expect(early.slice(0, 2)).toEqual([false, true]);
-      expect(early.length).toBeGreaterThanOrEqual(3);
-      expect(early.slice(2).some(Boolean)).toBe(false);
+      // The answered upgrade carried it; the one after carries nothing, its ticket given up.
+      expect(m.early()).toEqual([false, true, false]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
