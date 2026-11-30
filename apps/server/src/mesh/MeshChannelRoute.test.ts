@@ -2,14 +2,20 @@
 import * as NodeHttp from "node:http";
 
 import { NodeHttpServer } from "@effect/platform-node";
-import { MESH_MAX_REFUSED_STREAMS, meshRecord } from "@t3tools/shared/mesh/channel";
+import {
+  MESH_MAX_REFUSED_STREAMS,
+  MESH_TICKET_BYTES,
+  meshRecord,
+} from "@t3tools/shared/mesh/channel";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
 import { assert, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
+import * as Base64Url from "effect/encoding/Base64Url";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
@@ -33,7 +39,7 @@ import {
   evictionFor,
   makeChannelAdmissions,
   makeTickets,
-  MESH_TICKET_MAX_FAILED_ATTEMPTS,
+  makeWaiting,
   MeshChannelLimits,
 } from "./MeshChannelRoute.ts";
 
@@ -55,7 +61,8 @@ const TOTAL_BOUND = 16;
 const AUTHENTICATED_IDLE_BOUND = Duration.minutes(6);
 const AUTHENTICATED_PER_SOURCE_BOUND = 8;
 const TICKET_LIFETIME_BOUND = Duration.hours(24);
-const STATED_TICKET_FAILED_ATTEMPTS = 3;
+// More stalls than any budget an earlier build gave a ticket, to show a stall now spends nothing.
+const STALLS = 5;
 const LONG_LIVED_ANONYMOUS = {
   ...MeshChannelLimits.defaultValue().anonymous,
   idleLimit: Duration.days(1),
@@ -417,6 +424,12 @@ both("an authenticated channel still closes when idle", (open) =>
 );
 
 /** The ticket a credentialed request on `raw` earns; the test fails if none comes within a bound of real time. */
+/** How an initiator holding `ticket` (as its notice gave it) opens its next channel. */
+const presenting = (ticket: string) => ({
+  ticket: Result.getOrThrow(Base64Url.decode(ticket)),
+  resume: true,
+});
+
 const ticketOf = (raw: RawChannel) =>
   noticedWithin(raw, "ticket ", ANSWER_WITHIN_MS).pipe(
     Effect.map(() => {
@@ -442,12 +455,10 @@ both("a ticket admits the next channel past a full anonymous pool, once", (open)
       const ticket = yield* ticketOf(trusted);
       expect((yield* open(b)).channel).toBeDefined();
       expect((yield* open(b)).status).toContain(" 503 ");
-      const resumed = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      const resumed = yield* open(b, presenting(ticket));
       expect(resumed.channel).toBeDefined();
-      // Spent once its handshake finished.
-      expect((yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` })).status).toContain(
-        " 503 ",
-      );
+      // Spent once its handshake finished: the anonymous pool is still full, so it closes unanswered.
+      expect((yield* open(b, presenting(ticket))).status).toBe("closed");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -461,7 +472,7 @@ both("a channel admitted on a ticket earns no ticket until a credential shows on
       if (trusted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
       const ticket = yield* ticketOf(trusted);
-      const resumed = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      const resumed = yield* open(b, presenting(ticket));
       const channel = resumed.channel;
       if (channel === undefined) return yield* Effect.die("no channel");
       // Traffic with no credential: a request answered without a notice for a ticket arriving.
@@ -492,7 +503,7 @@ both("one ticket, tried again and again, admits at most one channel", (open) =>
       expect((yield* open(b)).channel).toBeDefined();
       const attempts = [];
       for (let index = 0; index < 6; index += 1) {
-        attempts.push(yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` }));
+        attempts.push(yield* open(b, presenting(ticket)));
       }
       expect(attempts.filter((raw) => raw.channel !== undefined)).toHaveLength(1);
     }),
@@ -519,7 +530,7 @@ both("channels holding a pool slot on a ticket alone never keep a credentialed o
         const ticket = yield* ticketOf(earner);
         earner.socket.destroy();
         yield* Effect.promise(() => earner.closed);
-        holders.push(yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` }));
+        holders.push(yield* open(b, presenting(ticket)));
       }
       expect(holders.every((raw) => raw.channel !== undefined)).toBe(true);
       // A linked machine's channel: its credential takes a held slot, and it earns a ticket.
@@ -615,9 +626,9 @@ both("a ticket without a credential buys no more than an anonymous channel's lif
       const trusted = yield* open(b);
       if (trusted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
-      const ticket = trusted.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
-      // As an on-path observer would: the ticket off the wire, and no credential inside.
-      const stolen = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      const ticket = yield* ticketOf(trusted);
+      // As whoever holds the ticket without the credential behind it would present it.
+      const stolen = yield* open(b, presenting(ticket));
       const channel = stolen.channel;
       if (channel === undefined) return yield* Effect.die("no channel");
       const steps = Math.ceil(Duration.toMillis(LIFETIME_BOUND) / Duration.toMillis(BUSY_STEP));
@@ -648,15 +659,16 @@ both("turning linking off during a handshake closes the channel once it finishes
 it("a ticket stands for its lifetime and no longer, and a spent one admits nothing", () => {
   let now = 0;
   const tickets = makeTickets(DEFAULTS.ticketLifetime, () => now);
-  const ticket = tickets.issue();
+  const ticket = Result.getOrThrow(Base64Url.decode(tickets.issue()));
+  expect(ticket).toHaveLength(MESH_TICKET_BYTES);
   now = Duration.toMillis(TICKET_LIFETIME_BOUND) - 1;
   expect(tickets.valid(ticket)).toBe(true);
   now = Duration.toMillis(TICKET_LIFETIME_BOUND);
   expect(tickets.valid(ticket)).toBe(false);
-  const fresh = tickets.issue();
+  const fresh = Result.getOrThrow(Base64Url.decode(tickets.issue()));
   tickets.spend(fresh);
   expect(tickets.valid(fresh)).toBe(false);
-  expect(tickets.valid("not issued")).toBe(false);
+  expect(tickets.valid(new Uint8Array(MESH_TICKET_BYTES))).toBe(false);
 });
 
 both("a ticket offered while the authenticated pool is full is not spent", (open) =>
@@ -671,7 +683,7 @@ both("a ticket offered while the authenticated pool is full is not spent", (open
       yield* requestOver(earner.channel, GET("/test/authenticated", bearer));
       const ticket = yield* ticketOf(earner);
       // The pool's only slot is the earner's, so this one comes in anonymous, ticket unspent.
-      const early = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      const early = yield* open(b, presenting(ticket));
       expect(early.channel).toBeDefined();
       earner.socket.destroy();
       yield* Effect.promise(() => earner.closed);
@@ -683,50 +695,27 @@ both("a ticket offered while the authenticated pool is full is not spent", (open
         blockers.push(yield* open(b));
       }
       expect((yield* open(b)).status).toContain(" 503 ");
-      expect((yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` })).channel).toBeDefined();
+      expect((yield* open(b, presenting(ticket))).channel).toBeDefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it("claims a ticket for one attempt at a time, and a failed attempt gives it back", () => {
-  const tickets = makeTickets(DEFAULTS.ticketLifetime, () => 0);
-  const ticket = tickets.issue();
-  expect(tickets.claim(ticket)).toBe(true);
-  expect(tickets.claim(ticket)).toBe(false);
-  tickets.release(ticket);
-  expect(tickets.claim(ticket)).toBe(true);
-  tickets.spend(ticket);
-  tickets.release(ticket);
-  expect(tickets.claim(ticket)).toBe(false);
-  expect(tickets.claim(undefined)).toBe(false);
-});
-
-both("one ticket offered by several channels at once admits only one of them", (open) =>
+both("a resuming upgrade that stalls before its first message holds no ticket", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
-        limits: { anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1 } },
+        limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const trusted = yield* open(b);
-      if (trusted.channel === undefined) return yield* Effect.die("no channel");
-      yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
-      const ticket = yield* ticketOf(trusted);
-      // The anonymous pool is full, so only the ticket can admit.
+      const resuming = yield* earnedTicket(open, b, bearer);
+      // The anonymous pool is full, so only the ticket can admit anyone.
       expect((yield* open(b)).channel).toBeDefined();
-      const headers = `t3-mesh-ticket: ${ticket}\r\n`;
-      // Admitted on the ticket, its handshake held back.
-      const held = yield* open(b, { headers, handshake: false });
+      // Stalled before its first message: the ticket is never read, so it cannot be held.
+      const held = yield* open(b, { ...resuming, handshake: false });
       expect(held.status).toBeUndefined();
-      const concurrent = yield* Effect.all(
-        Array.from({ length: 4 }, () => open(b, { headers })),
-        { concurrency: "unbounded" },
-      );
-      expect(concurrent.filter((raw) => raw.channel !== undefined)).toHaveLength(0);
-      // The held attempt fails, so the ticket is free for the next.
-      held.socket.destroy();
-      yield* Effect.promise(() => held.closed);
-      expect((yield* open(b, { headers })).channel).toBeDefined();
+      expect((yield* open(b, resuming)).channel).toBeDefined();
+      // Spent by that channel, so the stall never got it.
+      expect((yield* open(b, resuming)).channel).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -761,10 +750,10 @@ const earnedTicket = (open: Open, b: Effect.Success<ReturnType<typeof machine>>,
     const ticket = yield* ticketOf(earner);
     earner.socket.destroy();
     yield* Effect.promise(() => earner.closed);
-    return `t3-mesh-ticket: ${ticket}\r\n`;
+    return presenting(ticket);
   });
 
-both("an upgrade on a ticket that stalls its handshake never keeps a linked machine out", (open) =>
+both("a resuming upgrade that stalls its handshake never keeps a linked machine out", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -775,8 +764,8 @@ both("an upgrade on a ticket that stalls its handshake never keeps a linked mach
       });
       const bearer = yield* linkBearer(b);
       const headers = yield* earnedTicket(open, b, bearer);
-      // Its slot is the authenticated pool's only one, and it never sends its handshake.
-      const held = yield* open(b, { headers, handshake: false });
+      // It never sends its first message, so it holds no slot, its ticket unread.
+      const held = yield* open(b, { ...headers, handshake: false });
       expect(held.status).toBeUndefined();
       const linked = yield* open(b);
       if (linked.channel === undefined) return yield* Effect.die("no channel");
@@ -784,12 +773,14 @@ both("an upgrade on a ticket that stalls its handshake never keeps a linked mach
         200,
       );
       expect((yield* ticketOf(linked)).length).toBeGreaterThan(0);
+      // Dropped at the handshake deadline, as any stalled upgrade is.
+      yield* TestClock.adjust(HANDSHAKE_BOUND);
       yield* Effect.promise(() => held.closed);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-both("a ticket whose attempts keep stalling is void after the stated number of them", (open) =>
+both("any number of stalled resuming upgrades leave the ticket for the real machine", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -797,35 +788,36 @@ both("a ticket whose attempts keep stalling is void after the stated number of t
         limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(open, b, bearer);
+      const resuming = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
-      for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS; attempt += 1) {
-        const held = yield* open(b, { headers, handshake: false });
+      for (let attempt = 0; attempt < STALLS; attempt += 1) {
+        const held = yield* open(b, { ...resuming, handshake: false });
         expect(held.status).toBeUndefined();
         yield* TestClock.adjust(HANDSHAKE_BOUND);
         yield* Effect.promise(() => held.closed);
       }
-      expect((yield* open(b, { headers })).status).toContain(" 503 ");
+      expect((yield* open(b, resuming)).channel).toBeDefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-both("a ticket survives fewer stalled attempts than the limit, for the real machine", (open) =>
+both("stalled resuming upgrades never keep out one that brings its ticket", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
-        // One anonymous slot, held throughout: no idle limit or lifetime frees it between attempts.
         limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
       });
       const bearer = yield* linkBearer(b);
-      const headers = yield* earnedTicket(open, b, bearer);
+      const resuming = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
-      for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS - 1; attempt += 1) {
-        const held = yield* open(b, { headers, handshake: false });
-        yield* TestClock.adjust(HANDSHAKE_BOUND);
-        yield* Effect.promise(() => held.closed);
+      // More stalled waiters than the waiting stage holds, from this one source and in total.
+      const stalls: Array<RawChannel> = [];
+      for (let index = 0; index < DEFAULTS.resuming.maxOpen + 2; index += 1) {
+        stalls.push(yield* open(b, { resume: true, handshake: false }));
       }
-      expect((yield* open(b, { headers })).channel).toBeDefined();
+      // The oldest are dropped to make room, so the real machine still gets in.
+      expect((yield* open(b, resuming)).channel).toBeDefined();
+      yield* Effect.promise(() => Promise.any(stalls.map((raw) => raw.closed)));
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -840,7 +832,7 @@ both("six channels redeeming one ticket at the same moment get at most one slot"
       const headers = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
       const attempts = yield* Effect.all(
-        Array.from({ length: 6 }, () => open(b, { headers })),
+        Array.from({ length: 6 }, () => open(b, headers)),
         { concurrency: "unbounded" },
       );
       expect(attempts.filter((raw) => raw.channel !== undefined).length).toBeLessThanOrEqual(1);
@@ -854,7 +846,7 @@ both("a channel on a ticket alone is told to drain at the anonymous lifetime", (
       const b = yield* machine();
       const bearer = yield* linkBearer(b);
       const headers = yield* earnedTicket(open, b, bearer);
-      const ticketed = yield* open(b, { headers });
+      const ticketed = yield* open(b, headers);
       if (ticketed.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(ticketed.channel, GET("/.well-known/t3/environment"));
       yield* TestClock.adjust(DEFAULTS.anonymous.lifetime);
@@ -942,10 +934,10 @@ both("a channel on a ticket alone never takes another such channel's slot", (ope
       const bearer = yield* linkBearer(b);
       const first = yield* earnedTicket(open, b, bearer);
       const second = yield* earnedTicket(open, b, bearer);
-      const holder = yield* open(b, { headers: first });
+      const holder = yield* open(b, first);
       expect(holder.channel).toBeDefined();
       expect((yield* open(b)).channel).toBeDefined();
-      expect((yield* open(b, { headers: second })).status).toContain(" 503 ");
+      expect((yield* open(b, second)).status).toBe("closed");
       expect(holder.socket.destroyed).toBe(false);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -959,7 +951,7 @@ both("a ticket channel a credential has promoted is no longer anyone's to take",
       });
       const bearer = yield* linkBearer(b);
       const headers = yield* earnedTicket(open, b, bearer);
-      const promoted = yield* open(b, { headers });
+      const promoted = yield* open(b, headers);
       if (promoted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(promoted.channel, GET("/test/authenticated", bearer));
       yield* ticketOf(promoted);
@@ -999,10 +991,6 @@ both(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it("states how many stalled attempts void a ticket", () => {
-  expect(MESH_TICKET_MAX_FAILED_ATTEMPTS).toBe(STATED_TICKET_FAILED_ATTEMPTS);
-});
-
 both("a ticket spent on a finished handshake admits nothing once that channel has gone", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1012,11 +1000,11 @@ both("a ticket spent on a finished handshake admits nothing once that channel ha
       const bearer = yield* linkBearer(b);
       const headers = yield* earnedTicket(open, b, bearer);
       expect((yield* open(b)).channel).toBeDefined();
-      const used = yield* open(b, { headers });
+      const used = yield* open(b, headers);
       expect(used.channel).toBeDefined();
       used.socket.destroy();
       yield* Effect.promise(() => used.closed);
-      expect((yield* open(b, { headers })).status).toContain(" 503 ");
+      expect((yield* open(b, headers)).status).toBe("closed");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1074,7 +1062,7 @@ both("a wall clock taken back never stretches a ticket's lifetime", (open) =>
       yield* stepWallClockBack;
       yield* TestClock.adjust(TICKET_LIFETIME_BOUND);
       // Past its lifetime by the time that has really passed, the ticket admits nothing.
-      expect((yield* open(b, { headers })).status).toContain(" 503 ");
+      expect((yield* open(b, headers)).status).toBe("closed");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1092,11 +1080,11 @@ both("a refused page spends no ticket, and a full pool spends no admission", (op
       const trusted = yield* open(b);
       if (trusted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
-      expect(yield* noticedWithin(trusted, "ticket ", ANSWER_WITHIN_MS)).toBe(true);
-      const ticket = trusted.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
-      // A page from another site offering the ticket is refused before the ticket is read.
+      const ticket = yield* ticketOf(trusted);
+      // A page from another site presenting the ticket is refused before the ticket is read.
       const refused = yield* open(b, {
-        headers: `Origin: https://attacker.example\r\nt3-mesh-ticket: ${ticket}\r\n`,
+        ...presenting(ticket),
+        headers: "Origin: https://attacker.example\r\n",
       });
       expect(refused.status).toContain(" 403 ");
       // The anonymous pool holds one channel; a second is refused for the pool, not the rate.
@@ -1105,7 +1093,7 @@ both("a refused page spends no ticket, and a full pool spends no admission", (op
       expect((yield* open(b)).status).toContain(" 503 ");
       held.socket.destroy();
       yield* Effect.promise(() => held.closed);
-      const resumed = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      const resumed = yield* open(b, presenting(ticket));
       expect(resumed.channel).toBeDefined();
       const anonymous = yield* open(b);
       expect(anonymous.channel).toBeDefined();
@@ -1127,18 +1115,16 @@ both("a ticket that finds the authenticated pool full takes no unrated anonymous
       const trusted = yield* open(b);
       if (trusted.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
-      expect(yield* noticedWithin(trusted, "ticket ", ANSWER_WITHIN_MS)).toBe(true);
-      const ticket = trusted.notices.find((notice) => notice.startsWith("ticket "))?.slice(7);
-      // The anonymous pool has room, but this source has no admission left to spend on it.
-      expect((yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` })).status).toContain(
-        " 503 ",
-      );
+      const ticket = yield* ticketOf(trusted);
+      // The anonymous pool has room, but this source has no admission left for the key agreement
+      // that reading the ticket costs, so the upgrade closes unanswered.
+      expect((yield* open(b, presenting(ticket))).channel).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(
-  "a page presents its ticket as a subprotocol, which is redeemed once and never echoed",
+  "a page resumes by marking its WebSocket, and its ticket rides only inside the channel, once",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1156,13 +1142,20 @@ it.effect(
           transport: "websocket",
         });
         expect(held.channel).toBeDefined();
-        const page = (protocols: string) =>
-          rawChannel(b.url, b.identity, box.environmentId, { transport: "websocket", protocols });
-        const resumed = yield* page(`t3-mesh, t3-mesh-ticket.${ticket}`);
+        const page = () =>
+          rawChannel(b.url, b.identity, box.environmentId, {
+            transport: "websocket",
+            ...presenting(ticket),
+          });
+        const resumed = yield* page();
         expect(resumed.channel).toBeDefined();
         expect(resumed.head).not.toContain(ticket);
-        // Spent once its handshake finished: the anonymous pool is still full.
-        expect((yield* page(`t3-mesh, t3-mesh-ticket.${ticket}`)).status).toContain(" 503 ");
+        // Only `t3-mesh` is selected, so the resume marker is never echoed either.
+        expect((resumed.head ?? "").toLowerCase()).toMatch(
+          /\r\nsec-websocket-protocol: t3-mesh(\r\n|$)/u,
+        );
+        // Spent: the anonymous pool is still full, so the second closes unanswered.
+        expect((yield* page()).channel).toBeUndefined();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1183,7 +1176,7 @@ both("a ticket that falls back to the anonymous pool spends an admission", (open
       yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
       const ticket = yield* ticketOf(trusted);
       // The authenticated pool is full, so the ticket's channel takes an anonymous slot and spends the last admission.
-      const fallback = yield* open(b, { headers: `t3-mesh-ticket: ${ticket}\r\n` });
+      const fallback = yield* open(b, presenting(ticket));
       expect(fallback.channel).toBeDefined();
       expect((yield* open(b)).status).toContain(" 503 ");
     }),
@@ -1191,7 +1184,7 @@ both("a ticket that falls back to the anonymous pool spends an admission", (open
 );
 
 it.effect(
-  "one ticket offered at once by header and by subprotocol admits at most one channel",
+  "one ticket presented at once over both kinds of upgrade admits at most one channel",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1199,94 +1192,48 @@ it.effect(
           limits: { anonymous: { ...DEFAULTS.anonymous, maxOpen: 1, maxPerSource: 1 } },
         });
         const bearer = yield* linkBearer(b);
-        const headers = yield* earnedTicket(
+        const resuming = yield* earnedTicket(
           (target, options) => rawChannel(target.url, target.identity, box.environmentId, options),
           b,
           bearer,
         );
-        const ticket = headers.slice("t3-mesh-ticket: ".length, -2);
         // The anonymous pool is full, so only the ticket's authenticated slot can admit anyone.
         expect((yield* rawChannel(b.url, b.identity, box.environmentId)).channel).toBeDefined();
-        const byHeader = () =>
-          rawChannel(b.url, b.identity, box.environmentId, { transport: "upgrade", headers });
-        const bySubprotocol = () =>
-          rawChannel(b.url, b.identity, box.environmentId, {
-            transport: "websocket",
-            protocols: `t3-mesh, t3-mesh-ticket.${ticket}`,
-          });
+        const over = (transport: "upgrade" | "websocket") => () =>
+          rawChannel(b.url, b.identity, box.environmentId, { transport, ...resuming });
+        const byUpgrade = over("upgrade");
+        const byWebSocket = over("websocket");
         const attempts = yield* Effect.all(
-          [byHeader(), bySubprotocol(), byHeader(), bySubprotocol(), byHeader(), bySubprotocol()],
+          [byUpgrade(), byWebSocket(), byUpgrade(), byWebSocket(), byUpgrade(), byWebSocket()],
           { concurrency: "unbounded" },
         );
-        expect(attempts.filter((raw) => raw.channel !== undefined).length).toBeLessThanOrEqual(1);
+        expect(attempts.filter((raw) => raw.channel !== undefined)).toHaveLength(1);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-both(
-  "a ticket voided by stalled attempts is then an ordinary first contact under the rate",
-  (open) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        // One anonymous admission, which the earner spends, and a refill longer than the test's stalls.
-        const refill = Duration.minutes(10);
-        const b = yield* machine({
-          limits: {
-            anonymous: { ...LONG_LIVED_ANONYMOUS, admissionBurst: 1, admissionRefill: refill },
-          },
-        });
-        const bearer = yield* linkBearer(b);
-        const headers = yield* earnedTicket(open, b, bearer);
-        for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS; attempt += 1) {
-          const held = yield* open(b, { headers, handshake: false });
-          expect(held.status).toBeUndefined();
-          yield* TestClock.adjust(HANDSHAKE_BOUND);
-          yield* Effect.promise(() => held.closed);
-        }
-        // Void, so it buys no authenticated slot: an anonymous one, which this source's rate refuses.
-        expect((yield* open(b, { headers })).status).toContain(" 503 ");
-        yield* TestClock.adjust(refill);
-        const admitted = yield* open(b, { headers });
-        expect(admitted.channel).toBeDefined();
-        // Admitted as a first contact, so it spent the admission it was rated for.
-        expect((yield* open(b)).status).toContain(" 503 ");
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-it.effect(
-  "a ticket a page offers as a subprotocol is voided by stalled attempts as the header's is",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const b = yield* machine({
-          // One anonymous slot, held throughout: no idle limit or lifetime frees it between attempts.
-          limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
-        });
-        const bearer = yield* linkBearer(b);
-        const headers = yield* earnedTicket(
-          (target, options) => rawChannel(target.url, target.identity, box.environmentId, options),
-          b,
-          bearer,
-        );
-        const ticket = headers.slice("t3-mesh-ticket: ".length, -2);
-        const page = (handshake: boolean) =>
-          rawChannel(b.url, b.identity, box.environmentId, {
-            transport: "websocket",
-            protocols: `t3-mesh, t3-mesh-ticket.${ticket}`,
-            handshake,
-          });
-        expect((yield* rawChannel(b.url, b.identity, box.environmentId)).channel).toBeDefined();
-        for (let attempt = 0; attempt < STATED_TICKET_FAILED_ATTEMPTS; attempt += 1) {
-          const held = yield* page(false);
-          expect(held.status).toBeUndefined();
-          yield* TestClock.adjust(HANDSHAKE_BOUND);
-          yield* Effect.promise(() => held.closed);
-        }
-        // Void: it buys no authenticated slot, and the anonymous pool is full.
-        expect((yield* page(true)).status).toContain(" 503 ");
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+both("a ticket shown again once spent is a first contact under the rate", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // One anonymous admission, which the earner spends, and a refill longer than the test.
+      const refill = Duration.minutes(10);
+      const b = yield* machine({
+        limits: {
+          anonymous: { ...LONG_LIVED_ANONYMOUS, admissionBurst: 1, admissionRefill: refill },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      const resuming = yield* earnedTicket(open, b, bearer);
+      const used = yield* open(b, resuming);
+      expect(used.channel).toBeDefined();
+      // Spent, so showing it again costs an admission, and this source has none left.
+      expect((yield* open(b, resuming)).channel).toBeUndefined();
+      yield* TestClock.adjust(refill);
+      expect((yield* open(b, resuming)).channel).toBeDefined();
+      // Admitted as a first contact, so it spent the admission it was rated for.
+      expect((yield* open(b)).status).toContain(" 503 ");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 both("a wall clock stepped backwards never stops a source's admissions past one refill", (open) =>
@@ -1341,35 +1288,151 @@ both(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
-  "a WebSocket offering a ticket both ways redeems the subprotocol's and leaves the header's",
-  () =>
+it.effect.each([
+  { name: "a header", transport: "upgrade", headers: (t: string) => `t3-mesh-ticket: ${t}\r\n` },
+  {
+    name: "a subprotocol",
+    transport: "websocket",
+    protocols: (t: string) => `t3-mesh, t3-mesh-ticket.${t}`,
+  },
+] as const)(
+  "an upgrade offering its ticket in the clear as $name, as an earlier build did, is refused",
+  (clear) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* machine();
+        const bearer = yield* linkBearer(b);
+        const open_: Open = (target, options) =>
+          rawChannel(target.url, target.identity, box.environmentId, {
+            transport: clear.transport,
+            ...options,
+          });
+        const trusted = yield* open_(b);
+        if (trusted.channel === undefined) return yield* Effect.die("no channel");
+        yield* requestOver(trusted.channel, GET("/test/authenticated", bearer));
+        const ticket = yield* ticketOf(trusted);
+        const offered = yield* rawChannel(b.url, b.identity, box.environmentId, {
+          transport: clear.transport,
+          ...("headers" in clear ? { headers: clear.headers(ticket) } : {}),
+          ...("protocols" in clear ? { protocols: clear.protocols(ticket) } : {}),
+        });
+        expect(offered.status).toContain(" 400 ");
+        // Never read, so still good inside the channel.
+        expect((yield* open_(b, presenting(ticket))).channel).toBeDefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it("drops the longest waiter, from the new one's own source when that source is at its cap", () => {
+  const waiting = makeWaiting({ maxOpen: 4, maxPerSource: 2 });
+  const evicted: Array<string> = [];
+  const enter = (address: string, name: string) => waiting.enter(address, () => evicted.push(name));
+  enter("192.168.1.2", "b1");
+  enter("192.168.1.1", "a1");
+  enter("192.168.1.1", "a2");
+  // Its source is at its cap: the oldest of that source's goes, though another source's is older.
+  enter("192.168.1.1", "a3");
+  expect(evicted).toEqual(["a1"]);
+  // The total reaches its cap, then a newcomer from a source under its own: the oldest of all goes.
+  enter("192.168.1.3", "c1");
+  expect(evicted).toEqual(["a1"]);
+  enter("192.168.1.3", "c2");
+  expect(evicted).toEqual(["a1", "b1"]);
+  // One that has left its wait is never dropped for a newcomer.
+  const leave = enter("192.168.1.4", "d1");
+  leave();
+  enter("192.168.1.5", "e1");
+  enter("192.168.1.6", "f1");
+  expect(evicted).not.toContain("d1");
+});
+
+both("a channel that has resumed is never dropped for upgrades still waiting", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine();
+      const bearer = yield* linkBearer(b);
+      const resuming = yield* earnedTicket(open, b, bearer);
+      const resumed = yield* open(b, resuming);
+      if (resumed.channel === undefined) return yield* Effect.die("no channel");
+      const stalls: Array<RawChannel> = [];
+      for (let index = 0; index < DEFAULTS.resuming.maxOpen * 2; index += 1) {
+        stalls.push(yield* open(b, { resume: true, handshake: false }));
+      }
+      yield* Effect.promise(() => Promise.any(stalls.map((raw) => raw.closed)));
+      expect(
+        statusOf(yield* requestOver(resumed.channel, GET("/.well-known/t3/environment"))),
+      ).toBe(200);
+      expect(resumed.socket.destroyed).toBe(false);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both("good tickets from one source never run out, however many follow one another", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // A burst of one: any admission charged and not given back would refuse the next.
+      const b = yield* machine({
+        limits: {
+          anonymous: {
+            ...LONG_LIVED_ANONYMOUS,
+            admissionBurst: 1,
+            admissionRefill: Duration.days(1),
+          },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      let resuming = yield* earnedTicket(open, b, bearer);
+      for (let round = 0; round < 4; round += 1) {
+        const resumed = yield* open(b, resuming);
+        if (resumed.channel === undefined) return yield* Effect.die(`refused at round ${round}`);
+        yield* requestOver(resumed.channel, GET("/test/authenticated", bearer));
+        resuming = presenting(yield* ticketOf(resumed));
+        resumed.socket.destroy();
+        yield* Effect.promise(() => resumed.closed);
+      }
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both(
+  "false tickets run a source out before a key agreement, the next one closing unanswered",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const burst = 2;
+        const b = yield* machine({
+          limits: {
+            anonymous: {
+              ...LONG_LIVED_ANONYMOUS,
+              admissionBurst: burst,
+              admissionRefill: Duration.days(1),
+            },
+          },
+        });
+        const bearer = yield* linkBearer(b);
+        const good = yield* earnedTicket(open, b, bearer);
+        const forged = { ticket: new Uint8Array(MESH_TICKET_BYTES).fill(9), resume: true };
+        for (let index = 0; index < burst; index += 1) yield* open(b, forged);
+        // Spent on false tickets, so even a good one from this source is not read.
+        expect((yield* open(b, good)).status).toBe("closed");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both(
+  "an unmarked upgrade whose ticket buys an authenticated slot gives up its anonymous one",
+  (open) =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* machine({
           limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
         });
         const bearer = yield* linkBearer(b);
-        const headers = yield* earnedTicket(
-          (target, options) => rawChannel(target.url, target.identity, box.environmentId, options),
-          b,
-          bearer,
-        );
-        // The anonymous pool is full, so only a redeemed ticket admits anyone.
-        expect((yield* rawChannel(b.url, b.identity, box.environmentId)).channel).toBeDefined();
-        // A ticket this machine never issued as the subprotocol, the valid one as the header.
-        const twoWays = yield* rawChannel(b.url, b.identity, box.environmentId, {
-          transport: "websocket",
-          protocols: "t3-mesh, t3-mesh-ticket.not-a-ticket",
-          headers,
-        });
-        expect(twoWays.status).toContain(" 503 ");
-        // The header's ticket was never claimed, so it still admits.
-        const byHeader = yield* rawChannel(b.url, b.identity, box.environmentId, {
-          transport: "websocket",
-          headers,
-        });
-        expect(byHeader.channel).toBeDefined();
+        const { ticket } = yield* earnedTicket(open, b, bearer);
+        // Not marked as resuming: it takes the only anonymous slot at the upgrade, then its ticket moves it.
+        const moved = yield* open(b, { ticket });
+        expect(moved.channel).toBeDefined();
+        expect((yield* open(b)).channel).toBeDefined();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

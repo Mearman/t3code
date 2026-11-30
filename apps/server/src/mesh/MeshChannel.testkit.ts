@@ -10,6 +10,7 @@ import {
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
   MESH_CHANNEL_PROTOCOL,
+  MESH_CHANNEL_RESUME,
   MESH_CHANNEL_ROUTE,
   type PeerLink,
   type ServerSettings as ServerSettingsValue,
@@ -390,6 +391,10 @@ export const rawChannel = (
     readonly upgrade?: boolean;
     readonly transport?: MeshTransport;
     readonly protocols?: string | undefined;
+    /** A ticket to present in the first handshake message, as a linked machine resumes. */
+    readonly ticket?: Uint8Array;
+    /** Marks the upgrade as resuming (`t3-mesh-resume`), as an initiator holding a ticket does. */
+    readonly resume?: boolean;
     /** How one turn's records become WebSocket messages; `meshMessageCuts` by default. */
     readonly cuts?: (records: ReadonlyArray<Uint8Array>) => ReadonlyArray<Uint8Array>;
   } = {},
@@ -522,7 +527,7 @@ export const rawChannel = (
                   features: decodeMeshFeatures(established.payload),
                 };
               };
-              send(meshRecord(nk.writeFirst()));
+              send(meshRecord(nk.writeFirst(options.ticket)));
             } else {
               let handshake: Established;
               try {
@@ -586,14 +591,21 @@ export const rawChannel = (
             onBytes(rest);
           });
           const host = options.host ?? "x";
-          const extra = options.headers ?? "";
+          const extra =
+            (options.headers ?? "") +
+            (options.resume === true && !webSocket ? `${MESH_CHANNEL_RESUME}: 1\r\n` : "");
           if (webSocket && options.upgrade !== false) {
             socket.write(
               webSocketHandshake({
                 path: MESH_CHANNEL_ROUTE,
                 host,
                 key: NodeCrypto.randomBytes(16).toString("base64"),
-                protocols: "protocols" in options ? options.protocols : MESH_CHANNEL_PROTOCOL,
+                protocols:
+                  "protocols" in options
+                    ? options.protocols
+                    : options.resume === true
+                      ? `${MESH_CHANNEL_PROTOCOL}, ${MESH_CHANNEL_RESUME}`
+                      : MESH_CHANNEL_PROTOCOL,
                 headers: extra,
               }),
             );

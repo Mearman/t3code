@@ -1,13 +1,15 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Base64Url from "effect/encoding/Base64Url";
 
 import {
   acceptMeshInitiator,
-  decodeMeshFeatures,
   createMeshChannel,
   createMeshRecordReader,
+  decodeMeshFeatures,
+  MESH_TICKET_BYTES,
+  meshCertificateRecord,
   type MeshChannel,
   type MeshChannelStreamHandlers,
-  meshCertificateRecord,
   meshRecord,
 } from "./channel.ts";
 import { generateMeshIdentityKeyPair, generateNoiseKeyPair } from "./keys.testkit.ts";
@@ -235,6 +237,7 @@ export function serveResponder(
         served = {
           channel,
           noise: accepted.transport,
+          ticket: accepted.ticket,
           raw: (frame) =>
             void transport.write(meshRecord(accepted.transport.encrypt(encodeMeshFrame(frame)))),
         };
@@ -250,6 +253,8 @@ export function serveResponder(
 export interface ServedResponder {
   readonly channel: MeshChannel;
   readonly noise: NoiseTransport;
+  /** The ticket the initiator presented in its first message, if any. */
+  readonly ticket: Uint8Array | undefined;
   /** Sends `frame` as the next transport record, whatever the channel would allow. */
   readonly raw: (frame: MeshFrame) => void;
 }
@@ -275,7 +280,7 @@ const encoder = new TextEncoder();
 export function initiatorHooks() {
   const heard = {
     drains: 0,
-    tickets: [] as Array<string>,
+    tickets: [] as Array<Uint8Array>,
     missed: 0,
     closes: [] as Array<unknown>,
     timers: [] as Array<{ readonly ms: number; readonly tick: () => void; stopped: boolean }>,
@@ -299,7 +304,7 @@ export function initiatorHooks() {
     onDrain: () => {
       heard.drains += 1;
     },
-    onTicket: (issued: string) => {
+    onTicket: (issued: Uint8Array) => {
       heard.tickets.push(issued);
       ticketHeard();
     },
@@ -350,8 +355,12 @@ export const failureOf = async (promise: Promise<unknown>) => {
 };
 
 /** Sends a ticket notice from the responder. */
+/** A ticket of the size a first message carries, as the responder's notice spells it. */
+export const TEST_TICKET = new Uint8Array(MESH_TICKET_BYTES).fill(7);
+export const TEST_TICKET_NOTICE = `ticket ${Base64Url.encode(TEST_TICKET)}`;
+
 export const ticketNotice = (served: ServedResponder) =>
-  served.channel.open("control", encoder.encode("ticket abc"), {
+  served.channel.open("control", encoder.encode(TEST_TICKET_NOTICE), {
     data: () => {},
     end: () => {},
     reset: () => {},

@@ -4,13 +4,15 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
-import { MESH_CHANNEL_PROTOCOL, MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
+import { MESH_CHANNEL_PROTOCOL, MESH_CHANNEL_RESUME, MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
 import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
   MESH_SUPPORTED_FEATURES,
+  MESH_TICKET_BYTES,
   type MeshChannel,
+  meshFirstMessageCarriesTicket,
 } from "@t3tools/shared/mesh/channel";
 import { MESH_MAX_STREAMS, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
 import { meshListenerStreamKinds } from "@t3tools/shared/mesh/streamKinds";
@@ -78,6 +80,12 @@ export const MeshChannelLimits = Context.Reference("t3/mesh/MeshChannelRoute/Lim
     },
     // No lifetime: its initiator holds a credential, and closing it would cut long-lived streams.
     authenticated: { maxOpen: 32, maxPerSource: 8, idleLimit: Duration.minutes(5) },
+    /**
+     * Upgrades marked as resuming, waiting for the first handshake message that carries their
+     * ticket. A full stage drops its oldest waiter rather than refuse, so stalled upgrades cannot
+     * keep out one that is about to present a ticket.
+     */
+    resuming: { maxOpen: 16, maxPerSource: 4 },
     /** An initiator that has not sent its handshake message by then is dropped. */
     handshakeDeadline: Duration.seconds(10),
     /** What the handshake offers initiators; an earlier build offered none. */
@@ -89,6 +97,9 @@ export const MeshChannelLimits = Context.Reference("t3/mesh/MeshChannelRoute/Lim
   }),
 });
 type Limits = typeof MeshChannelLimits.Service;
+
+/** A resuming upgrade's first message found no slot for it: closed unanswered. */
+class MeshChannelFull extends Schema.TaggedError<MeshChannelFull>()("MeshChannelFull", {}) {}
 
 /** The initiator's first message was not one this responder can answer. */
 class MeshHandshakeRefused extends Schema.TaggedError<MeshHandshakeRefused>()(
@@ -180,6 +191,13 @@ export const makeAdmissionRate = (
       buckets.set(source, next);
       return admitted;
     },
+    /** Gives back the token the last `take` for `address` spent, in the same synchronous step. */
+    refund(address: string) {
+      const bucket = buckets.get(sourceOf(address));
+      // A source `take` did not track was charged to the shared bucket.
+      const charged = bucket ?? untracked;
+      charged.tokens = Math.min(limits.admissionBurst, charged.tokens + 1);
+    },
   };
 };
 
@@ -204,72 +222,67 @@ const monotonicMillis = (clock: Clock.Clock) =>
   Number(clock.monotonicTimeNanosUnsafe() / NANOS_PER_MILLI);
 
 /**
- * Attempts admitted on one ticket that may end without a finished handshake before the ticket is
- * void, so a holder that stalls its handshakes cannot keep a ticket, and its slot, for long.
- */
-export const MESH_TICKET_MAX_FAILED_ATTEMPTS = 3;
-
-/**
- * Single-use tickets for a credentialed channel's next one, past a full anonymous pool. One attempt
- * at a time claims a ticket at admission, spends it when its handshake finishes or gives it back
- * if it fails. In memory only: a restart makes the next channel anonymous again. `now` is
- * monotonic milliseconds, so a wall-clock step never lengthens or shortens a ticket's life.
+ * Single-use tickets for a credentialed channel's next one, past a full anonymous pool. One rides
+ * in the first handshake message and is spent in the step that checks it, so no stalled attempt
+ * holds one. In memory only; `now` is monotonic milliseconds, so a wall-clock step moves no expiry.
  */
 export const makeTickets = (lifetime: Duration.Duration, now: () => number) => {
   const issued = new Map<string, number>();
-  const claimed = new Set<string>();
-  const failures = new Map<string, number>();
-  const valid = (ticket: string | undefined): ticket is string => {
-    if (ticket === undefined) return false;
+  const valid = (ticket: string) => {
     const expiry = issued.get(ticket);
     return expiry !== undefined && expiry > now();
   };
   return {
+    /** A new ticket, in the `ticket <t>` notice's base64url, of `MESH_TICKET_BYTES` bytes. */
     issue() {
       const expiresAt = now() + Duration.toMillis(lifetime);
-      for (const [ticket, expiry] of issued) {
-        if (expiry > now()) continue;
-        issued.delete(ticket);
-        failures.delete(ticket);
-      }
-      const ticket = Base64Url.encode(NodeCrypto.randomBytes(32));
+      for (const [ticket, expiry] of issued) if (expiry <= now()) issued.delete(ticket);
+      const ticket = Base64Url.encode(NodeCrypto.randomBytes(MESH_TICKET_BYTES));
       issued.set(ticket, expiresAt);
       return ticket;
     },
     /** Whether `ticket` is one this machine issued that has neither expired nor been spent. */
-    valid,
-    /**
-     * Claims a valid `ticket` for one channel's attempt; false if it is not valid or another
-     * attempt holds it, so concurrent offers of one ticket admit at most one channel.
-     */
-    claim(ticket: string | undefined): ticket is string {
-      if (!valid(ticket) || claimed.has(ticket)) return false;
-      claimed.add(ticket);
-      return true;
-    },
-    /** Gives up a claim that bought nothing, as when the pool was full, leaving the ticket. */
-    release(ticket: string) {
-      claimed.delete(ticket);
-    },
-    /**
-     * Ends a claim whose attempt was admitted but never finished its handshake, leaving the
-     * ticket for a retry until `MESH_TICKET_MAX_FAILED_ATTEMPTS` such attempts void it. A no-op
-     * on a spent ticket.
-     */
-    fail(ticket: string) {
-      if (!claimed.delete(ticket) || !issued.has(ticket)) return;
-      const count = (failures.get(ticket) ?? 0) + 1;
-      if (count < MESH_TICKET_MAX_FAILED_ATTEMPTS) failures.set(ticket, count);
-      else {
-        issued.delete(ticket);
-        failures.delete(ticket);
-      }
+    valid(ticket: Uint8Array) {
+      return valid(Base64Url.encode(ticket));
     },
     /** Spends `ticket`: it admits no further channel. */
-    spend(ticket: string) {
-      issued.delete(ticket);
-      claimed.delete(ticket);
-      failures.delete(ticket);
+    spend(ticket: Uint8Array) {
+      issued.delete(Base64Url.encode(ticket));
+    },
+  };
+};
+
+/**
+ * Upgrades waiting for their first handshake message, bounded in total and per source. A new one
+ * always gets in: when the bound is met, the waiter that has waited longest goes, from the new
+ * one's own source if that source is at its cap, otherwise from any, as `evict` closes it.
+ */
+export const makeWaiting = (limits: {
+  readonly maxOpen: number;
+  readonly maxPerSource: number;
+}) => {
+  // In order of arrival, so the first is the one that has waited longest.
+  const waiters = new Set<{ readonly source: string; readonly evict: () => void }>();
+  return {
+    /** Admits a waiter from `address`; the returned function ends its wait. */
+    enter(address: string, evict: () => void) {
+      const source = sourceOf(address);
+      const own = [...waiters].filter((waiter) => waiter.source === source);
+      const oldest =
+        own.length >= limits.maxPerSource
+          ? own[0]
+          : waiters.size >= limits.maxOpen
+            ? waiters.values().next().value
+            : undefined;
+      if (oldest !== undefined) {
+        waiters.delete(oldest);
+        oldest.evict();
+      }
+      const waiter = { source, evict };
+      waiters.add(waiter);
+      return () => {
+        waiters.delete(waiter);
+      };
     },
   };
 };
@@ -305,9 +318,12 @@ export const evictionFor = <P extends Provisional>(
 
 interface RouteState {
   readonly provisional: Set<Provisional>;
+  readonly waiting: ReturnType<typeof makeWaiting>;
   readonly anonymous: ReturnType<typeof makeChannelAdmissions>;
   readonly authenticated: ReturnType<typeof makeChannelAdmissions>;
   readonly rate: ReturnType<typeof makeAdmissionRate>;
+  /** Key agreements spent reading tickets that turned out false, so only a false-ticket sender runs dry. */
+  readonly ticketRate: ReturnType<typeof makeAdmissionRate>;
   readonly origins: typeof MeshChannelOrigins.Service;
   readonly tickets: ReturnType<typeof makeTickets>;
   readonly key: MeshChannelKey.MeshChannelKey["Service"];
@@ -328,11 +344,14 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     readonly connection: NodeHttp.IncomingMessage["socket"];
     readonly clientAddress: string;
     readonly server: NodeHttp.Server;
-    /** The admitted pool slot; promotion swaps it for an authenticated one. */
+    /** The admitted pool slot, if any yet; promotion swaps it for an authenticated one. */
     release: () => void;
     authenticated: boolean;
-    /** The ticket this attempt claimed, spent once its handshake finishes. */
-    readonly ticket: string | undefined;
+    /**
+     * Marked as resuming: it holds no slot until its first handshake message, which may carry a
+     * ticket, and waits for that message in `state.waiting` instead.
+     */
+    readonly resuming: boolean;
   },
 ) {
   const { key, limits } = state;
@@ -347,24 +366,101 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   // A ticket admits a channel to the authenticated pool, but it stays only once a credential shows:
   // a ticket read off the wire buys no more than an anonymous channel's life.
   let credentialSeen = false;
-  // On a ticket alone, this channel's slot is one a credentialed channel may take, from admission:
-  // an upgrade that never finishes its handshake holds nothing a linked machine cannot have.
-  const provisional: Provisional | undefined = input.authenticated
-    ? {
-        source: input.clientAddress,
-        evict: () => {
-          input.release();
-          input.release = () => {};
-          closeNow();
-        },
-      }
-    : undefined;
-  if (provisional !== undefined) state.provisional.add(provisional);
+  // On a ticket alone, this channel's slot is one a credentialed channel may take, from the moment
+  // the ticket bought it until a credential shows.
+  let provisional: Provisional | undefined;
+  const holdOnTicket = (release: () => void) => {
+    input.release = release;
+    input.authenticated = true;
+    const held: Provisional = {
+      source: input.clientAddress,
+      evict: () => {
+        input.release();
+        input.release = () => {};
+        closeNow();
+      },
+    };
+    provisional = held;
+    state.provisional.add(held);
+  };
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       if (provisional !== undefined) state.provisional.delete(provisional);
     }),
   );
+  /**
+   * An authenticated slot, taking one held on a ticket alone if the pool is full. Its own source
+   * at its cap can gain only by freeing one of that source's; otherwise any source's will do.
+   */
+  const acquireAuthenticated = () => {
+    const acquired = state.authenticated.acquire(input.clientAddress);
+    if (acquired !== undefined) return acquired;
+    const candidate = evictionFor(
+      state.provisional,
+      provisional,
+      input.clientAddress,
+      state.authenticated,
+    );
+    if (candidate === undefined) return undefined;
+    state.provisional.delete(candidate);
+    candidate.evict();
+    return state.authenticated.acquire(input.clientAddress);
+  };
+  // A resuming upgrade waits for its first message in a stage of its own, which drops its oldest
+  // waiter when full, so upgrades that never send one cannot keep out one about to show a ticket.
+  let leaveWaiting = input.resuming ? state.waiting.enter(input.clientAddress, closeNow) : () => {};
+  yield* Effect.addFinalizer(() => Effect.sync(() => leaveWaiting()));
+  /** An anonymous slot for a resuming upgrade, spending an admission from the source's rate. */
+  const takeAnonymous = () => {
+    const release = state.anonymous.acquire(input.clientAddress);
+    if (release === undefined) return false;
+    if (!state.rate.take(input.clientAddress)) {
+      release();
+      return false;
+    }
+    input.release = release;
+    return true;
+  };
+  /**
+   * The channel's slot, decided from its first handshake message before any reply: a ticket in it
+   * that is valid buys an authenticated slot and is spent in the same step; anything else needs an
+   * anonymous one. Undefined when there is no slot, and the connection closes unanswered.
+   */
+  const admit = (first: Uint8Array) => {
+    const ticketed = meshFirstMessageCarriesTicket(first);
+    if (input.resuming) {
+      leaveWaiting();
+      leaveWaiting = () => {};
+      // A ticket is read only after a key agreement, so presenting one spends a token from the
+      // source's ticket rate, given back when the ticket is good: only false tickets drain it.
+      if (ticketed ? !state.ticketRate.take(input.clientAddress) : !takeAnonymous()) {
+        return undefined;
+      }
+    }
+    const accepted = acceptMeshInitiator({
+      staticKey: key.staticKey,
+      first,
+      features: state.limits.features,
+      crypto: nodeMeshCrypto,
+    });
+    const ticket = accepted.ticket;
+    if (ticket !== undefined && state.tickets.valid(ticket)) {
+      // A free slot only: a ticket alone never takes another ticket-only channel's, which only a
+      // credential may.
+      const release = state.authenticated.acquire(input.clientAddress);
+      if (release !== undefined) {
+        state.tickets.spend(ticket);
+        if (input.resuming) state.ticketRate.refund(input.clientAddress);
+        else input.release();
+        holdOnTicket(release);
+      }
+    }
+    // A ticket that bought nothing leaves an ordinary first contact, rated as one.
+    if (input.resuming && ticketed && !input.authenticated && !takeAnonymous()) {
+      return undefined;
+    }
+    return accepted;
+  };
   const writer = yield* input.open;
   // Reported as the WebSocket's close code; finalizers run last first, so this one sees the end.
   let ending: MeshChannelEnd = "closed";
@@ -374,15 +470,10 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     yield* writer.write(yield* key.certificateRecord);
     const first = yield* nextRecord;
     const accepted = yield* Effect.try({
-      try: () =>
-        acceptMeshInitiator({
-          staticKey: key.staticKey,
-          first,
-          features: state.limits.features,
-          crypto: nodeMeshCrypto,
-        }),
+      try: () => admit(first),
       catch: (cause) => new MeshHandshakeRefused({ cause }),
     }).pipe(Effect.tapError(() => Effect.sync(() => (ending = "violation"))));
+    if (accepted === undefined) return yield* new MeshChannelFull();
     yield* writer.write(accepted.reply);
     return accepted;
   }).pipe(
@@ -415,24 +506,6 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   const listenerKinds = meshListenerStreamKinds(handshake.features);
   const sendTicket = () => {
     channel.open("control", encoder.encode(`ticket ${state.tickets.issue()}`), silent);
-  };
-  /**
-   * An authenticated slot, taking one held on a ticket alone if the pool is full. Its own source
-   * at its cap can gain only by freeing one of that source's; otherwise any source's will do.
-   */
-  const acquireAuthenticated = () => {
-    const acquired = state.authenticated.acquire(input.clientAddress);
-    if (acquired !== undefined) return acquired;
-    const candidate = evictionFor(
-      state.provisional,
-      provisional,
-      input.clientAddress,
-      state.authenticated,
-    );
-    if (candidate === undefined) return undefined;
-    state.provisional.delete(candidate);
-    candidate.evict();
-    return state.authenticated.acquire(input.clientAddress);
   };
   /**
    * A credential seen inside: the channel is a trusted machine's. It moves to the authenticated
@@ -484,8 +557,6 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     },
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => channel.close()));
-  // The handshake bought what the ticket was for, so it is spent; it never earns the next one.
-  if (input.ticket !== undefined) state.tickets.spend(input.ticket);
   const anonymous = limits.anonymous;
   const drainAt = openedAt + Duration.toMillis(anonymous.lifetime);
   const hardAt = drainAt + Duration.toMillis(anonymous.drainGrace);
@@ -516,7 +587,8 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   }).pipe(Effect.raceFirst(Queue.take(closing)));
 });
 
-const TICKET_HEADER = "t3-mesh-ticket";
+/** What an earlier build sent its ticket in, before tickets moved inside the channel. */
+const CLEAR_TICKET_HEADER = "t3-mesh-ticket";
 
 /**
  * Where a handshake arrived, as the Origin rule reads it: the host the browser says it dialled, and the raw socket's two ends, never the forwarded client address.
@@ -548,19 +620,11 @@ const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
   return !admitsMeshOrigin(origin, arrival, yield* state.origins.known);
 });
 
-/**
- * A slot for an admission. A ticket this attempt claims buys an authenticated slot, unrated, and is returned so the handshake spends it; a ticket that buys none is released, keeping its budget, and the attempt falls back to an anonymous slot, which spends an admission from the source's rate. A full pool spends none.
- */
-const acquireSlot = (state: RouteState, clientAddress: string, offered: string | undefined) => {
-  const ticket = state.tickets.claim(offered) ? offered : undefined;
-  if (ticket !== undefined) {
-    const authenticated = state.authenticated.acquire(clientAddress);
-    if (authenticated !== undefined) return { release: authenticated, ticket };
-    state.tickets.release(ticket);
-  }
+/** An anonymous slot for an upgrade not marked as resuming, spending an admission from the source's rate; none when the pool or the rate is spent. */
+const acquireSlot = (state: RouteState, clientAddress: string) => {
   const release = state.anonymous.acquire(clientAddress);
   if (release === undefined) return undefined;
-  if (state.rate.take(clientAddress)) return { release, ticket: undefined };
+  if (state.rate.take(clientAddress)) return release;
   release();
   return undefined;
 };
@@ -603,12 +667,14 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   if (yield* refusesPage(state, request, connection)) {
     return HttpServerResponse.text("Forbidden", { status: 403 });
   }
-  // A ticket this attempt alone has claimed goes to the authenticated pool; an offer of a ticket another attempt holds counts as no ticket. A page offers it as a subprotocol, which it can set; anything else may send the header. A handshake carrying both redeems the subprotocol's.
-  const offered = offer?.ticket ?? request.headers[TICKET_HEADER];
-  const slot = acquireSlot(state, clientAddress, offered);
-  const release = slot?.release;
-  const ticketed = slot?.ticket !== undefined;
-  const ticket = slot?.ticket;
+  // A ticket travels only inside the channel now, so an initiator still offering one in the clear is
+  // refused outright rather than admitted with its ticket ignored.
+  if (request.headers[CLEAR_TICKET_HEADER] !== undefined) {
+    return HttpServerResponse.text("Bad Request", { status: 400 });
+  }
+  // A resuming upgrade takes its slot at its first message; any other takes an anonymous one now.
+  const resuming = offer?.resuming ?? request.headers[MESH_CHANNEL_RESUME] !== undefined;
+  const release = resuming ? () => {} : acquireSlot(state, clientAddress);
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,
@@ -634,19 +700,13 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
     clientAddress,
     server,
     release,
-    authenticated: ticketed,
-    ticket: ticketed ? ticket : undefined,
+    authenticated: false,
+    resuming,
   };
   yield* serveChannel(state, admitted).pipe(
     Effect.scoped,
     Effect.ignoreCause,
-    Effect.ensuring(
-      Effect.sync(() => {
-        admitted.release();
-        // A no-op once the handshake has spent it; otherwise the attempt failed.
-        if (admitted.ticket !== undefined) state.tickets.fail(admitted.ticket);
-      }),
-    ),
+    Effect.ensuring(Effect.sync(() => admitted.release())),
   );
   // The WebSocket answered the handshake itself; nothing may follow it on the socket.
   if (webSocket) yield* socketClosed(connection);
@@ -674,10 +734,12 @@ export const layer = Layer.unwrap(
     );
     const state: RouteState = {
       provisional: new Set(),
+      waiting: makeWaiting(limits.resuming),
       anonymous: makeChannelAdmissions(limits.anonymous),
       authenticated: makeChannelAdmissions(limits.authenticated),
       // Monotonic, so a wall-clock step (an NTP correction, a resumed machine) never reaches the rate.
       rate: makeAdmissionRate(limits.anonymous, () => monotonicMillis(clock)),
+      ticketRate: makeAdmissionRate(limits.anonymous, () => monotonicMillis(clock)),
       origins,
       tickets: makeTickets(limits.ticketLifetime, () => monotonicMillis(clock)),
       key,

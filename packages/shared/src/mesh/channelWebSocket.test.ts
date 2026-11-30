@@ -13,6 +13,7 @@ import {
   openInitiator,
   pinnedResponder,
   serveResponder,
+  TEST_TICKET,
   ticketNotice,
 } from "./initiator.testkit.ts";
 import type { MeshRecordTransport } from "./transport.ts";
@@ -101,13 +102,13 @@ describe("the initiator over a WebSocket", () => {
     // With no cuts, the reply and the notice written in one turn share one message.
     const whole = await run(new Set());
     const total = whole.link.sentBytes();
-    expect(whole.heard.heard.tickets).toEqual(["abc"]);
+    expect(whole.heard.heard.tickets).toEqual([TEST_TICKET]);
     for (let offset = 1; offset < total; offset += 1) {
       const cut = await run(new Set([offset]));
-      expect(cut.heard.heard.tickets).toEqual(["abc"]);
+      expect(cut.heard.heard.tickets).toEqual([TEST_TICKET]);
     }
     const everyByte = await run(new Set(Array.from({ length: total }, (_, index) => index)));
-    expect(everyByte.heard.heard.tickets).toEqual(["abc"]);
+    expect(everyByte.heard.heard.tickets).toEqual([TEST_TICKET]);
   });
 
   it("closes a channel violation with 4008 and its own close with 1000", async () => {

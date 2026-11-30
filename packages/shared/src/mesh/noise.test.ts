@@ -187,19 +187,14 @@ describe("Noise_NK_25519_ChaChaPoly_SHA256", () => {
     );
   });
 
-  it("refuses a first message that carries a payload", () => {
-    const responderStatic = generateNoiseKeyPair();
-    const responder = freshResponder(responderStatic);
-    const withPayload = createNkInitiatorCore({
-      prologue: new TextEncoder().encode("t3code-mesh/v1"),
-      responderStaticPublicKey: responderStatic.publicKey,
-      ephemeralPrivateKey: generateNoiseKeyPair().privateKey,
-    }).writeFirst(Uint8Array.of(1));
-    expect(failureOf(() => responder.readFirst(withPayload))).toEqual({
-      reason: "unexpected_payload",
-      fatal: true,
-    });
-    expect(reasonOf(() => responder.writeSecond())).toBe("handshake_order");
+  it("carries the first message's payload to the responder alone", () => {
+    const { initiator, responder } = handshakeSides();
+    const payload = Uint8Array.of(1, 2, 3);
+    const first = initiator.writeFirst(payload);
+    // Encrypted: the payload's bytes do not appear on the wire.
+    expect(Hex.encode(first).includes(Hex.encode(payload))).toBe(false);
+    expect(responder.readFirst(first)).toEqual(payload);
+    expect(responder.writeSecond().message.length).toBeGreaterThan(0);
   });
 
   it.each([

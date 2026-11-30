@@ -6,6 +6,7 @@ import type * as NodeStream from "node:stream";
 import {
   type EnvironmentId,
   MESH_CHANNEL_PROTOCOL,
+  MESH_CHANNEL_RESUME,
   MESH_CHANNEL_ROUTE,
   PeerLinkError,
   printableText,
@@ -101,9 +102,12 @@ interface DialHooks {
   readonly onClosed: (channel: MeshChannel) => void;
   /** The channel takes no new streams: requests from now on need a fresh one. */
   readonly onDrain: () => void;
-  /** A ticket that admits the next channel to the responder's authenticated pool. */
-  readonly ticket: string | undefined;
-  readonly onTicket: (ticket: string) => void;
+  /**
+   * The ticket to present, taken only once the certificate has verified, inside the channel; the
+   * upgrade is marked as resuming when there is one to take.
+   */
+  readonly takeTicket: (() => Uint8Array | undefined) | undefined;
+  readonly onTicket: (ticket: Uint8Array) => void;
   /** The channel missed too many keepalives in a row; it is closed after this. */
   readonly onMissed: (url: string) => void;
   /** Runs `tick` every `ms` until the returned cancel runs. */
@@ -152,7 +156,7 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       headers: {
         connection: "Upgrade",
         upgrade: MESH_CHANNEL_PROTOCOL,
-        ...(hooks.ticket === undefined ? {} : { "t3-mesh-ticket": hooks.ticket }),
+        ...(hooks.takeTicket === undefined ? {} : { [MESH_CHANNEL_RESUME]: "1" }),
       },
       agent: false,
     });
@@ -190,6 +194,7 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
         crypto: nodeMeshCrypto,
         every: hooks.every,
         onDrain: hooks.onDrain,
+        ...(hooks.takeTicket === undefined ? {} : { takeTicket: hooks.takeTicket }),
         onTicket: hooks.onTicket,
         onMissed: () => hooks.onMissed(url),
         onClose: (channel) => hooks.onClosed(channel),
@@ -302,22 +307,29 @@ const makeMeshChannels = (options: {
     return { environmentId: first.entry.environmentId, identityPublicKey: first.key, urls };
   };
 
-  // The latest resumption ticket each identity's responder handed out, used once.
-  const tickets = new Map<string, string>();
+  // The latest resumption ticket each identity's responder handed out, used once: it goes only
+  // inside a channel whose certificate that identity signed, so no other machine sees it.
+  const tickets = new Map<string, Uint8Array>();
 
   const establish = async (
     route: MeshRoute,
     key: string,
-    hooks: Omit<DialHooks, "ticket" | "onTicket" | "onMissed" | "every" | "after">,
+    hooks: Omit<DialHooks, "takeTicket" | "onTicket" | "onMissed" | "every" | "after">,
   ) => {
     const failures: Array<MeshChannelFailure> = [];
     for (const url of route.urls) {
       try {
-        // Kept until a handshake succeeds with it: a dead address or a refusal spends nothing.
-        const ticket = tickets.get(key);
+        // Taken only by a first message, after the certificate verified: a dead address, a refusal
+        // or a certificate that is not the identity's spends nothing.
         const live = await dial(url, route, options.nowSeconds(), {
           ...hooks,
-          ticket,
+          takeTicket: tickets.has(key)
+            ? () => {
+                const ticket = tickets.get(key);
+                tickets.delete(key);
+                return ticket;
+              }
+            : undefined,
           onTicket: (issued) => tickets.set(key, issued),
           every: options.every,
           after: options.after,
@@ -327,7 +339,6 @@ const makeMeshChannels = (options: {
               url: failedUrl,
             }),
         });
-        if (ticket !== undefined && tickets.get(key) === ticket) tickets.delete(key);
         return live;
       } catch (error) {
         failures.push(isMeshChannelError(error) ? error.failure : "unreachable");

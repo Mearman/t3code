@@ -897,8 +897,10 @@ it.effect("a ticket offered once is not offered again on the channel after", () 
       expect(yield* answered).toBe(true);
       yield* drop(1);
       expect(yield* answered).toBe(true);
-      const offered = m.tap.upgrades.map((upgrade) => /t3-mesh-ticket:/iu.test(upgrade));
-      expect(offered).toEqual([false, true, false]);
+      // Only the second marks itself resuming, and no upgrade carries a ticket in the clear.
+      const resuming = m.tap.upgrades.map((upgrade) => /t3-mesh-resume:/iu.test(upgrade));
+      expect(resuming).toEqual([false, true, false]);
+      expect(m.tap.upgrades.some((upgrade) => /t3-mesh-ticket/iu.test(upgrade))).toBe(false);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
