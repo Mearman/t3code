@@ -48,6 +48,7 @@ import {
   cutCount,
   holdEntered,
   rawChannel,
+  requestOver,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
 
@@ -860,6 +861,78 @@ it.effect("a request whose stream is reset after it was read is never sent again
       const m = yield* drainingMachine;
       expect(yield* Effect.promise(() => m.get("/test/cut?id=replay"))).toBe(0);
       expect(cutCount("replay")).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a ticket whose upgrade found the machine full is offered again on the next", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const identity = generateMeshIdentityKeyPair();
+      const one = { maxOpen: 1, maxPerSource: 1 };
+      const defaults = MeshChannelLimits.defaultValue();
+      const b = yield* serveMachine({
+        descriptor: withIdentity(box, identity),
+        proof: identity,
+        channel: certified(identity, box.environmentId),
+        limits: {
+          anonymous: { ...defaults.anonymous, ...one },
+          authenticated: { ...defaults.authenticated, ...one },
+        },
+      });
+      const tap = yield* holdingTap(b.url);
+      const a = yield* linking;
+      const entry = yield* entryFor(box, identity, tap.url);
+      yield* a.channels.setRoutes(() => [{ ...entry, urls: [tap.url] }]);
+      const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+      const session = yield* b.auth.issueMcpClientSession({
+        label: "T3 Code · Laptop",
+        access: "read-only",
+        peerLink: true,
+        client: { deviceType: "bot" },
+      });
+      const bearer = `authorization: Bearer ${session.token}\r\n`;
+      const authenticated = () =>
+        meshFetch(`${meshOriginFor(entry.fingerprint)}/test/authenticated`, {
+          headers: { authorization: `Bearer ${session.token}` },
+        }).then(
+          (response) => response.status,
+          () => 0,
+        );
+      expect(yield* Effect.promise(authenticated)).toBe(200);
+      // The ticket notice has crossed once a second request on the channel is answered.
+      expect(yield* Effect.promise(authenticated)).toBe(200);
+      const dropped = [...tap.sockets];
+      for (const socket of dropped) socket.destroy();
+      yield* Effect.promise(() =>
+        Promise.all(
+          dropped.map(
+            (socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())),
+          ),
+        ),
+      );
+      // Both pools full: a credentialed channel holds the authenticated slot, a squatter the other.
+      const holder = yield* rawChannel(b.url, identity, box.environmentId);
+      if (holder.channel === undefined) return yield* Effect.die("no channel");
+      yield* requestOver(
+        holder.channel,
+        `GET /test/authenticated HTTP/1.1\r\nHost: x\r\n${bearer}\r\n`,
+      );
+      expect((yield* rawChannel(b.url, identity, box.environmentId)).channel).toBeDefined();
+      expect(yield* Effect.promise(authenticated)).toBe(0);
+      // The holder goes; the ticket the full machine never read buys its slot.
+      holder.socket.destroy();
+      yield* Effect.promise(() => holder.closed);
+      expect(yield* Effect.promise(authenticated)).toBe(200);
+      const early = tap.upgrades.map(
+        (upgrade) =>
+          meshEarlyFirstMessage(/t3-mesh-ticket: ([A-Za-z0-9_-]+)/iu.exec(upgrade)?.[1]) !==
+          undefined,
+      );
+      // Earned on the first; every upgrade after it, the refused one included, carries it.
+      expect(early[0]).toBe(false);
+      expect(early.length).toBeGreaterThanOrEqual(3);
+      expect(early.slice(1).every(Boolean)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

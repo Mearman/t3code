@@ -9,6 +9,7 @@ import {
   MESH_FEATURE_KEEPALIVE,
   MESH_MAX_REFUSED_STREAMS,
   MESH_SUPPORTED_FEATURES,
+  MESH_TICKET_BYTES,
   type MeshRecordKind,
   type MeshChannelStreamHandlers,
   meshRecord,
@@ -20,6 +21,7 @@ import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { encodeMeshFrame } from "./mux.ts";
 import { meshHandshakePair } from "./initiator.testkit.ts";
 import { meshHostFingerprint, meshOriginFingerprint, meshOriginFor } from "./origin.ts";
+import { meshEarlyFirstMessage, startMeshResumption } from "./resumption.ts";
 
 const lengthOf = (value: unknown) =>
   value instanceof Uint8Array || Array.isArray(value) ? value.length : 0;
@@ -96,6 +98,36 @@ describe("handshake", () => {
         ),
       ).toBe(size < 48 ? "message_too_short" : "unexpected_payload");
     }
+  });
+
+  it("reads a ticket in the first message only where the caller asked for one", () => {
+    const staticKey = generateNoiseKeyPair();
+    const crypto = nobleMeshCrypto((length) =>
+      globalThis.crypto.getRandomValues(new Uint8Array(length)),
+    );
+    const ticket = new Uint8Array(MESH_TICKET_BYTES).fill(7);
+    const early = () => {
+      const started = startMeshResumption({
+        resumption: { ticket, staticPublicKey: staticKey.publicKey, notAfter: 2 },
+        nowSeconds: 1,
+        crypto,
+      });
+      const first = started === undefined ? undefined : meshEarlyFirstMessage(started.field);
+      if (first === undefined) throw new Error("no resumption");
+      return first;
+    };
+    const accept = (allowTicket?: boolean) =>
+      acceptMeshInitiator({
+        staticKey,
+        first: early(),
+        features: MESH_SUPPORTED_FEATURES,
+        crypto,
+        ...(allowTicket === undefined ? {} : { allowTicket }),
+      });
+    // After a certificate an initiator sends an empty payload, so a ticket there is refused.
+    expect(reasonOf(() => accept())).toBe("unexpected_payload");
+    expect(reasonOf(() => accept(false))).toBe("unexpected_payload");
+    expect(accept(true).ticket).toEqual(ticket);
   });
 });
 
