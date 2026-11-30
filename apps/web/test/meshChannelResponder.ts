@@ -8,6 +8,7 @@ import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
+  MESH_FEATURE_RESUME,
   MESH_SUPPORTED_FEATURES,
   meshCertificateRecord,
   type MeshChannel,
@@ -63,6 +64,7 @@ interface Running {
   readonly close: () => Promise<void>;
   readonly port: number;
   readonly closeCodes: number[];
+  readonly offeredProtocols: Array<ReadonlyArray<string>>;
 }
 const running = new Map<string, Running>();
 const runningResponder = (id: string) => {
@@ -102,12 +104,14 @@ function acceptWebSocket(
   handlers: {
     readonly message: (data: Uint8Array) => void;
     readonly closed: (code: number) => void;
+    readonly offered?: (protocols: ReadonlyArray<string>) => void;
   },
 ) {
   const key = request.headers["sec-websocket-key"];
   const offered = (request.headers["sec-websocket-protocol"] ?? "")
     .split(",")
     .map((protocol) => protocol.trim());
+  handlers.offered?.(offered);
   if (typeof key !== "string" || !offered.includes(MESH_CHANNEL_PROTOCOL)) {
     socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
     return undefined;
@@ -222,6 +226,7 @@ export async function startMeshResponder(
     }),
   );
   const closeCodes: number[] = [];
+  const offeredProtocols: Array<ReadonlyArray<string>> = [];
   const server = NodeHttp.createServer((_request, response) => {
     response.writeHead(404).end();
   });
@@ -236,6 +241,7 @@ export async function startMeshResponder(
     let channel: MeshChannel | undefined;
     const peer = acceptWebSocket(request, socket, head, {
       closed: (code) => closeCodes.push(code),
+      offered: (protocols) => offeredProtocols.push(protocols),
       message: (data) => {
         for (const record of split.push(data)) {
           if (channel !== undefined) {
@@ -247,7 +253,8 @@ export async function startMeshResponder(
             accepted = acceptMeshInitiator({
               staticKey,
               first: record,
-              features: MESH_SUPPORTED_FEATURES,
+              // Every feature but resumption: this fixture issues no tickets.
+              features: MESH_SUPPORTED_FEATURES & ~MESH_FEATURE_RESUME,
               crypto: fixtureCrypto,
             });
           } catch {
@@ -295,6 +302,7 @@ export async function startMeshResponder(
   running.set(id, {
     port: address.port,
     closeCodes,
+    offeredProtocols,
     close: () =>
       new Promise<void>((resolve) => {
         for (const socket of open) socket.destroy();
@@ -308,6 +316,11 @@ export async function startMeshResponder(
     environmentId,
     nowSeconds,
   };
+}
+
+/** The subprotocols each client offered the running responder, as its handshake carried them. */
+export function meshResponderOfferedProtocols(id: string): ReadonlyArray<ReadonlyArray<string>> {
+  return runningResponder(id).offeredProtocols.map((protocols) => [...protocols]);
 }
 
 /** Close codes the running responder received from its clients, in order. */

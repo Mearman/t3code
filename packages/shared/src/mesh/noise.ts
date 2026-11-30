@@ -10,14 +10,13 @@ export {
   NOISE_KEY_BYTES,
   NOISE_MAX_MESSAGE_BYTES,
   NOISE_MAX_PLAINTEXT_BYTES,
+  NOISE_TAG_BYTES,
   type NoiseKeyPair,
   noiseKeyPairFromPrivateKey,
   type NoiseTransport,
 } from "./noiseCore.ts";
 
-// Bump with any change to the handshake or framing that an earlier peer could misread, so mismatched
-// peers fail at the first message. A first message carrying a ticket needs none: an earlier
-// responder refuses its size outright, and the initiator, its ticket given up, sends none next time.
+// Bump with any change to the handshake or framing, so mismatched peers fail at the first message.
 const MESH_NOISE_PROLOGUE = new TextEncoder().encode("t3code-mesh/v1");
 const EMPTY = new Uint8Array(0);
 

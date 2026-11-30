@@ -10,7 +10,6 @@ import {
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
   MESH_CHANNEL_PROTOCOL,
-  MESH_CHANNEL_RESUME,
   MESH_CHANNEL_ROUTE,
   type PeerLink,
   type ServerSettings as ServerSettingsValue,
@@ -19,6 +18,8 @@ import {
   createMeshChannel,
   createMeshRecordReader,
   decodeMeshFeatures,
+  MESH_FEATURE_RESUME,
+  MESH_REPLY_BYTES,
   type MeshChannel,
   meshRecord,
   parseMeshCertificate,
@@ -30,12 +31,18 @@ import {
 } from "@t3tools/shared/mesh/identity";
 import { generateNoiseKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { createNkInitiatorWith, type NoiseTransport } from "@t3tools/shared/mesh/noise";
+import {
+  type MeshResumption,
+  RESUME_NOTICE,
+  startMeshResumption,
+} from "@t3tools/shared/mesh/resumption";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
+import * as Result from "effect/Result";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
@@ -58,6 +65,7 @@ import { layerLinkingEnvironment, servePeer } from "../peer/PeerLinks.testkit.ts
 import * as ServerSettings from "../serverSettings.ts";
 import { type DiscoveredEntry, trustDiscovered } from "./discoveredEnvironments.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
 import * as MeshChannelOrigins from "./MeshChannelOrigins.ts";
 import * as MeshChannelRoute from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
@@ -372,10 +380,45 @@ export interface RawChannel {
   readonly notices: ReadonlyArray<string>;
   /** Settles once a notice starting with `prefix` has arrived. */
   readonly noticed: (prefix: string) => Promise<void>;
+  /** The resumption the latest ticket notice offers, verified; undefined before one. */
+  readonly resumption: () => MeshResumption | undefined;
 }
 
 /** What the hand-written initiator holds once the NK handshake has finished. */
 type Established = { readonly transport: NoiseTransport; readonly features: number };
+
+const silentHandlers = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
+
+/**
+ * The resumption the latest `ticket <t> <certificate>` notice offers, verified as the shared
+ * initiator verifies it: the certificate is `identity`'s, current, and for `staticPublicKey`.
+ */
+const resumptionFrom = (
+  notices: ReadonlyArray<string>,
+  staticPublicKey: Uint8Array | undefined,
+  identity: MeshIdentityKeyPair,
+  environmentId: EnvironmentId,
+  nowSeconds: number,
+): MeshResumption | undefined => {
+  const notice = notices.findLast((each) => each.startsWith("ticket "));
+  if (notice === undefined || staticPublicKey === undefined) return undefined;
+  const [, ticketField, certificateField] = notice.split(" ");
+  if (ticketField === undefined || certificateField === undefined) return undefined;
+  const verified = verifyMeshStaticKeyCertificate(
+    parseMeshCertificate(Result.getOrThrow(Base64Url.decode(certificateField))),
+    {
+      identityPublicKey: identity.publicKey,
+      environmentId,
+      nowSeconds,
+    },
+  );
+  if (!verified.ok) return undefined;
+  return {
+    ticket: Result.getOrThrow(Base64Url.decode(ticketField)),
+    staticPublicKey: verified.staticPublicKey,
+    notAfter: verified.notAfter,
+  };
+};
 
 /**
  * A hand-written initiator, as anyone on the network could write one: it upgrades (with `transport`, the custom upgrade by default), checks the certificate against `identity` and finishes the handshake, or stops after the certificate when `handshake` is false. `headers` are added to the upgrade request, and `host` is its `Host`. Over a WebSocket it offers `protocols`, `t3-mesh` by default, and sends each turn's records cut as `meshMessageCuts` describes.
@@ -391,10 +434,10 @@ export const rawChannel = (
     readonly upgrade?: boolean;
     readonly transport?: MeshTransport;
     readonly protocols?: string | undefined;
-    /** A ticket to present in the first handshake message, as a linked machine resumes. */
-    readonly ticket?: Uint8Array;
-    /** Marks the upgrade as resuming (`t3-mesh-resume`), as an initiator holding a ticket does. */
-    readonly resume?: boolean;
+    /** Resumes as a linked machine does: an early first message, ticket inside, in the upgrade. */
+    readonly resumption?: MeshResumption;
+    /** Says it can resume once the channel is open, when the responder offered it; true by default. */
+    readonly announce?: boolean;
     /** How one turn's records become WebSocket messages; `meshMessageCuts` by default. */
     readonly cuts?: (records: ReadonlyArray<Uint8Array>) => ReadonlyArray<Uint8Array>;
   } = {},
@@ -405,6 +448,15 @@ export const rawChannel = (
         new Promise<RawChannel>((resolve) => {
           const target = new URL(url);
           const webSocket = options.transport === "websocket";
+          const early =
+            options.resumption === undefined
+              ? undefined
+              : startMeshResumption({
+                  resumption: options.resumption,
+                  nowSeconds: Math.floor(nowMillis / 1000),
+                  crypto: nodeMeshCrypto,
+                });
+          let certificateSeen = false;
           const socket = NodeNet.connect(Number(target.port), target.hostname);
           // A responder that never finishes the handshake ends the attempt, closed.
           // @effect-diagnostics-next-line globalTimers:off - real time while the test clock is held.
@@ -460,6 +512,7 @@ export const rawChannel = (
               | "received"
               | "receivedAtLeast"
               | "head"
+              | "resumption"
             >,
           ) => {
             settled = true;
@@ -475,6 +528,14 @@ export const rawChannel = (
               receivedAtLeast,
               notices,
               noticed,
+              resumption: () =>
+                resumptionFrom(
+                  notices,
+                  staticPublicKey,
+                  identity,
+                  environmentId,
+                  Math.floor(nowMillis / 1000),
+                ),
             });
           };
           let pending = Buffer.alloc(0);
@@ -483,6 +544,18 @@ export const rawChannel = (
           const frames = createServerFrameReader();
           let finish: ((second: Uint8Array) => Established) | undefined;
           let channel: MeshChannel | undefined;
+          let staticPublicKey: Uint8Array | undefined = early?.staticPublicKey;
+          // A resumed channel's first record is the reply, shorter than any certificate.
+          if (early !== undefined) {
+            const { nk } = early;
+            finish = (second) => {
+              const established = nk.readSecond(second);
+              return {
+                transport: established.transport,
+                features: decodeMeshFeatures(established.payload),
+              };
+            };
+          }
           socket.on("error", () => {});
           socket.on("close", () => {
             channel?.close();
@@ -500,7 +573,11 @@ export const rawChannel = (
             for (const arrived of arrivals.splice(0)) arrived();
             if (channel !== undefined) {
               channel.receive(record);
-            } else if (finish === undefined) {
+            } else if (
+              finish === undefined ||
+              (early !== undefined && record.length !== MESH_REPLY_BYTES && !certificateSeen)
+            ) {
+              certificateSeen = true;
               const verified = verifyMeshStaticKeyCertificate(parseMeshCertificate(record), {
                 identityPublicKey: identity.publicKey,
                 environmentId,
@@ -527,7 +604,8 @@ export const rawChannel = (
                   features: decodeMeshFeatures(established.payload),
                 };
               };
-              send(meshRecord(nk.writeFirst(options.ticket)));
+              staticPublicKey = verified.staticPublicKey;
+              send(meshRecord(nk.writeFirst()));
             } else {
               let handshake: Established;
               try {
@@ -550,6 +628,10 @@ export const rawChannel = (
                 },
                 onClose: () => socket.destroy(),
               });
+              // An initiator that can resume says so, as the shared initiator does.
+              if ((handshake.features & MESH_FEATURE_RESUME) !== 0 && options.announce !== false) {
+                channel.open("control", new TextEncoder().encode(RESUME_NOTICE), silentHandlers);
+              }
               done({ status: undefined, channel, transport, features: handshake.features });
             }
           };
@@ -593,7 +675,7 @@ export const rawChannel = (
           const host = options.host ?? "x";
           const extra =
             (options.headers ?? "") +
-            (options.resume === true && !webSocket ? `${MESH_CHANNEL_RESUME}: 1\r\n` : "");
+            (early !== undefined && !webSocket ? `t3-mesh-ticket: ${early.field}\r\n` : "");
           if (webSocket && options.upgrade !== false) {
             socket.write(
               webSocketHandshake({
@@ -603,8 +685,8 @@ export const rawChannel = (
                 protocols:
                   "protocols" in options
                     ? options.protocols
-                    : options.resume === true
-                      ? `${MESH_CHANNEL_PROTOCOL}, ${MESH_CHANNEL_RESUME}`
+                    : early !== undefined
+                      ? `${MESH_CHANNEL_PROTOCOL}, t3-mesh-ticket.${early.field}`
                       : MESH_CHANNEL_PROTOCOL,
                 headers: extra,
               }),

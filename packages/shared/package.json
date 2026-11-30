@@ -715,6 +715,10 @@
       "types": "./src/mesh/channel.ts",
       "import": "./src/mesh/channel.ts"
     },
+    "./mesh/resumption": {
+      "types": "./src/mesh/resumption.ts",
+      "import": "./src/mesh/resumption.ts"
+    },
     "./mesh/channelWebSocket": {
       "types": "./src/mesh/channelWebSocket.ts",
       "import": "./src/mesh/channelWebSocket.ts"

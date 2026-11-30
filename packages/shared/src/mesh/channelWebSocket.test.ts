@@ -90,7 +90,7 @@ describe("the initiator over a WebSocket", () => {
     serveResponder(link.responder, {
       ...pinned,
       features: MESH_SUPPORTED_FEATURES,
-      afterHandshake: ticketNotice,
+      afterHandshake: ticketNotice(pinned),
     });
     const channel = await openInitiator(link.initiator, pinned.identity.publicKey, { hooks: heard })
       .opening;

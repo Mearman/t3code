@@ -1,15 +1,19 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Base64Url from "effect/encoding/Base64Url";
-import * as Hex from "effect/encoding/Hex";
+import * as Result from "effect/Result";
 import { x25519 } from "@noble/curves/ed25519";
 import { vi } from "vite-plus/test";
 
 import { generateMeshIdentityKeyPair, generateNoiseKeyPair } from "./keys.testkit.ts";
 import {
   createMeshRecordReader,
+  MESH_CERTIFICATE_MIN_BYTES,
   MESH_FEATURE_KEEPALIVE,
+  MESH_FEATURE_RESUME,
+  MESH_REPLY_BYTES,
   MESH_SUPPORTED_FEATURES,
+  parseMeshCertificate,
 } from "./channel.ts";
 import { type MeshCrypto, nobleMeshCrypto, nobleMeshPrimitives } from "./crypto.ts";
 import {
@@ -24,10 +28,16 @@ import {
   type ServedResponder,
   serveResponder,
   TEST_TICKET,
-  TEST_TICKET_NOTICE,
+  testTicketNotice,
   ticketNotice,
 } from "./initiator.testkit.ts";
 import { MESH_KEEPALIVE_INTERVAL_MS, MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
+import {
+  MESH_EARLY_FIRST_MESSAGE_BYTES,
+  meshEarlyFirstMessage,
+  RESUME_NOTICE,
+  startMeshResumption,
+} from "./resumption.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 const encoder = new TextEncoder();
@@ -187,11 +197,11 @@ describe("the initiator over an in-memory transport", () => {
     const heard = initiatorHooks();
     serveResponder(b.transport, {
       ...pinned,
-      features: 0,
+      features: MESH_FEATURE_RESUME,
       afterHandshake: (served) => {
         served.channel.open("http", EMPTY, watched);
         // The ticket comes first: a drained channel holding no stream closes itself.
-        ticketNotice(served);
+        ticketNotice(pinned)(served);
         served.channel.open("control", encoder.encode("drain"), watched);
       },
     });
@@ -285,91 +295,126 @@ describe("the initiator over an in-memory transport", () => {
   });
 });
 
-describe("a resumption ticket", () => {
-  it("rides encrypted in the first handshake message, to the pinned identity's responder", async () => {
+describe("a resumption", () => {
+  const resumptionFor = (pinned: ReturnType<typeof pinnedResponder>, notAfter = NOW + 60) => ({
+    ticket: TEST_TICKET,
+    staticPublicKey: pinned.staticKey.publicKey,
+    notAfter,
+  });
+
+  it("is answered at once with the reply, the ticket encrypted inside the early message", async () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();
-    let presented: Uint8Array | undefined;
-    serveResponder(b.transport, {
-      ...pinned,
-      features: 0,
-      afterHandshake: (served) => {
-        presented = served.ticket;
-      },
+    const started = startMeshResumption({
+      resumption: resumptionFor(pinned),
+      nowSeconds: NOW,
+      crypto: seededRandom().crypto,
     });
-    let taken = 0;
-    await openInitiator(a.transport, pinned.identity.publicKey, {
-      takeTicket: () => {
-        taken += 1;
-        return TEST_TICKET;
-      },
-    }).opening;
-    expect({ presented, taken }).toEqual({ presented: TEST_TICKET, taken: 1 });
-    // Encrypted: its bytes are nowhere in what was written.
-    const written = a.written.map((chunk) => Hex.encode(chunk)).join("");
-    expect(written.includes(Hex.encode(TEST_TICKET))).toBe(false);
+    if (started === undefined) throw new Error("no resumption");
+    const early = Result.getOrThrow(Base64Url.decode(started.field));
+    const served = serveResponder(b.transport, { ...pinned, features: 0, early });
+    await openInitiator(a.transport, pinned.identity.publicKey, { resumption: started }).opening;
+    expect((await served.ready).ticket).toEqual(TEST_TICKET);
+    // Nothing goes back on the transport before the reply: no certificate, no second first message.
+    expect(a.written).toEqual([]);
+    expect(started.field.includes(Base64Url.encode(TEST_TICKET))).toBe(false);
   });
 
-  it("is never taken for a certificate the pinned identity did not sign", async () => {
+  it("goes on as an ordinary handshake when a certificate comes instead of the reply", async () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();
-    serveResponder(b.transport, { ...pinned, features: 0 });
-    const stranger = generateMeshIdentityKeyPair();
-    let taken = 0;
-    const failure = await failureOf(
-      openInitiator(a.transport, stranger.publicKey, {
-        takeTicket: () => {
-          taken += 1;
-          return TEST_TICKET;
-        },
-      }).opening,
-    );
-    expect({ failure, taken }).toEqual({ failure: "identity_refused", taken: 0 });
-  });
-
-  it("is never taken for the pinned identity's own certificate once it has expired", async () => {
-    const pinned = pinnedResponder(NOW - 1);
-    const { a, b } = memoryTransportPair();
-    serveResponder(b.transport, { ...pinned, features: 0 });
-    let taken = 0;
-    const failure = await failureOf(
-      openInitiator(a.transport, pinned.identity.publicKey, {
-        takeTicket: () => {
-          taken += 1;
-          return TEST_TICKET;
-        },
-      }).opening,
-    );
-    expect({ failure, taken }).toEqual({ failure: "certificate_expired", taken: 0 });
-  });
-
-  it("is presented as none when it is not the size a first message carries", async () => {
-    const pinned = pinnedResponder();
-    const { a, b } = memoryTransportPair();
-    let presented: Uint8Array | undefined = TEST_TICKET;
-    serveResponder(b.transport, {
-      ...pinned,
-      features: 0,
-      afterHandshake: (served) => {
-        presented = served.ticket;
-      },
+    const started = startMeshResumption({
+      resumption: resumptionFor(pinned),
+      nowSeconds: NOW,
+      crypto: seededRandom().crypto,
     });
-    await openInitiator(a.transport, pinned.identity.publicKey, {
-      takeTicket: () => TEST_TICKET.slice(1),
-    }).opening;
-    expect(presented).toBeUndefined();
+    if (started === undefined) throw new Error("no resumption");
+    // An earlier responder, or one that took nothing from the early message: a certificate first.
+    const served = serveResponder(b.transport, { ...pinned, features: 0 });
+    await openInitiator(a.transport, pinned.identity.publicKey, { resumption: started }).opening;
+    expect((await served.ready).ticket).toBeUndefined();
   });
 
-  it("is kept from a notice only when it is the size a first message carries", async () => {
+  it("is not started once the certificate kept with it has expired", () => {
     const pinned = pinnedResponder();
+    expect(
+      startMeshResumption({
+        resumption: resumptionFor(pinned, NOW),
+        nowSeconds: NOW,
+        crypto: seededRandom().crypto,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("carries a field the responder reads back as exactly one early first message", () => {
+    const pinned = pinnedResponder();
+    const started = startMeshResumption({
+      resumption: resumptionFor(pinned),
+      nowSeconds: NOW,
+      crypto: seededRandom().crypto,
+    });
+    if (started === undefined) throw new Error("no resumption");
+    expect(meshEarlyFirstMessage(started.field)).toHaveLength(MESH_EARLY_FIRST_MESSAGE_BYTES);
+    // An earlier build's clear ticket, a padded spelling and a truncated one are no early message.
+    for (const field of [
+      Base64Url.encode(TEST_TICKET),
+      `${started.field}=`,
+      started.field.slice(1),
+      undefined,
+    ]) {
+      expect(meshEarlyFirstMessage(field)).toBeUndefined();
+    }
+  });
+
+  it("is announced by the initiator only to a responder that offered it", async () => {
+    for (const features of [0, MESH_FEATURE_RESUME]) {
+      const pinned = pinnedResponder();
+      const { a, b } = memoryTransportPair();
+      let sentinel: () => void = () => {};
+      const reached = new Promise<void>((resolve) => {
+        sentinel = resolve;
+      });
+      const served = serveResponder(b.transport, {
+        ...pinned,
+        features,
+        accept: (_streamId, kind) => {
+          if (kind === "http") sentinel();
+          return undefined;
+        },
+      });
+      const channel = await openInitiator(a.transport, pinned.identity.publicKey).opening;
+      // Opened after any announcement, so the responder has read one by the time it sees this.
+      channel.open("http", new Uint8Array(0), {
+        data: () => {},
+        end: () => {},
+        reset: () => {},
+        credit: () => {},
+      });
+      await reached;
+      expect((await served.ready).notices.includes(RESUME_NOTICE)).toBe(
+        features === MESH_FEATURE_RESUME,
+      );
+    }
+  });
+
+  it("keeps a ticket only with a certificate for this channel's key, from a responder that offered it", async () => {
+    const pinned = pinnedResponder();
+    const other = pinnedResponder();
     const { a, b } = memoryTransportPair();
     const heard = initiatorHooks();
     serveResponder(b.transport, {
       ...pinned,
-      features: 0,
+      features: MESH_FEATURE_RESUME,
       afterHandshake: (served) => {
-        const short = `ticket ${Base64Url.encode(TEST_TICKET.slice(1))}`;
-        for (const notice of [short, "ticket not base64url!", TEST_TICKET_NOTICE]) {
+        const ticket = Base64Url.encode(TEST_TICKET);
+        const certificate = (of: typeof pinned) => Base64Url.encode(of.certificate.subarray(2));
+        for (const notice of [
+          `ticket ${Base64Url.encode(TEST_TICKET.slice(1))} ${certificate(pinned)}`,
+          `ticket ${ticket}`,
+          `ticket ${ticket} ${certificate(other)}`,
+          `ticket ${ticket} ${certificate(pinned)} extra`,
+          testTicketNotice(pinned),
+        ]) {
           served.channel.open("control", new TextEncoder().encode(notice), {
             data: () => {},
             end: () => {},
@@ -381,7 +426,91 @@ describe("a resumption ticket", () => {
     });
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
     await heard.ticket;
-    expect(heard.heard.tickets).toEqual([TEST_TICKET]);
+    expect(heard.heard.resumptions).toEqual([
+      { ticket: TEST_TICKET, staticPublicKey: pinned.staticKey.publicKey, notAfter: NOW + 60 },
+    ]);
+  });
+
+  it("ignores every ticket notice from a responder that did not offer resumption", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const heard = initiatorHooks();
+    let refused: () => void = () => {};
+    const noticeRefused = new Promise<void>((resolve) => {
+      refused = resolve;
+    });
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) =>
+        served.channel.open("control", new TextEncoder().encode(testTicketNotice(pinned)), {
+          data: () => {},
+          end: () => {},
+          reset: () => refused(),
+          credit: () => {},
+        }),
+    });
+    await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
+    // Refused once read, so the initiator has seen it by now.
+    await noticeRefused;
+    expect(heard.heard.tickets).toEqual([]);
+  });
+});
+
+describe("an earlier responder", () => {
+  it("is resumed with as any responder is, and the attempt goes on as an ordinary channel", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const started = startMeshResumption({
+      resumption: {
+        ticket: TEST_TICKET,
+        staticPublicKey: pinned.staticKey.publicKey,
+        notAfter: NOW + 60,
+      },
+      nowSeconds: NOW,
+      crypto: seededRandom().crypto,
+    });
+    if (started === undefined) throw new Error("no resumption");
+    // It reads the field as a ticket of its own, finds none, and sends its certificate; it offers
+    // keepalives and `ws` streams but no resumption, and still sends a ticket notice.
+    const heard = initiatorHooks();
+    let refused: () => void = () => {};
+    const noticeRefused = new Promise<void>((resolve) => {
+      refused = resolve;
+    });
+    const served = serveResponder(b.transport, {
+      ...pinned,
+      features: MESH_FEATURE_KEEPALIVE,
+      afterHandshake: (responder) =>
+        responder.channel.open("control", new TextEncoder().encode(testTicketNotice(pinned)), {
+          data: () => {},
+          end: () => {},
+          reset: () => refused(),
+          credit: () => {},
+        }),
+    });
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+      resumption: started,
+      hooks: heard,
+    }).opening;
+    expect(channel.closed).toBe(false);
+    // Refused once read, so the initiator has seen the notice by now.
+    await noticeRefused;
+    const responder = await served.ready;
+    // An ordinary first message, nothing announced, and its notice not kept, so no early message
+    // is ever sent to it.
+    expect(responder.ticket).toBeUndefined();
+    expect(responder.notices).toEqual([]);
+    expect(heard.heard.tickets).toEqual([]);
+  });
+});
+
+describe("the reply and the certificate", () => {
+  it("differ in size, so a resumed initiator tells them apart by size alone", () => {
+    const pinned = pinnedResponder();
+    expect(pinned.certificate.length - 2).toBeGreaterThan(MESH_REPLY_BYTES);
+    expect(MESH_CERTIFICATE_MIN_BYTES).toBe(MESH_REPLY_BYTES + 1);
+    expect(parseMeshCertificate(new Uint8Array(MESH_REPLY_BYTES))).toBeUndefined();
   });
 });
 
@@ -393,7 +522,7 @@ describe("keepalives", () => {
     serveResponder(b.transport, {
       ...pinned,
       features: MESH_SUPPORTED_FEATURES,
-      afterHandshake: ticketNotice,
+      afterHandshake: ticketNotice(pinned),
     });
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
     await heard.ticket;
@@ -502,7 +631,11 @@ describe("the crypto provider", () => {
       ]),
     );
     const crypto: MeshCrypto = { ...base, ...counted };
-    serveResponder(b.transport, { ...pinned, features: 0, afterHandshake: ticketNotice });
+    serveResponder(b.transport, {
+      ...pinned,
+      features: MESH_FEATURE_RESUME,
+      afterHandshake: ticketNotice(pinned),
+    });
     const heard = initiatorHooks();
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard, crypto }).opening;
     await heard.ticket;
@@ -527,7 +660,11 @@ describe("the transport cipher", () => {
         return nobleMeshPrimitives.chachaOpen(...args);
       },
     };
-    serveResponder(b.transport, { ...pinned, features: 0, afterHandshake: ticketNotice });
+    serveResponder(b.transport, {
+      ...pinned,
+      features: MESH_FEATURE_RESUME,
+      afterHandshake: ticketNotice(pinned),
+    });
     const heard = initiatorHooks();
     const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
       hooks: heard,

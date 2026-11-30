@@ -10,7 +10,9 @@ export const NOISE_MAX_MESSAGE_BYTES = 65_535;
 /** The length of an X25519 key, private or public. */
 export const NOISE_KEY_BYTES = 32;
 const KEY_BYTES = NOISE_KEY_BYTES;
-const TAG_BYTES = 16;
+/** The AEAD tag every encrypted Noise payload carries. */
+export const NOISE_TAG_BYTES = 16;
+const TAG_BYTES = NOISE_TAG_BYTES;
 export const NOISE_MAX_PLAINTEXT_BYTES = NOISE_MAX_MESSAGE_BYTES - TAG_BYTES;
 const EMPTY = new Uint8Array(0);
 
@@ -214,7 +216,7 @@ interface CoreOptions {
 }
 
 /**
- * NK with every input explicit, so published vectors can drive it. Production code uses `noise.ts`, which fixes the prologue, takes a fresh ephemeral key and sends no first payload. Writing steps refuse misuse without effect; a reading step that throws spoils the handshake.
+ * NK with every input explicit, so published vectors can drive it. Production code uses `noise.ts`, which fixes the prologue and takes a fresh ephemeral key; its first payload is empty or a resumption ticket. Writing steps refuse misuse without effect; a reading step that throws spoils the handshake.
  */
 export function createNkInitiatorCore(
   options: CoreOptions & {

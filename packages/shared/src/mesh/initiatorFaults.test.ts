@@ -6,6 +6,7 @@ import {
   createMeshRecordReader,
   MESH_CERTIFICATE_MAX_BYTES,
   MESH_FEATURE_KEEPALIVE,
+  MESH_FEATURE_RESUME,
   MESH_MAX_REFUSED_STREAMS,
   meshRecord,
 } from "./channel.ts";
@@ -23,7 +24,7 @@ import {
   seededRandom,
   serveResponder,
   TEST_TICKET,
-  TEST_TICKET_NOTICE,
+  testTicketNotice,
 } from "./initiator.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { createNkResponderWith } from "./noise.ts";
@@ -129,7 +130,7 @@ describe("a hook that throws", () => {
   // A drained channel holding no stream closes itself, as this side's own close, never the responder's violation.
   it.each([
     ["onDrain", "drain", { closed: true, resets: ["local"] }],
-    ["onTicket", TEST_TICKET_NOTICE, { closed: false, resets: [] }],
+    ["onTicket", "ticket", { closed: false, resets: [] }],
   ] as const)(
     "in %s is never read as the responder's violation, and surfaces as the caller's",
     async (hook, text, after) => {
@@ -142,12 +143,16 @@ describe("a hook that throws", () => {
       });
       serveResponder(b.transport, {
         ...pinned,
-        features: 0,
+        features: MESH_FEATURE_RESUME,
         afterHandshake: (served) =>
-          served.channel.open("control", encoder.encode(text), {
-            ...silentStream,
-            reset: () => refused(),
-          }),
+          served.channel.open(
+            "control",
+            encoder.encode(text === "ticket" ? testTicketNotice(pinned) : text),
+            {
+              ...silentStream,
+              reset: () => refused(),
+            },
+          ),
       });
       const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
         [hook]: () => {
@@ -480,14 +485,14 @@ describe("what the responder sends", () => {
     };
     serveResponder(b.transport, {
       ...pinned,
-      features: 0,
+      features: MESH_FEATURE_RESUME,
       afterHandshake: (served) => {
         served.channel.open(
           "control",
-          encoder.encode(TEST_TICKET_NOTICE.replace(" ", "")),
+          encoder.encode(testTicketNotice(pinned).replace(" ", "")),
           counting,
         );
-        served.channel.open("control", encoder.encode(TEST_TICKET_NOTICE), counting);
+        served.channel.open("control", encoder.encode(testTicketNotice(pinned)), counting);
       },
     });
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
@@ -514,10 +519,10 @@ describe("what the responder sends", () => {
     };
     serveResponder(b.transport, {
       ...pinned,
-      features: 0,
+      features: MESH_FEATURE_RESUME,
       afterHandshake: (served) => {
         served.channel.open("http", encoder.encode("drain"), counting);
-        served.channel.open("http", encoder.encode(TEST_TICKET_NOTICE), counting);
+        served.channel.open("http", encoder.encode(testTicketNotice(pinned)), counting);
       },
     });
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;

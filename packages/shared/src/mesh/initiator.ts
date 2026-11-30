@@ -8,6 +8,8 @@ import {
   createMeshRecordReader,
   decodeMeshFeatures,
   MESH_FEATURE_KEEPALIVE,
+  MESH_FEATURE_RESUME,
+  MESH_REPLY_BYTES,
   MESH_TICKET_BYTES,
   type MeshChannel,
   meshRecord,
@@ -18,6 +20,7 @@ import { MeshProtocolError } from "./errors.ts";
 import { verifyMeshStaticKeyCertificate } from "./identity.ts";
 import { MESH_KEEPALIVE_INTERVAL_MS } from "./keepalive.ts";
 import { createNkInitiatorWith, type NkInitiator, NOISE_KEY_BYTES } from "./noise.ts";
+import { type MeshResumption, RESUME_NOTICE } from "./resumption.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 const MeshInitiatorFailure = Schema.Literals([
@@ -64,13 +67,13 @@ export interface MeshInitiatorOptions {
   /** The responder takes no new streams on this channel. Runs before the initiator retires it (which happens even if this throws), so the caller can drop the channel before waiting requests, woken by the retirement, ask `waitForMeshStream`'s `fresh` for another. The retired channel closes itself once its last stream ends. */
   readonly onDrain: () => void;
   /**
-   * The ticket to present, read only once the certificate has verified as the pinned identity's, so it goes to no other machine. It rides encrypted in the first handshake message, and a ticket is single use, so the store gives it up as it is taken. Undefined to present none.
+   * A resumption started with `startMeshResumption`, whose field the upgrade carried: the responder answers it with its reply in place of a certificate, told apart by size. When a certificate comes instead, the responder did not take it, and the handshake goes on as an ordinary one.
    */
-  readonly takeTicket?: () => Uint8Array | undefined;
+  readonly resumption?: { readonly nk: NkInitiator; readonly staticPublicKey: Uint8Array };
   /**
-   * A ticket the responder issued on this channel, for the caller to hand back through `takeTicket` when it opens the next channel to the same identity. Whoever opens that transport also marks it as resuming (`t3-mesh-resume`), so a full anonymous pool lets it wait for its first message.
+   * A resumption the responder offered on this channel: its ticket, with the certificate it sent alongside, verified as the pinned identity's for this channel's own static key. Kept only when the responder offered `MESH_FEATURE_RESUME`, so an earlier build's notice is never used. The caller hands it to `startMeshResumption` for the next channel, on the route that earned it.
    */
-  readonly onTicket: (ticket: Uint8Array) => void;
+  readonly onTicket: (resumption: MeshResumption) => void;
   /** The route missed too many keepalives in a row; the channel closes right after. */
   readonly onMissed: () => void;
   /** Runs once when an established channel closes, with the violation that closed it, or nothing. */
@@ -87,6 +90,12 @@ const isPeerViolation = (error: unknown) => isMeshProtocolError(error) && error.
 const describeError = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
 const TICKET_NOTICE = "ticket ";
+const encoder = new TextEncoder();
+// The responder refuses the announcement once read; nothing comes back on it.
+const refusedNotice = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
+
+const equalBytes = (a: Uint8Array, b: Uint8Array) =>
+  a.length === b.length && a.every((byte, index) => byte === b[index]);
 const decoder = new TextDecoder();
 
 function drawEphemeralKey(crypto: MeshCrypto): Uint8Array | MeshInitiatorError {
@@ -133,6 +142,36 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
     const finished = () => phase.step === "done";
     let settled = false;
     let stopKeepalive: (() => void) | undefined;
+    // The certified static key this channel's handshake used, from the certificate or the resumption.
+    let staticPublicKey: Uint8Array | undefined = options.resumption?.staticPublicKey;
+
+    /**
+     * A ticket notice's ticket and certificate as a resumption, or undefined unless the ticket is a
+     * ticket's size and the certificate verifies as the pinned identity's for this channel's key.
+     */
+    const readTicketNotice = (rest: string): MeshResumption | undefined => {
+      const [ticketField, certificateField, ...extra] = rest.split(" ");
+      if (ticketField === undefined || certificateField === undefined || extra.length > 0) return;
+      const ticket = Base64Url.decode(ticketField);
+      const certificate = Base64Url.decode(certificateField);
+      if (Result.isFailure(ticket) || Result.isFailure(certificate)) return;
+      if (ticket.success.length !== MESH_TICKET_BYTES || staticPublicKey === undefined) return;
+      const verified = verifyMeshStaticKeyCertificate(
+        parseMeshCertificate(certificate.success),
+        {
+          identityPublicKey: options.identityPublicKey,
+          environmentId: options.environmentId,
+          nowSeconds: options.nowSeconds,
+        },
+        options.crypto,
+      );
+      if (!verified.ok || !equalBytes(verified.staticPublicKey, staticPublicKey)) return;
+      return {
+        ticket: ticket.success,
+        staticPublicKey: verified.staticPublicKey,
+        notAfter: verified.notAfter,
+      };
+    };
 
     const refuse = (error: MeshInitiatorError, reason?: "violation") => {
       phase = { step: "done" };
@@ -236,8 +275,8 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         );
       }
       phase = { step: "reply", nk };
-      const ticket = options.takeTicket?.();
-      write(meshRecord(nk.writeFirst(ticket?.length === MESH_TICKET_BYTES ? ticket : undefined)));
+      staticPublicKey = verified.staticPublicKey;
+      write(meshRecord(nk.writeFirst()));
     };
 
     const readReply = (nk: NkInitiator, record: Uint8Array) => {
@@ -268,6 +307,8 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
           "violation",
         );
       }
+      // Only a responder that offered resumption gets the announcement, and only its notices count.
+      const resumable = (features & MESH_FEATURE_RESUME) !== 0;
       const channel: MeshChannel = createMeshChannel({
         transport: established.transport,
         role: "initiator",
@@ -287,13 +328,9 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
                   channel.retire();
                 }
               });
-            } else if (notice.startsWith(TICKET_NOTICE)) {
-              // Only a ticket of the size a first message carries is kept; anything else is noise.
-              const ticket = Base64Url.decode(notice.slice(TICKET_NOTICE.length));
-              if (Result.isSuccess(ticket) && ticket.success.length === MESH_TICKET_BYTES) {
-                const issued = ticket.success;
-                callHook(() => options.onTicket(issued));
-              }
+            } else if (resumable && notice.startsWith(TICKET_NOTICE)) {
+              const resumption = readTicketNotice(notice.slice(TICKET_NOTICE.length));
+              if (resumption !== undefined) callHook(() => options.onTicket(resumption));
             }
           }
           return undefined;
@@ -306,6 +343,9 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         },
       });
       phase = { step: "open", channel };
+      // Told inside the channel, after the handshake: a first message that said so would be refused
+      // by an earlier responder, which takes only an empty one.
+      if (resumable) channel.open("control", encoder.encode(RESUME_NOTICE), refusedNotice);
       // A responder that did not offer keepalives would close the channel on a PING.
       if ((features & MESH_FEATURE_KEEPALIVE) !== 0) {
         stopKeepalive = options.every(MESH_KEEPALIVE_INTERVAL_MS, () => channel.keepaliveTick());
@@ -317,6 +357,10 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
     const onRecord = (record: Uint8Array) => {
       switch (phase.step) {
         case "certificate":
+          // A reply is shorter than any certificate, so a resumed channel's first record says which.
+          if (options.resumption !== undefined && record.length === MESH_REPLY_BYTES) {
+            return readReply(options.resumption.nk, record);
+          }
           return readCertificate(record);
         case "reply":
           return readReply(phase.nk, record);

@@ -16,7 +16,8 @@ import { generateMeshIdentityKeyPair, generateNoiseKeyPair } from "./keys.testki
 import { type MeshCrypto, nobleMeshCrypto } from "./crypto.ts";
 import { signMeshStaticKeyCertificate } from "./identity.ts";
 import { isMeshInitiatorError, type MeshInitiatorOptions, openMeshInitiator } from "./initiator.ts";
-import { encodeMeshFrame, type MeshFrame } from "./mux.ts";
+import type { MeshResumption } from "./resumption.ts";
+import { encodeMeshFrame, type MeshFrame, type MeshStreamKind } from "./mux.ts";
 import { createNkInitiatorWith, type NoiseKeyPair, type NoiseTransport } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
@@ -177,12 +178,17 @@ export function serveResponder(
     readonly certificate: Uint8Array<ArrayBuffer>;
     readonly staticKey: NoiseKeyPair;
     readonly features: number;
-    readonly accept?: (streamId: number) => MeshChannelStreamHandlers | undefined;
+    readonly accept?: (
+      streamId: number,
+      kind: MeshStreamKind,
+    ) => MeshChannelStreamHandlers | undefined;
     readonly afterHandshake?: (responder: ServedResponder) => void;
     /** Answers the first message with bytes of a reply's shape that nothing derived. */
     readonly forgeReply?: boolean;
     /** The responder's primitives and randomness; fresh randomness from the test runner when not given. */
     readonly crypto?: MeshCrypto;
+    /** An early first message the upgrade carried: answered at once, the reply in place of the certificate. */
+    readonly early?: Uint8Array;
   },
 ) {
   const records = createMeshRecordReader();
@@ -193,7 +199,52 @@ export function serveResponder(
   const ready = new Promise<ServedResponder>((resolve) => {
     resolveServed = resolve;
   });
-  void transport.write(options.certificate);
+  const answer = (record: Uint8Array, early: boolean) => {
+    let accepted: ReturnType<typeof acceptMeshInitiator>;
+    try {
+      accepted = acceptMeshInitiator({
+        staticKey: options.staticKey,
+        crypto: options.crypto ?? testMeshCrypto,
+        first: record,
+        features: options.features,
+        allowTicket: early,
+      });
+    } catch {
+      transport.reset("violation");
+      return false;
+    }
+    // The responder's reply is typed for a socket; a copy gives the transport its own buffer.
+    void transport.write(new Uint8Array(accepted.reply));
+    const channel: MeshChannel = createMeshChannel({
+      transport: accepted.transport,
+      role: "responder",
+      features: accepted.features,
+      write: (bytes) => void transport.write(bytes),
+      accept: (streamId, kind, head) => {
+        // Read and refused, as the route does with an initiator's announcement.
+        if (kind === "control") {
+          notices.push(new TextDecoder().decode(head));
+          return undefined;
+        }
+        return options.accept === undefined ? silent : options.accept(streamId, kind);
+      },
+      onClose: (violation) => closes.push(violation),
+    });
+    served = {
+      channel,
+      noise: accepted.transport,
+      ticket: accepted.ticket,
+      notices,
+      raw: (frame) =>
+        void transport.write(meshRecord(accepted.transport.encrypt(encodeMeshFrame(frame)))),
+    };
+    options.afterHandshake?.(served);
+    resolveServed(served);
+    return true;
+  };
+  const notices: Array<string> = [];
+  if (options.early === undefined) void transport.write(options.certificate);
+  else answer(options.early, true);
   const pump = async () => {
     while (true) {
       let chunk: Uint8Array | undefined;
@@ -213,36 +264,7 @@ export function serveResponder(
           void transport.write(meshRecord(new Uint8Array(32 + 16 + 4).fill(7)));
           continue;
         }
-        let accepted: ReturnType<typeof acceptMeshInitiator>;
-        try {
-          accepted = acceptMeshInitiator({
-            staticKey: options.staticKey,
-            crypto: options.crypto ?? testMeshCrypto,
-            first: record,
-            features: options.features,
-          });
-        } catch {
-          return transport.reset("violation");
-        }
-        // The responder's reply is typed for a socket; a copy gives the transport its own buffer.
-        void transport.write(new Uint8Array(accepted.reply));
-        const channel: MeshChannel = createMeshChannel({
-          transport: accepted.transport,
-          role: "responder",
-          features: accepted.features,
-          write: (bytes) => void transport.write(bytes),
-          accept: (streamId) => (options.accept === undefined ? silent : options.accept(streamId)),
-          onClose: (violation) => closes.push(violation),
-        });
-        served = {
-          channel,
-          noise: accepted.transport,
-          ticket: accepted.ticket,
-          raw: (frame) =>
-            void transport.write(meshRecord(accepted.transport.encrypt(encodeMeshFrame(frame)))),
-        };
-        options.afterHandshake?.(served);
-        resolveServed(served);
+        if (!answer(record, false)) return;
       }
     }
   };
@@ -255,6 +277,8 @@ export interface ServedResponder {
   readonly noise: NoiseTransport;
   /** The ticket the initiator presented in its first message, if any. */
   readonly ticket: Uint8Array | undefined;
+  /** What the initiator said on control streams, its `resume` announcement among them. */
+  readonly notices: ReadonlyArray<string>;
   /** Sends `frame` as the next transport record, whatever the channel would allow. */
   readonly raw: (frame: MeshFrame) => void;
 }
@@ -281,6 +305,7 @@ export function initiatorHooks() {
   const heard = {
     drains: 0,
     tickets: [] as Array<Uint8Array>,
+    resumptions: [] as Array<MeshResumption>,
     missed: 0,
     closes: [] as Array<unknown>,
     timers: [] as Array<{ readonly ms: number; readonly tick: () => void; stopped: boolean }>,
@@ -304,8 +329,9 @@ export function initiatorHooks() {
     onDrain: () => {
       heard.drains += 1;
     },
-    onTicket: (issued: Uint8Array) => {
-      heard.tickets.push(issued);
+    onTicket: (issued: MeshResumption) => {
+      heard.tickets.push(issued.ticket);
+      heard.resumptions.push(issued);
       ticketHeard();
     },
     onMissed: () => {
@@ -357,15 +383,18 @@ export const failureOf = async (promise: Promise<unknown>) => {
 /** Sends a ticket notice from the responder. */
 /** A ticket of the size a first message carries, as the responder's notice spells it. */
 export const TEST_TICKET = new Uint8Array(MESH_TICKET_BYTES).fill(7);
-export const TEST_TICKET_NOTICE = `ticket ${Base64Url.encode(TEST_TICKET)}`;
+/** The responder's notice for `TEST_TICKET`, with `pinned`'s certificate as it sends it. */
+export const testTicketNotice = (pinned: { readonly certificate: Uint8Array }) =>
+  `ticket ${Base64Url.encode(TEST_TICKET)} ${Base64Url.encode(pinned.certificate.subarray(2))}`;
 
-export const ticketNotice = (served: ServedResponder) =>
-  served.channel.open("control", encoder.encode(TEST_TICKET_NOTICE), {
-    data: () => {},
-    end: () => {},
-    reset: () => {},
-    credit: () => {},
-  });
+export const ticketNotice =
+  (pinned: { readonly certificate: Uint8Array }) => (served: ServedResponder) =>
+    served.channel.open("control", encoder.encode(testTicketNotice(pinned)), {
+      data: () => {},
+      end: () => {},
+      reset: () => {},
+      credit: () => {},
+    });
 
 /**
  * Both ends of an NK handshake done at once, in memory, with the responder offering `offered`: the transports and the features each side agreed. For tests that drive two channels by hand; the only initiator production code has is `openMeshInitiator`.

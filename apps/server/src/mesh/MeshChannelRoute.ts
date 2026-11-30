@@ -4,7 +4,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
-import { MESH_CHANNEL_PROTOCOL, MESH_CHANNEL_RESUME, MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
+import { MESH_CHANNEL_PROTOCOL, MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
+import { meshEarlyFirstMessage, RESUME_NOTICE } from "@t3tools/shared/mesh/resumption";
 import {
   acceptMeshInitiator,
   createMeshChannel,
@@ -12,7 +13,7 @@ import {
   MESH_SUPPORTED_FEATURES,
   MESH_TICKET_BYTES,
   type MeshChannel,
-  meshFirstMessageCarriesTicket,
+  MESH_RECORD_HEADER_BYTES,
 } from "@t3tools/shared/mesh/channel";
 import { MESH_MAX_STREAMS, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
 import { meshListenerStreamKinds } from "@t3tools/shared/mesh/streamKinds";
@@ -80,12 +81,6 @@ export const MeshChannelLimits = Context.Reference("t3/mesh/MeshChannelRoute/Lim
     },
     // No lifetime: its initiator holds a credential, and closing it would cut long-lived streams.
     authenticated: { maxOpen: 32, maxPerSource: 8, idleLimit: Duration.minutes(5) },
-    /**
-     * Upgrades marked as resuming, waiting for the first handshake message that carries their
-     * ticket. A full stage drops its oldest waiter rather than refuse, so stalled upgrades cannot
-     * keep out one that is about to present a ticket.
-     */
-    resuming: { maxOpen: 16, maxPerSource: 4 },
     /** An initiator that has not sent its handshake message by then is dropped. */
     handshakeDeadline: Duration.seconds(10),
     /** What the handshake offers initiators; an earlier build offered none. */
@@ -97,9 +92,6 @@ export const MeshChannelLimits = Context.Reference("t3/mesh/MeshChannelRoute/Lim
   }),
 });
 type Limits = typeof MeshChannelLimits.Service;
-
-/** A resuming upgrade's first message found no slot for it: closed unanswered. */
-class MeshChannelFull extends Schema.TaggedError<MeshChannelFull>()("MeshChannelFull", {}) {}
 
 /** The initiator's first message was not one this responder can answer. */
 class MeshHandshakeRefused extends Schema.TaggedError<MeshHandshakeRefused>()(
@@ -151,7 +143,7 @@ export const makeChannelAdmissions = (limits: Pick<PoolLimits, "maxOpen" | "maxP
 export const MAX_RATED_SOURCES = 4096;
 
 /**
- * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through. While a sender keeps the table full of sources still refilling, a new or forgotten legitimate source shares that one bucket with the sender: the bound on key agreements is kept at the cost of such sources' first channels.
+ * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through. While a sender keeps the table full of sources still refilling, a new or forgotten legitimate source shares that one bucket with the sender: the bound on key agreements is kept at the cost of such sources' first channels. The route keeps two: anonymous admissions, and early first messages (`ticketRate`), so a source's key agreements per refill are bounded by both together.
  */
 export const makeAdmissionRate = (
   limits: { readonly admissionBurst: number; readonly admissionRefill: Duration.Duration },
@@ -223,8 +215,8 @@ const monotonicMillis = (clock: Clock.Clock) =>
 
 /**
  * Single-use tickets for a credentialed channel's next one, past a full anonymous pool. One rides
- * in the first handshake message and is spent in the step that checks it, so no stalled attempt
- * holds one. In memory only; `now` is monotonic milliseconds, so a wall-clock step moves no expiry.
+ * in an early first message at the upgrade and is spent in the step that checks it, so no stalled
+ * attempt holds one. In memory only; `now` is monotonic milliseconds, so a step moves no expiry.
  */
 export const makeTickets = (lifetime: Duration.Duration, now: () => number) => {
   const issued = new Map<string, number>();
@@ -248,41 +240,6 @@ export const makeTickets = (lifetime: Duration.Duration, now: () => number) => {
     /** Spends `ticket`: it admits no further channel. */
     spend(ticket: Uint8Array) {
       issued.delete(Base64Url.encode(ticket));
-    },
-  };
-};
-
-/**
- * Upgrades waiting for their first handshake message, bounded in total and per source. A new one
- * always gets in: when the bound is met, the waiter that has waited longest goes, from the new
- * one's own source if that source is at its cap, otherwise from any, as `evict` closes it.
- */
-export const makeWaiting = (limits: {
-  readonly maxOpen: number;
-  readonly maxPerSource: number;
-}) => {
-  // In order of arrival, so the first is the one that has waited longest.
-  const waiters = new Set<{ readonly source: string; readonly evict: () => void }>();
-  return {
-    /** Admits a waiter from `address`; the returned function ends its wait. */
-    enter(address: string, evict: () => void) {
-      const source = sourceOf(address);
-      const own = [...waiters].filter((waiter) => waiter.source === source);
-      const oldest =
-        own.length >= limits.maxPerSource
-          ? own[0]
-          : waiters.size >= limits.maxOpen
-            ? waiters.values().next().value
-            : undefined;
-      if (oldest !== undefined) {
-        waiters.delete(oldest);
-        oldest.evict();
-      }
-      const waiter = { source, evict };
-      waiters.add(waiter);
-      return () => {
-        waiters.delete(waiter);
-      };
     },
   };
 };
@@ -318,11 +275,13 @@ export const evictionFor = <P extends Provisional>(
 
 interface RouteState {
   readonly provisional: Set<Provisional>;
-  readonly waiting: ReturnType<typeof makeWaiting>;
   readonly anonymous: ReturnType<typeof makeChannelAdmissions>;
   readonly authenticated: ReturnType<typeof makeChannelAdmissions>;
   readonly rate: ReturnType<typeof makeAdmissionRate>;
-  /** Key agreements spent reading tickets that turned out false, so only a false-ticket sender runs dry. */
+  /**
+   * Key agreements spent reading early first messages, given back for good tickets, so only a
+   * false-ticket sender runs dry; a second table, so the total for untracked sources is one more.
+   */
   readonly ticketRate: ReturnType<typeof makeAdmissionRate>;
   readonly origins: typeof MeshChannelOrigins.Service;
   readonly tickets: ReturnType<typeof makeTickets>;
@@ -334,6 +293,7 @@ interface RouteState {
 }
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 const silent = { data: () => {}, end: () => {}, reset: () => {}, credit: () => {} };
 
 const serveChannel = Effect.fn("MeshChannel.serve")(function* (
@@ -344,14 +304,15 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     readonly connection: NodeHttp.IncomingMessage["socket"];
     readonly clientAddress: string;
     readonly server: NodeHttp.Server;
-    /** The admitted pool slot, if any yet; promotion swaps it for an authenticated one. */
+    /** The admitted pool slot; promotion swaps it for an authenticated one. */
     release: () => void;
     authenticated: boolean;
     /**
-     * Marked as resuming: it holds no slot until its first handshake message, which may carry a
-     * ticket, and waits for that message in `state.waiting` instead.
+     * The handshake already answered at the upgrade, when an early first message brought a good
+     * ticket that bought `release`, an authenticated slot: the reply goes out in place of the
+     * certificate. Undefined for any other upgrade, which runs the handshake after it.
      */
-    readonly resuming: boolean;
+    readonly resumed: ReturnType<typeof acceptMeshInitiator> | undefined;
   },
 ) {
   const { key, limits } = state;
@@ -406,74 +367,31 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     candidate.evict();
     return state.authenticated.acquire(input.clientAddress);
   };
-  // A resuming upgrade waits for its first message in a stage of its own, which drops its oldest
-  // waiter when full, so upgrades that never send one cannot keep out one about to show a ticket.
-  let leaveWaiting = input.resuming ? state.waiting.enter(input.clientAddress, closeNow) : () => {};
-  yield* Effect.addFinalizer(() => Effect.sync(() => leaveWaiting()));
-  /** An anonymous slot for a resuming upgrade, spending an admission from the source's rate. */
-  const takeAnonymous = () => {
-    const release = state.anonymous.acquire(input.clientAddress);
-    if (release === undefined) return false;
-    if (!state.rate.take(input.clientAddress)) {
-      release();
-      return false;
-    }
-    input.release = release;
-    return true;
-  };
-  /**
-   * The channel's slot, decided from its first handshake message before any reply: a ticket in it
-   * that is valid buys an authenticated slot and is spent in the same step; anything else needs an
-   * anonymous one. Undefined when there is no slot, and the connection closes unanswered.
-   */
-  const admit = (first: Uint8Array) => {
-    const ticketed = meshFirstMessageCarriesTicket(first);
-    if (input.resuming) {
-      leaveWaiting();
-      leaveWaiting = () => {};
-      // A ticket is read only after a key agreement, so presenting one spends a token from the
-      // source's ticket rate, given back when the ticket is good: only false tickets drain it.
-      if (ticketed ? !state.ticketRate.take(input.clientAddress) : !takeAnonymous()) {
-        return undefined;
-      }
-    }
-    const accepted = acceptMeshInitiator({
-      staticKey: key.staticKey,
-      first,
-      features: state.limits.features,
-      crypto: nodeMeshCrypto,
-    });
-    const ticket = accepted.ticket;
-    if (ticket !== undefined && state.tickets.valid(ticket)) {
-      // A free slot only: a ticket alone never takes another ticket-only channel's, which only a
-      // credential may.
-      const release = state.authenticated.acquire(input.clientAddress);
-      if (release !== undefined) {
-        state.tickets.spend(ticket);
-        if (input.resuming) state.ticketRate.refund(input.clientAddress);
-        else input.release();
-        holdOnTicket(release);
-      }
-    }
-    // A ticket that bought nothing leaves an ordinary first contact, rated as one.
-    if (input.resuming && ticketed && !input.authenticated && !takeAnonymous()) {
-      return undefined;
-    }
-    return accepted;
-  };
+  // A resumed channel's slot was bought by its ticket alone, so it is evictable from the upgrade on.
+  if (input.resumed !== undefined) holdOnTicket(input.release);
   const writer = yield* input.open;
   // Reported as the WebSocket's close code; finalizers run last first, so this one sees the end.
   let ending: MeshChannelEnd = "closed";
   yield* Effect.addFinalizer(() => Effect.sync(() => writer.end(ending)));
   const nextRecord = writer.nextRecord;
   const handshake = yield* Effect.gen(function* () {
+    // A resumed channel's reply goes in place of the certificate: the initiator knows it by size.
+    if (input.resumed !== undefined) {
+      yield* writer.write(input.resumed.reply);
+      return input.resumed;
+    }
     yield* writer.write(yield* key.certificateRecord);
     const first = yield* nextRecord;
     const accepted = yield* Effect.try({
-      try: () => admit(first),
+      try: () =>
+        acceptMeshInitiator({
+          staticKey: key.staticKey,
+          first,
+          features: state.limits.features,
+          crypto: nodeMeshCrypto,
+        }),
       catch: (cause) => new MeshHandshakeRefused({ cause }),
     }).pipe(Effect.tapError(() => Effect.sync(() => (ending = "violation"))));
-    if (accepted === undefined) return yield* new MeshChannelFull();
     yield* writer.write(accepted.reply);
     return accepted;
   }).pipe(
@@ -504,14 +422,33 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
     localPort: connection.localPort,
   };
   const listenerKinds = meshListenerStreamKinds(handshake.features);
+  // Sent with the certificate as it is now, so an initiator's next early message uses a current
+  // expiry, however long it has resumed without a certificate on the wire.
+  const certificate = Base64Url.encode(
+    (yield* key.certificateRecord).subarray(MESH_RECORD_HEADER_BYTES),
+  );
   const sendTicket = () => {
-    channel.open("control", encoder.encode(`ticket ${state.tickets.issue()}`), silent);
+    channel.open(
+      "control",
+      encoder.encode(`ticket ${state.tickets.issue()} ${certificate}`),
+      silent,
+    );
+  };
+  // Only an initiator that said it can resume, inside the channel, is ever sent a ticket: an
+  // earlier build would put any ticket it holds in the clear on its next upgrade.
+  let resumable = input.resumed !== undefined;
+  let ticketIssued = false;
+  const offerTicket = () => {
+    if (ticketIssued || !resumable || !credentialSeen || !input.authenticated || channel.closed) {
+      return;
+    }
+    ticketIssued = true;
+    sendTicket();
   };
   /**
    * A credential seen inside: the channel is a trusted machine's. It moves to the authenticated
    * pool when it has room, and only now is handed a ticket for its next channel.
    */
-  let ticketIssued = false;
   const promote = () => {
     if (channel.closed) return;
     credentialSeen = true;
@@ -524,9 +461,7 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
       input.release = release;
       input.authenticated = true;
     }
-    if (ticketIssued) return;
-    ticketIssued = true;
-    sendTicket();
+    offerTicket();
   };
   const channel: MeshChannel = createMeshChannel({
     transport: handshake.transport,
@@ -543,7 +478,13 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
       }
       Queue.offerUnsafe(outbox, record);
     },
-    accept: (streamId, kind) => {
+    accept: (streamId, kind, head) => {
+      // An initiator that can resume says so once; the notice is read and refused like any other.
+      if (kind === "control" && decoder.decode(head) === RESUME_NOTICE) {
+        resumable = true;
+        offerTicket();
+        return undefined;
+      }
       if (!listenerKinds.has(kind)) return undefined;
       const stream = new MeshStreamSocket(channel, addresses);
       stream.onAuthenticated = promote;
@@ -587,8 +528,12 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   }).pipe(Effect.raceFirst(Queue.take(closing)));
 });
 
-/** What an earlier build sent its ticket in, before tickets moved inside the channel. */
-const CLEAR_TICKET_HEADER = "t3-mesh-ticket";
+/**
+ * Where an upgrade carries an early first message, ticket inside (`startMeshResumption`): this
+ * header, or a `t3-mesh-ticket.<field>` subprotocol from a page. An earlier build sent its ticket
+ * itself here, in the clear; that value is no early message, and is ignored.
+ */
+const TICKET_FIELD = "t3-mesh-ticket";
 
 /**
  * Where a handshake arrived, as the Origin rule reads it: the host the browser says it dialled, and the raw socket's two ends, never the forwarded client address.
@@ -620,7 +565,35 @@ const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
   return !admitsMeshOrigin(origin, arrival, yield* state.origins.known);
 });
 
-/** An anonymous slot for an upgrade not marked as resuming, spending an admission from the source's rate; none when the pool or the rate is spent. */
+/**
+ * The handshake answered at the upgrade, with the free authenticated slot a good ticket in `early` bought, spending it in that step. Reading a ticket costs a key agreement, so it spends a ticket-rate token, given back for any good ticket. Undefined otherwise: a first contact.
+ */
+const resume = (state: RouteState, clientAddress: string, early: Uint8Array | undefined) => {
+  if (early === undefined || !state.ticketRate.take(clientAddress)) return undefined;
+  let accepted: ReturnType<typeof acceptMeshInitiator>;
+  try {
+    accepted = acceptMeshInitiator({
+      staticKey: state.key.staticKey,
+      first: early,
+      features: state.limits.features,
+      crypto: nodeMeshCrypto,
+      allowTicket: true,
+    });
+  } catch {
+    return undefined;
+  }
+  const ticket = accepted.ticket;
+  if (ticket === undefined || !state.tickets.valid(ticket)) return undefined;
+  state.ticketRate.refund(clientAddress);
+  // A free slot only: a ticket alone never takes another ticket-only channel's, which only a
+  // credential may.
+  const release = state.authenticated.acquire(clientAddress);
+  if (release === undefined) return undefined;
+  state.tickets.spend(ticket);
+  return { release, accepted };
+};
+
+/** An anonymous slot for an upgrade not resumed on a ticket, spending an admission from the source's rate; none when the pool or the rate is spent. */
 const acquireSlot = (state: RouteState, clientAddress: string) => {
   const release = state.anonymous.acquire(clientAddress);
   if (release === undefined) return undefined;
@@ -667,14 +640,12 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   if (yield* refusesPage(state, request, connection)) {
     return HttpServerResponse.text("Forbidden", { status: 403 });
   }
-  // A ticket travels only inside the channel now, so an initiator still offering one in the clear is
-  // refused outright rather than admitted with its ticket ignored.
-  if (request.headers[CLEAR_TICKET_HEADER] !== undefined) {
-    return HttpServerResponse.text("Bad Request", { status: 400 });
-  }
-  // A resuming upgrade takes its slot at its first message; any other takes an anonymous one now.
-  const resuming = offer?.resuming ?? request.headers[MESH_CHANNEL_RESUME] !== undefined;
-  const release = resuming ? () => {} : acquireSlot(state, clientAddress);
+  // A page can set only a subprotocol; anything else may send the header. A value that is not an
+  // early first message, an earlier build's clear ticket included, is ignored, never refused, so
+  // that build's upgrade is admitted as any first contact is.
+  const field = offer?.ticket ?? request.headers[TICKET_FIELD];
+  const resumed = resume(state, clientAddress, meshEarlyFirstMessage(field));
+  const release = resumed?.release ?? acquireSlot(state, clientAddress);
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,
@@ -701,7 +672,7 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
     server,
     release,
     authenticated: false,
-    resuming,
+    resumed: resumed?.accepted,
   };
   yield* serveChannel(state, admitted).pipe(
     Effect.scoped,
@@ -734,7 +705,6 @@ export const layer = Layer.unwrap(
     );
     const state: RouteState = {
       provisional: new Set(),
-      waiting: makeWaiting(limits.resuming),
       anonymous: makeChannelAdmissions(limits.anonymous),
       authenticated: makeChannelAdmissions(limits.authenticated),
       // Monotonic, so a wall-clock step (an NTP correction, a resumed machine) never reaches the rate.

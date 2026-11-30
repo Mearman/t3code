@@ -6,7 +6,6 @@ import type * as NodeStream from "node:stream";
 import {
   type EnvironmentId,
   MESH_CHANNEL_PROTOCOL,
-  MESH_CHANNEL_RESUME,
   MESH_CHANNEL_ROUTE,
   PeerLinkError,
   printableText,
@@ -24,6 +23,7 @@ import {
   meshIdentityFingerprintMatches,
 } from "@t3tools/shared/mesh/identity";
 import { meshHostFingerprint } from "@t3tools/shared/mesh/origin";
+import { type MeshResumption, startMeshResumption } from "@t3tools/shared/mesh/resumption";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -80,6 +80,8 @@ export class MeshChannelError extends Schema.TaggedError<MeshChannelError>()("Me
 
 const channelError = (failure: MeshChannelFailure) => new MeshChannelError({ failure });
 const isMeshChannelError = Schema.is(MeshChannelError);
+/** A responder full before it read anything: an early first message it got is still unspent. */
+const isBusy = (error: unknown) => isMeshChannelError(error) && error.failure === "busy";
 
 // The most specific failure across a route's addresses is the one reported.
 const FAILURE_ORDER: ReadonlyArray<MeshChannelFailure> = [
@@ -106,8 +108,8 @@ interface DialHooks {
    * The ticket to present, taken only once the certificate has verified, inside the channel; the
    * upgrade is marked as resuming when there is one to take.
    */
-  readonly takeTicket: (() => Uint8Array | undefined) | undefined;
-  readonly onTicket: (ticket: Uint8Array) => void;
+  readonly resumption: ReturnType<typeof startMeshResumption>;
+  readonly onTicket: (resumption: MeshResumption) => void;
   /** The channel missed too many keepalives in a row; it is closed after this. */
   readonly onMissed: (url: string) => void;
   /** Runs `tick` every `ms` until the returned cancel runs. */
@@ -156,7 +158,8 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       headers: {
         connection: "Upgrade",
         upgrade: MESH_CHANNEL_PROTOCOL,
-        ...(hooks.takeTicket === undefined ? {} : { [MESH_CHANNEL_RESUME]: "1" }),
+        // The early first message, ticket inside: nothing readable rides here.
+        ...(hooks.resumption === undefined ? {} : { "t3-mesh-ticket": hooks.resumption.field }),
       },
       agent: false,
     });
@@ -194,7 +197,7 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
         crypto: nodeMeshCrypto,
         every: hooks.every,
         onDrain: hooks.onDrain,
-        ...(hooks.takeTicket === undefined ? {} : { takeTicket: hooks.takeTicket }),
+        ...(hooks.resumption === undefined ? {} : { resumption: hooks.resumption }),
         onTicket: hooks.onTicket,
         onMissed: () => hooks.onMissed(url),
         onClose: (channel) => hooks.onClosed(channel),
@@ -307,30 +310,35 @@ const makeMeshChannels = (options: {
     return { environmentId: first.entry.environmentId, identityPublicKey: first.key, urls };
   };
 
-  // The latest resumption ticket each identity's responder handed out, used once: it goes only
-  // inside a channel whose certificate that identity signed, so no other machine sees it.
-  const tickets = new Map<string, Uint8Array>();
+  // The latest resumption each identity's responder handed out, with the route that earned it,
+  // used once and only there: an address another host took gets nothing it can redeem.
+  const tickets = new Map<string, { readonly resumption: MeshResumption; readonly url: string }>();
 
   const establish = async (
     route: MeshRoute,
     key: string,
-    hooks: Omit<DialHooks, "takeTicket" | "onTicket" | "onMissed" | "every" | "after">,
+    hooks: Omit<DialHooks, "resumption" | "onTicket" | "onMissed" | "every" | "after">,
   ) => {
     const failures: Array<MeshChannelFailure> = [];
     for (const url of route.urls) {
       try {
-        // Taken only by a first message, after the certificate verified: a dead address, a refusal
-        // or a certificate that is not the identity's spends nothing.
-        const live = await dial(url, route, options.nowSeconds(), {
+        // Single use: taken as the upgrade carries it, and given back only when the responder was
+        // full before reading it; past its certificate's expiry it is dropped.
+        const kept = tickets.get(key);
+        const resumption =
+          kept?.url === url
+            ? startMeshResumption({
+                resumption: kept.resumption,
+                nowSeconds: options.nowSeconds(),
+                crypto: nodeMeshCrypto,
+              })
+            : undefined;
+        if (resumption !== undefined || (kept !== undefined && kept.url === url))
+          tickets.delete(key);
+        const dialled = dial(url, route, options.nowSeconds(), {
           ...hooks,
-          takeTicket: tickets.has(key)
-            ? () => {
-                const ticket = tickets.get(key);
-                tickets.delete(key);
-                return ticket;
-              }
-            : undefined,
-          onTicket: (issued) => tickets.set(key, issued),
+          resumption,
+          onTicket: (issued) => tickets.set(key, { resumption: issued, url }),
           every: options.every,
           after: options.after,
           onMissed: (failedUrl) =>
@@ -338,6 +346,17 @@ const makeMeshChannels = (options: {
               fingerprint: meshIdentityFingerprint(route.identityPublicKey),
               url: failedUrl,
             }),
+        });
+        const live = await dialled.catch((error: unknown) => {
+          if (
+            kept !== undefined &&
+            resumption !== undefined &&
+            isBusy(error) &&
+            !tickets.has(key)
+          ) {
+            tickets.set(key, kept);
+          }
+          throw error;
         });
         return live;
       } catch (error) {
