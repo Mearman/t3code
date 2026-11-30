@@ -554,6 +554,32 @@ describe("mesh route choice", () => {
     expect(keys(routes.dialPlan(MESH_ROUTE_PROBE_INTERVAL_MS))).toEqual(["other"]);
   });
 
+  it("dials one last resort per measuring interval per machine, however many routes are down", () => {
+    const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    const routes = router();
+    routes.update(names.map(route), 0);
+    // Failed until down, without being asked first: a pricing handshake spends the budget unasked.
+    for (const key of names) {
+      for (let failure = 0; failure < MESH_ROUTE_DOWN_AFTER_FAILURES; failure++) {
+        routes.failed(key, 0);
+      }
+    }
+    // Requests a second apart through one interval, well inside every route's down wait.
+    let dials = 0;
+    for (let nowMs = 1_000; nowMs < 1_000 + MESH_ROUTE_PROBE_INTERVAL_MS; nowMs += 1_000) {
+      for (const planned of routes.dialPlan(nowMs)) {
+        if (!routes.dialing(planned.key, nowMs)) break;
+        dials += 1;
+        routes.failed(planned.key, nowMs);
+      }
+    }
+    expect(dials).toBe(1);
+    // The next interval tries the route tried least recently, not the same one again.
+    const next = routes.dialPlan(1_000 + MESH_ROUTE_PROBE_INTERVAL_MS);
+    expect(keys(next)).toHaveLength(1);
+    expect(keys(next)).not.toEqual(["a"]);
+  });
+
   it("lets a request try a route at once after its channel was found dead, not after a dial", () => {
     const routes = router();
     routes.update([route("only")], 0);
