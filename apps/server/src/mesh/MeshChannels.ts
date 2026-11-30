@@ -80,7 +80,7 @@ export class MeshChannelError extends Schema.TaggedError<MeshChannelError>()("Me
 
 const channelError = (failure: MeshChannelFailure) => new MeshChannelError({ failure });
 const isMeshChannelError = Schema.is(MeshChannelError);
-/** A 503: the responder keeps a good ticket it answered so, and the initiator keeps it too. */
+/** A 503, after which the initiator keeps its ticket, as the responder never spends one it answers so. Anything else after the upgrade went out drops it here, though the responder leaves a ticket it did not read and spend good until it expires (`resume` in `MeshChannelRoute.ts`). */
 const isBusy = (error: unknown) => isMeshChannelError(error) && error.failure === "busy";
 
 // The most specific failure across a route's addresses is the one reported.
