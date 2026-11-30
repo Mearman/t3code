@@ -23,13 +23,16 @@ const ALLOWANCES: Readonly<Record<string, Allowance>> = {
   "packages/shared/src/mesh/webSocket.ts": { "@noble/hashes/legacy": { sha1: true } },
 };
 
-const allowanceFor = (filename: string): Allowance => {
+// Modules whose dynamic import takes a specifier computed at run time: each loads a file it names by URL, which no literal can.
+const COMPUTED_IMPORTS: ReadonlyArray<string> = ["apps/server/src/workflows/WorkflowRuntime.ts"];
+
+const isModule = (filename: string, module: string) => {
   const path = filename.replaceAll("\\", "/");
-  const entry = Object.entries(ALLOWANCES).find(
-    ([module]) => path === module || path.endsWith(`/${module}`),
-  );
-  return entry?.[1] ?? {};
+  return path === module || path.endsWith(`/${module}`);
 };
+
+const allowanceFor = (filename: string): Allowance =>
+  Object.entries(ALLOWANCES).find(([module]) => isModule(filename, module))?.[1] ?? {};
 
 const isNoble = (specifier: string) => /(?:^|\/)@noble\//u.test(specifier);
 
@@ -44,6 +47,7 @@ export default defineRule({
   create(context) {
     if (!isMeshKeySource(context.filename)) return {};
     const allowance = allowanceFor(context.filename);
+    const computedImports = COMPUTED_IMPORTS.some((module) => isModule(context.filename, module));
     // The sources of the import declarations checked below; any other mention of a noble specifier is a way round them.
     const declared = new Set<number>();
 
@@ -97,7 +101,10 @@ export default defineRule({
           }
           const use = Object.hasOwn(names, name) ? names[name] : undefined;
           if (use === undefined) {
-            report(specifier, `This module's noble allowance does not give ${name} from ${source}.`);
+            report(
+              specifier,
+              `This module's noble allowance does not give ${name} from ${source}.`,
+            );
           } else if (use !== true) {
             checkUses(specifier, use);
           }
@@ -115,10 +122,14 @@ export default defineRule({
         }
       },
       ImportExpression(node) {
+        if (computedImports) return;
         const { source } = node;
         if (source.type === "Literal" && typeof source.value === "string") return;
         if (source.type === "TemplateLiteral" && source.expressions.length === 0) return;
-        report(node, "Name the module of a dynamic import in a literal, so this check can read it.");
+        report(
+          node,
+          "Name the module of a dynamic import in a literal, so this check can read it.",
+        );
       },
     };
   },

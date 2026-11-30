@@ -21,7 +21,10 @@ describe("t3code/no-mesh-testkit-import", () => {
   support.valid("leaves test support alone", 'import "../mesh/keys.testkit.ts";');
 
   shared.invalid("reports a testkit import", 'import "./keys.testkit.ts";');
-  shared.invalid("reports an extensionless specifier", 'import "@t3tools/shared/mesh/keys.testkit";');
+  shared.invalid(
+    "reports an extensionless specifier",
+    'import "@t3tools/shared/mesh/keys.testkit";',
+  );
   shared.invalid("reports a .js specifier", 'import "./keys.testkit.js";');
   shared.invalid("reports a re-export", 'export * from "./keys.testkit.ts";');
   shared.invalid("reports a named re-export", 'export { keys } from "./keys.testkit.ts";');
