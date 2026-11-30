@@ -145,7 +145,7 @@ export const makeChannelAdmissions = (limits: Pick<PoolLimits, "maxOpen" | "maxP
 export const MAX_RATED_SOURCES = 4096;
 
 /**
- * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, `overflow` decides. With `"shared"`, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through; while a sender keeps the table full of sources still refilling, a new or forgotten legitimate source shares that bucket with the sender, so the bound is kept at the cost of such sources' first channels. With `"evict"`, the least recent source is forgotten and the newcomer starts with a full burst, so no source's take ever depends on another's: a source is refused only for its own takes, and forgetting it can only give it a fresh burst. The total is then bounded per source, not overall.
+ * The rate of anonymous admissions per source (an IPv6 /64 counting as one): a burst, then one per refill, so a source that opens and drops channels in a loop runs a bounded number of key agreements per refill. A source is forgotten only once its bucket has refilled, when it is no different from one never seen, so forgetting gives no source a fresh burst. When the table is full and its least recent source has not refilled, `overflow` decides. With `"shared"`, a newcomer is admitted from one bucket that every untracked source shares, so the total stays bounded however many sources a sender cycles through; while a sender keeps the table full of sources still refilling, a new or forgotten legitimate source shares that bucket with the sender, so the bound is kept at the cost of such sources' first channels. With `"evict"`, the least recent source is forgotten and the newcomer starts with a full burst, so no source's take ever depends on another's: a source is refused only for its own takes, and forgetting it can only give it a fresh burst. That bounds a source only while the table still holds it: a sender cycling more sources than the table holds is forgotten before each source returns, so nothing bounds its takes but how fast it sends.
  */
 export const makeAdmissionRate = (
   limits: { readonly admissionBurst: number; readonly admissionRefill: Duration.Duration },
@@ -570,7 +570,7 @@ const refusesPage = Effect.fn("MeshChannel.refusesPage")(function* (
 });
 
 /**
- * Reads an early first message at the upgrade. A good ticket buys a free authenticated slot, and only then is the reply written (`resumed`); a good ticket that finds the pool full is returned as `good` alone, for the caller to spend unless it answers 503. A false or spent ticket costs one X25519 agreement and a ticket-rate token from its own source; a good one gives the token back. Undefined for no early message or a source out of tokens.
+ * Reads an early first message at the upgrade. A good ticket buys a free authenticated slot, and only then is the reply written (`resumed`); a good ticket that finds the pool full, or whose reply could not be written, is returned as `good` alone, for the caller to spend unless it answers 503. A false or spent ticket costs one X25519 agreement, one ChaCha20-Poly1305 open, a 32-byte random draw and a ticket-rate token from its own source; a good one gives the token back. Undefined for no early message, or for a source out of tokens, whose field is then not read at all: a good ticket in it stays good until it expires.
  */
 const resume = (state: RouteState, clientAddress: string, early: Uint8Array | undefined) => {
   if (early === undefined || !state.ticketRate.take(clientAddress)) return undefined;
@@ -594,7 +594,10 @@ const resume = (state: RouteState, clientAddress: string, early: Uint8Array | un
       },
     });
   } catch {
-    return undefined;
+    // A fault writing the reply, the provider failing on this side after `admits` took a slot:
+    // the slot goes back, and a good ticket is settled as one that bought none.
+    release?.();
+    return good === undefined ? undefined : { good, resumed: undefined };
   }
   if (good === undefined) return undefined;
   return {
@@ -657,8 +660,9 @@ const handler = Effect.fn("MeshChannel.handle")(function* (state: RouteState) {
   const read = resume(state, clientAddress, meshEarlyFirstMessage(field));
   const resumed = read?.resumed;
   const release = resumed?.release ?? acquireSlot(state, clientAddress);
-  // A good ticket answered 503 stays good, so the initiator may offer it again; answered
-  // anything else, here a resumption or a first contact, it is spent in this same step.
+  // A good ticket read here and answered 503 stays good, so the initiator may offer it again;
+  // answered anything else, a resumption or a first contact, it is spent in this same step. A
+  // field not read (refused before, or its source's ticket rate spent) leaves its ticket good.
   if (release === undefined) {
     return HttpServerResponse.text("Too Many Channels", {
       status: 503,

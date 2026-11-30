@@ -13,6 +13,7 @@ import { type MeshResumption, startMeshResumption } from "@t3tools/shared/mesh/r
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
 import { assert, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -43,6 +44,7 @@ import {
   evictionFor,
   makeChannelAdmissions,
   makeTickets,
+  MAX_RATED_SOURCES,
   MeshChannelLimits,
 } from "./MeshChannelRoute.ts";
 
@@ -697,6 +699,40 @@ both("a good ticket answered with a first contact is spent with it", (open) =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+both("a fault writing the resumed reply gives its slot back and spends the ticket", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine({
+        limits: {
+          anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 },
+          authenticated: { ...DEFAULTS.authenticated, maxOpen: 1, maxPerSource: 1 },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      const ticket = yield* earnedTicket(open, b, bearer);
+      // The initiator derives its ephemeral key first, then the responder fails deriving its own,
+      // which it does only to write the reply, after the ticket has taken the free slot.
+      const derive = nodeMeshCrypto.x25519PublicKey;
+      const fault = vi
+        .spyOn(nodeMeshCrypto, "x25519PublicKey")
+        .mockImplementationOnce(derive)
+        .mockImplementationOnce(() => {
+          throw new Error("the provider failed");
+        });
+      const faulted = yield* open(b, ticket);
+      fault.mockRestore();
+      // Answered with a first contact, so the ticket is spent: from elsewhere, with the anonymous
+      // pool full and the authenticated slot free, it buys nothing.
+      if (faulted.channel === undefined) return yield* Effect.die("no channel");
+      const elsewhere = { ...ticket, headers: "X-Forwarded-For: 10.203.0.1\r\n" };
+      expect((yield* open(b, elsewhere)).status).toContain(" 503 ");
+      // The slot came back: a credential on the faulted channel takes it, and earns a ticket.
+      yield* requestOver(faulted.channel, GET("/test/authenticated", bearer));
+      expect(yield* ticketOf(faulted)).toBeDefined();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 both("a good ticket answered 503 stays good, and admits once there is room", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -794,10 +830,10 @@ const forgedResumption = (b: Effect.Success<ReturnType<typeof machine>>, bearer:
 const openUpgrade: Open = (b, options) => rawChannel(b.url, b.identity, box.environmentId, options);
 
 /**
- * Senders' /64s in the flood below: sixteen times the sources a rate table tracks, so any state
- * shared between untracked sources would be spent long before the linked machine's turn.
+ * Senders' /64s in the flood below: every source a rate table tracks, then one burst more, the
+ * fewest that would spend a bucket shared by untracked sources before the linked machine's turn.
  */
-const FLOOD_SOURCES = 65_536;
+const FLOOD_SOURCES = MAX_RATED_SOURCES + LONG_LIVED_ANONYMOUS.admissionBurst;
 /**
  * Flood upgrades in flight at once, each answered 503 and closed by the responder: well under the
  * smallest default listen backlog (128 on macOS), so a loaded host never resets a connection.
@@ -1422,7 +1458,7 @@ both("good tickets from one source never run out, however many follow one anothe
 );
 
 both(
-  "false tickets run a source's ticket rate out, and then even a good one is a first contact",
+  "false tickets run a source's ticket rate out, and then a good one from it is unread and stays good",
   (open) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1441,13 +1477,21 @@ both(
         const bearer = yield* linkBearer(b);
         const good = yield* earnedTicket(open, b, bearer);
         const forged = yield* forgedResumption(b, bearer);
-        expect((yield* open(b)).channel).toBeDefined();
+        const blocker = yield* open(b);
+        expect(blocker.channel).toBeDefined();
         // The ticket rate has the same burst as the anonymous one; false tickets spend all of it.
         for (let index = 0; index < burst + 2; index += 1) {
           expect((yield* open(b, presenting(forged))).status).toContain(" 503 ");
         }
         // Spent on false tickets, so the good one is not read, and the full pool turns it away.
         expect((yield* open(b, good)).status).toContain(" 503 ");
+        blocker.socket.destroy();
+        yield* Effect.promise(() => blocker.closed);
+        // With room, it is admitted as a first contact, still unread, so it is not spent: the
+        // same ticket from another source then gets past the anonymous pool this one now fills.
+        expect((yield* open(b, good)).channel).toBeDefined();
+        const elsewhere = { ...good, headers: "X-Forwarded-For: 10.203.0.1\r\n" };
+        expect((yield* open(b, elsewhere)).channel).toBeDefined();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
