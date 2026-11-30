@@ -9,8 +9,11 @@ import {
   MESH_SUPPORTED_FEATURES,
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
-import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
-import { createNkInitiatorWith, generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
+import {
+  generateMeshIdentityKeyPair,
+  generateNoiseKeyPair,
+} from "@t3tools/shared/mesh/keys.testkit";
+import { createNkInitiatorWith } from "@t3tools/shared/mesh/noise";
 import * as Effect from "effect/Effect";
 
 import * as MeshChannelKey from "./MeshChannelKey.ts";

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 
+import { generateMeshIdentityKeyPair } from "./keys.testkit.ts";
 import { MESH_SUPPORTED_FEATURES } from "./channel.ts";
 import {
   MESH_WEBSOCKET_MAX_MESSAGE_BYTES,
   MeshWebSocketCloseCode,
   meshWebSocketTransport,
 } from "./channelWebSocket.ts";
-import { generateMeshIdentityKeyPair } from "./identity.ts";
 import {
   failureOf,
   initiatorHooks,

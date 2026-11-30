@@ -27,11 +27,8 @@ import {
   type MeshIdentityKeyPair,
   verifyMeshStaticKeyCertificate,
 } from "@t3tools/shared/mesh/identity";
-import {
-  createNkInitiatorWith,
-  generateNoiseKeyPair,
-  type NoiseTransport,
-} from "@t3tools/shared/mesh/noise";
+import { generateNoiseKeyPair } from "@t3tools/shared/mesh/keys.testkit";
+import { createNkInitiatorWith, type NoiseTransport } from "@t3tools/shared/mesh/noise";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";

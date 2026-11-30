@@ -2,14 +2,12 @@
 import * as NodeNet from "node:net";
 
 import { NodeHttpServer } from "@effect/platform-node";
-import {
-  generateMeshIdentityKeyPair,
-  meshIdentityFingerprint,
-} from "@t3tools/shared/mesh/identity";
+import { meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
 import {
   MESH_KEEPALIVE_INTERVAL_MS,
   MESH_KEEPALIVE_MAX_MISSES,
 } from "@t3tools/shared/mesh/keepalive";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";

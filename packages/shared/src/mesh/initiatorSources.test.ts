@@ -4,9 +4,7 @@ import * as NodeModule from "node:module";
 
 import { describe, expect, it } from "@effect/vitest";
 
-import { nobleRandomDraws } from "./nobleRandomness.testkit.ts";
-
-// The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, so nothing it imports, however indirectly, may use them. Every key either side of the channel draws comes from the function the platform passes in; only the two key generators kept for tests draw noble's own. Comments and string contents are stripped first, so prose and protocol names may mention what the code must not use.
+// The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, so nothing it imports, however indirectly, may use them. Every key either side of the channel draws comes from the function the platform passes in; `meshSources.test.ts` holds what any mesh module may take from noble. Comments and string contents are stripped first, so prose and protocol names may mention what the code must not use.
 const ENTRY_MODULES = [
   "initiator.ts",
   "channelWebSocket.ts",
@@ -73,17 +71,6 @@ describe("the mesh initiator's import graph", () => {
 
   it.each(GRAPH)("%s uses no platform API", (file) => {
     expect(violations(read(file), PLATFORM)).toEqual({ nodeImports: [], forbidden: [] });
-  });
-
-  it("draws noble's own randomness only in the test conveniences that make keys", () => {
-    // Every key the channel draws on either side comes from the platform's function; the two generators are for tests, and the server's own check keeps production code off them.
-    const drawers = GRAPH.flatMap((file) =>
-      nobleRandomDraws(read(file)).map(({ inside }) => `${file}: ${inside}`),
-    );
-    expect([...new Set(drawers)].toSorted()).toEqual([
-      "identity.ts: generateMeshIdentityKeyPair",
-      "noiseCore.ts: generateNoiseKeyPair",
-    ]);
   });
 
   it("follows relative imports through every module, once each", () => {

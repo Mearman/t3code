@@ -7,9 +7,9 @@ import { type ByteStream, meshByteStream } from "@t3tools/shared/mesh/byteStream
 import type { MeshChannel } from "@t3tools/shared/mesh/channel";
 import { createHttpRequestParser, createHttpResponseParser } from "@t3tools/shared/mesh/http1";
 import { sendMeshHttpRequest } from "@t3tools/shared/mesh/httpClient";
-import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { encodeWebSocketFrame } from "@t3tools/shared/mesh/webSocket";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { connectMeshWebSocket } from "@t3tools/shared/mesh/webSocketClient";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

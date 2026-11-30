@@ -2,10 +2,8 @@
 import * as NodeHttp from "node:http";
 
 import { NodeHttpServer } from "@effect/platform-node";
-import {
-  generateMeshIdentityKeyPair,
-  meshIdentityFingerprint,
-} from "@t3tools/shared/mesh/identity";
+import { meshIdentityFingerprint } from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

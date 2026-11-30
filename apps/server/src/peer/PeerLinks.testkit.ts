@@ -6,11 +6,8 @@ import {
   type AuthMcpClientAccess,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
-import {
-  generateMeshIdentityKeyPair,
-  meshIdentityFingerprint,
-  type MeshIdentityKeyPair,
-} from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
+import { meshIdentityFingerprint, type MeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

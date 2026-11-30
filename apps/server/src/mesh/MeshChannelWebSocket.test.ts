@@ -10,7 +10,7 @@ import {
   MESH_MAX_RECORD_BYTES,
   meshRecord,
 } from "@t3tools/shared/mesh/channel";
-import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { MESH_KEEPALIVE_PAYLOAD_BYTES, MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
 import { describe, expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";

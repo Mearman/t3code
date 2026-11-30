@@ -1,5 +1,3 @@
-import { x25519 } from "@noble/curves/ed25519";
-
 import { CipherState } from "./cipherState.ts";
 import { type MeshPrimitives, nobleMeshPrimitives } from "./crypto.ts";
 import { MeshProtocolError } from "./errors.ts";
@@ -22,11 +20,6 @@ export interface NoiseKeyPair {
 }
 
 const invalidInput = (detail: string) => new MeshProtocolError({ reason: "invalid_input", detail });
-
-/** A fresh key pair from noble's own randomness, for tests: the channel draws every key it uses from the platform's random-bytes function. */
-export function generateNoiseKeyPair(): NoiseKeyPair {
-  return localKeyPair(x25519.utils.randomPrivateKey());
-}
 
 /** The key pair for a stored X25519 private key, as for driving the core with fixed keys. */
 export function noiseKeyPairFromPrivateKey(privateKey: Uint8Array): NoiseKeyPair {

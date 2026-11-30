@@ -5,7 +5,6 @@ import * as Hex from "effect/encoding/Hex";
 import * as Result from "effect/Result";
 
 import {
-  generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
   meshIdentityFingerprintMatches,
   MESH_PRESENCE_MAX_LIFETIME_SECONDS,
@@ -19,8 +18,8 @@ import {
   verifyMeshPresence,
   verifyMeshStaticKeyCertificate,
 } from "./identity.ts";
+import { generateMeshIdentityKeyPair, generateNoiseKeyPair } from "./keys.testkit.ts";
 import { failureOf } from "./errors.testkit.ts";
-import { generateNoiseKeyPair } from "./noise.ts";
 import { presenceMessage } from "./signedMessage.ts";
 import { ed25519 } from "@noble/curves/ed25519";
 

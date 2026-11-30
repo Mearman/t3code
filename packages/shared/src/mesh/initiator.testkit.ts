@@ -10,16 +10,12 @@ import {
   meshCertificateRecord,
   meshRecord,
 } from "./channel.ts";
+import { generateMeshIdentityKeyPair, generateNoiseKeyPair } from "./keys.testkit.ts";
 import { type MeshCrypto, nobleMeshCrypto } from "./crypto.ts";
-import { generateMeshIdentityKeyPair, signMeshStaticKeyCertificate } from "./identity.ts";
+import { signMeshStaticKeyCertificate } from "./identity.ts";
 import { isMeshInitiatorError, type MeshInitiatorOptions, openMeshInitiator } from "./initiator.ts";
 import { encodeMeshFrame, type MeshFrame } from "./mux.ts";
-import {
-  createNkInitiatorWith,
-  generateNoiseKeyPair,
-  type NoiseKeyPair,
-  type NoiseTransport,
-} from "./noise.ts";
+import { createNkInitiatorWith, type NoiseKeyPair, type NoiseTransport } from "./noise.ts";
 import type { MeshRecordTransport } from "./transport.ts";
 
 export const environmentId = EnvironmentId.make("environment-box");

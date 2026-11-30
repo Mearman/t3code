@@ -11,11 +11,13 @@ import {
 } from "@t3tools/shared/mesh/channel";
 import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/mux";
 import {
-  generateMeshIdentityKeyPair,
   meshIdentityFingerprint,
   signMeshStaticKeyCertificate,
 } from "@t3tools/shared/mesh/identity";
-import { generateNoiseKeyPair } from "@t3tools/shared/mesh/noise";
+import {
+  generateMeshIdentityKeyPair,
+  generateNoiseKeyPair,
+} from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

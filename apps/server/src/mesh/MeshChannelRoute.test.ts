@@ -3,7 +3,7 @@ import * as NodeHttp from "node:http";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import { MESH_MAX_REFUSED_STREAMS, meshRecord } from "@t3tools/shared/mesh/channel";
-import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
 import { assert, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";

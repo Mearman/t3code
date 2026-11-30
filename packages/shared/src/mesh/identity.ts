@@ -41,12 +41,6 @@ export interface MeshIdentityKeyPair {
   readonly privateKey: Uint8Array;
 }
 
-/** An Ed25519 key that names one environment on the mesh, separate from its relay key. */
-export function generateMeshIdentityKeyPair(): MeshIdentityKeyPair {
-  const privateKey = ed25519.utils.randomPrivateKey();
-  return { publicKey: ed25519.getPublicKey(privateKey), privateKey };
-}
-
 /** The key pair for a stored identity private key, which must be 32 bytes. */
 export function meshIdentityKeyPairFromPrivateKey(privateKey: Uint8Array): MeshIdentityKeyPair {
   checkLength(privateKey, PUBLIC_KEY_BYTES, "An Ed25519 private key");
