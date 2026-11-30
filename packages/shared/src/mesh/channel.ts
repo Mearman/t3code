@@ -13,6 +13,7 @@ import {
   createNkResponderWith,
   NOISE_KEY_BYTES,
   NOISE_MAX_MESSAGE_BYTES,
+  NOISE_TAG_BYTES,
   type NoiseKeyPair,
   type NoiseTransport,
 } from "./noise.ts";
@@ -21,6 +22,8 @@ import {
 // certificate JSON, the two NK handshake messages, then transport messages of one frame.
 
 const RECORD_HEADER_BYTES = 2;
+/** A record's length prefix, before its contents. */
+export const MESH_RECORD_HEADER_BYTES = RECORD_HEADER_BYTES;
 /** One whole record on the wire: its length header and the largest Noise message. */
 export const MESH_MAX_RECORD_BYTES = RECORD_HEADER_BYTES + NOISE_MAX_MESSAGE_BYTES;
 /** A certificate is a few hundred bytes; anything longer is refused unread. */
@@ -128,12 +131,30 @@ export function createMeshRecordReader() {
 export const MESH_FEATURE_KEEPALIVE = 1;
 /** The responder hands `ws` streams to its listener (`meshListenerStreamKinds` in `streamKinds.ts`). */
 export const MESH_FEATURE_WS_STREAMS = 2;
+/**
+ * The responder issues resumption tickets and answers an early first message (`meshResumption.ts`).
+ * It sends a ticket only on a channel whose initiator announced it can resume, which an initiator
+ * does only when this bit is agreed, so no ticket goes to a build that would send it in clear.
+ */
+export const MESH_FEATURE_RESUME = 4;
 /** Every feature this build can use: add each new feature's bit here. */
-export const MESH_SUPPORTED_FEATURES = [MESH_FEATURE_KEEPALIVE, MESH_FEATURE_WS_STREAMS].reduce(
-  (all, bit) => all | bit,
-  0,
-);
+export const MESH_SUPPORTED_FEATURES = [
+  MESH_FEATURE_KEEPALIVE,
+  MESH_FEATURE_WS_STREAMS,
+  MESH_FEATURE_RESUME,
+].reduce((all, bit) => all | bit, 0);
 const FEATURE_BYTES = 4;
+/**
+ * The responder's handshake reply as a record's contents: its ephemeral key, the feature list and
+ * the tag. An initiator that resumed tells this from a certificate by its size alone, so a reply
+ * that grows must stay apart from every certificate's size (`MESH_CERTIFICATE_MIN_BYTES`).
+ */
+export const MESH_REPLY_BYTES = NOISE_KEY_BYTES + FEATURE_BYTES + NOISE_TAG_BYTES;
+/**
+ * Every certificate record is longer than a handshake reply, so an initiator that resumed tells
+ * the two apart by size; a shorter record is refused unread as a certificate.
+ */
+export const MESH_CERTIFICATE_MIN_BYTES = MESH_REPLY_BYTES + 1;
 
 function encodeFeatures(features: number): Uint8Array {
   const out = new Uint8Array(FEATURE_BYTES);
@@ -154,7 +175,9 @@ function decodeFeatures(payload: Uint8Array): number {
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 function parseCertificate(record: Uint8Array): unknown {
-  if (record.length > MESH_CERTIFICATE_MAX_BYTES) return undefined;
+  if (record.length > MESH_CERTIFICATE_MAX_BYTES || record.length < MESH_CERTIFICATE_MIN_BYTES) {
+    return undefined;
+  }
   try {
     return JSON.parse(utf8.decode(record));
   } catch {
@@ -184,7 +207,7 @@ function drawResponderKey(crypto: MeshCrypto): Uint8Array {
 }
 
 /**
- * Answers an initiator's first handshake message, and gives the ticket it carried, if any. Its size is checked before any key agreement, so a message of the wrong shape costs nothing, and only then is the responder's ephemeral key drawn. Throws `MeshProtocolError`: a peer violation on a bad message, `invalid_input` when the random-bytes function fails or gives other than a key's bytes.
+ * Answers an initiator's first handshake message, and gives the ticket it carried, if any: only an early first message, read at the upgrade (`allowTicket`), may carry one, and after a certificate the message must be empty. Its size is checked before any key agreement, so a message of the wrong shape costs nothing, and only then is the responder's ephemeral key drawn. Throws `MeshProtocolError`: a peer violation on a bad message, `invalid_input` when the random-bytes function fails or gives other than a key's bytes.
  */
 export function acceptMeshInitiator(input: {
   /** The responder's static key pair, derived once when the key was made. */
@@ -194,6 +217,8 @@ export function acceptMeshInitiator(input: {
   readonly features: number;
   /** Every primitive and the random bytes the responder's ephemeral key is drawn from. */
   readonly crypto: MeshCrypto;
+  /** An early first message from the upgrade, which may carry a ticket; false after a certificate. */
+  readonly allowTicket?: boolean;
 }): {
   readonly reply: Uint8Array;
   readonly transport: NoiseTransport;
@@ -201,6 +226,12 @@ export function acceptMeshInitiator(input: {
   readonly ticket: Uint8Array | undefined;
 } {
   const ticketed = meshFirstMessageCarriesTicket(input.first);
+  if (ticketed && input.allowTicket !== true) {
+    throw new MeshProtocolError({
+      reason: "unexpected_payload",
+      detail: "The first NK message after a certificate is an ephemeral key and an empty payload.",
+    });
+  }
   const responder = createNkResponderWith({
     staticKey: input.staticKey,
     ephemeralPrivateKey: drawResponderKey(input.crypto),

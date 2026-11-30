@@ -173,6 +173,8 @@ const browserTestProject = {
           (await import("./test/meshChannelResponder.ts")).stopMeshResponder(id),
         meshResponderCloseCodes: async (_context, id: string) =>
           (await import("./test/meshChannelResponder.ts")).meshResponderCloseCodes(id),
+        meshResponderOfferedProtocols: async (_context, id: string) =>
+          (await import("./test/meshChannelResponder.ts")).meshResponderOfferedProtocols(id),
         probeMeshResponder: async (_context, id: string, probe: MeshResponderProbe) =>
           (await import("./test/meshChannelResponder.ts")).probeMeshResponder(id, probe),
       },

@@ -7,6 +7,7 @@ import {
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
+  MESH_FEATURE_RESUME,
   type MeshChannel,
 } from "@t3tools/shared/mesh/channel";
 import { MESH_MAX_STREAMS } from "@t3tools/shared/mesh/mux";
@@ -19,6 +20,7 @@ import {
   generateNoiseKeyPair,
 } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
+import { meshEarlyFirstMessage } from "@t3tools/shared/mesh/resumption";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
@@ -766,8 +768,12 @@ const drainingMachine = Effect.gen(function* () {
     descriptor: withIdentity(box, identity),
     proof: identity,
     channel: certified(identity, box.environmentId),
-    // No keepalive, so the test clock's jumps replay no PINGs; the idle limit out of the way.
-    limits: { anonymous: { ...anonymous, idleLimit: Duration.days(1) }, features: 0 },
+    // No keepalive, so the test clock's jumps replay no PINGs, but resumption, so a ticket can be
+    // earned; the idle limit out of the way.
+    limits: {
+      anonymous: { ...anonymous, idleLimit: Duration.days(1) },
+      features: MESH_FEATURE_RESUME,
+    },
   });
   const tap = yield* holdingTap(b.url);
   const a = yield* linking;
@@ -897,10 +903,12 @@ it.effect("a ticket offered once is not offered again on the channel after", () 
       expect(yield* answered).toBe(true);
       yield* drop(1);
       expect(yield* answered).toBe(true);
-      // Only the second marks itself resuming, and no upgrade carries a ticket in the clear.
-      const resuming = m.tap.upgrades.map((upgrade) => /t3-mesh-resume:/iu.test(upgrade));
-      expect(resuming).toEqual([false, true, false]);
-      expect(m.tap.upgrades.some((upgrade) => /t3-mesh-ticket/iu.test(upgrade))).toBe(false);
+      // Only the second resumes, its field an early first message: never the ticket itself.
+      const fields = m.tap.upgrades.map(
+        (upgrade) => /t3-mesh-ticket: ([A-Za-z0-9_-]+)/iu.exec(upgrade)?.[1],
+      );
+      expect(fields.map((field) => field !== undefined)).toEqual([false, true, false]);
+      expect(meshEarlyFirstMessage(fields[1])).toBeDefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -1,5 +1,9 @@
 import { EnvironmentId, MESH_CHANNEL_PROTOCOL } from "@t3tools/contracts";
-import { createMeshRecordReader, type MeshChannel } from "@t3tools/shared/mesh/channel";
+import {
+  createMeshRecordReader,
+  MESH_TICKET_BYTES,
+  type MeshChannel,
+} from "@t3tools/shared/mesh/channel";
 import {
   MeshWebSocketCloseCode,
   meshWebSocketTransport,
@@ -11,6 +15,7 @@ import {
   MESH_KEEPALIVE_MAX_MISSES,
 } from "@t3tools/shared/mesh/keepalive";
 import { MESH_STREAM_WINDOW_BYTES } from "@t3tools/shared/mesh/mux";
+import { startMeshResumption } from "@t3tools/shared/mesh/resumption";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -29,6 +34,7 @@ declare module "vite-plus/test/browser" {
     startMeshResponder: (options?: MeshResponderOptions) => Promise<MeshResponderAddress>;
     stopMeshResponder: (id: string) => Promise<void>;
     meshResponderCloseCodes: (id: string) => Promise<ReadonlyArray<number>>;
+    meshResponderOfferedProtocols: (id: string) => Promise<ReadonlyArray<ReadonlyArray<string>>>;
     probeMeshResponder: (id: string, probe: MeshResponderProbe) => Promise<number>;
   }
 }
@@ -40,11 +46,16 @@ const CLOSE_MESSAGE_TOO_BIG = MeshWebSocketCloseCode.messageTooLarge;
 /**
  * Opens a channel with the shared initiator over the shared WebSocket transport, through the WebSocket API. Writes in one turn go out together, cut as `meshMessageCuts` describes, so the responder reads split headers of small and large records and several records in one message. `within` races work against the connection ending, so a refused channel fails with its cause; `record` settles once the page has received the bytes that complete the next whole record, which the responder may have cut across messages.
  */
-const openChannel = (address: MeshResponderAddress) => {
+const openChannel = (address: MeshResponderAddress, early?: string) => {
   const ended = Promise.withResolvers<never>();
   // Awaited only through `within`; an unobserved rejection is not a failure.
   ended.promise.catch(() => {});
-  const socket = new WebSocket(address.url, MESH_CHANNEL_PROTOCOL);
+  const socket = new WebSocket(
+    address.url,
+    early === undefined
+      ? MESH_CHANNEL_PROTOCOL
+      : [MESH_CHANNEL_PROTOCOL, `t3-mesh-ticket.${early}`],
+  );
   let queued: Array<Uint8Array> = [];
   const flush = () => {
     const records = queued;
@@ -126,6 +137,32 @@ const concat = (parts: ReadonlyArray<Uint8Array>) => {
 };
 
 describe("the mesh channel inside a browser WebSocket", () => {
+  it("carries a whole early first message as a second subprotocol through the WebSocket API", async () => {
+    const address = await commands.startMeshResponder();
+    // The early message for a ticket, as a resuming page offers it; this responder takes it as no
+    // ticket and goes on as an ordinary handshake.
+    const started = startMeshResumption({
+      resumption: {
+        ticket: new Uint8Array(MESH_TICKET_BYTES).fill(3),
+        staticPublicKey: new Uint8Array(32).fill(9),
+        notAfter: address.nowSeconds + 60,
+      },
+      nowSeconds: address.nowSeconds,
+      crypto: nobleMeshCrypto((length) => crypto.getRandomValues(new Uint8Array(length))),
+    });
+    if (started === undefined) throw new Error("no resumption");
+    const dialled = openChannel(address, started.field);
+    try {
+      await dialled.within(dialled.opened);
+      expect(await commands.meshResponderOfferedProtocols(address.id)).toEqual([
+        [MESH_CHANNEL_PROTOCOL, `t3-mesh-ticket.${started.field}`],
+      ]);
+    } finally {
+      dialled.close();
+      await commands.stopMeshResponder(address.id);
+    }
+  });
+
   it("completes the NK handshake, agrees keepalives and carries them and a stream larger than one record", async () => {
     const address = await commands.startMeshResponder();
     const dialled = openChannel(address);
