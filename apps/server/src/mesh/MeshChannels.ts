@@ -233,21 +233,12 @@ const bodyOf = (response: NodeHttp.IncomingMessage) =>
     },
   });
 
-/**
- * One request over a fresh stream of `channel`, answered as `fetch` would. `onStreamClosed` runs
- * once the stream is gone, its whole response read or the request abandoned.
- */
-const send = (
-  channel: MeshChannel,
-  outgoing: Request,
-  body: Uint8Array | undefined,
-  onStreamClosed: () => void,
-) =>
+/** One request over a fresh stream of `channel`, answered as `fetch` would. */
+const send = (channel: MeshChannel, outgoing: Request, body: Uint8Array | undefined) =>
   new Promise<Response>((resolve, reject) => {
     const url = new URL(outgoing.url);
     const method = outgoing.method;
     const stream = new MeshStreamSocket(channel);
-    stream.once("close", onStreamClosed);
     stream.attach(channel.open("http", EMPTY, stream.handlers));
     const request = NodeHttp.request({
       method,
@@ -353,17 +344,13 @@ const makeMeshChannels = (options: {
     const route = resolveRoute(key);
     if (route === undefined) return Promise.reject(channelError("no_route"));
     // A closed, failed or draining channel leaves the cache, so the next request opens a fresh one;
-    // a draining one serves the streams already on it, and this side closes it once it is empty.
+    // a draining one serves the streams already on it, and the channel closes itself once empty.
     const uncache = () => {
       if (open.get(key) === opening) open.delete(key);
     };
-    // The initiator has retired the channel, which moves waiting requests to a fresh one.
-    const drain = () => {
-      uncache();
-      void opening.then(({ channel }) => {
-        if (channel.streams === 0) channel.close();
-      });
-    };
+    // The hook runs before the initiator retires the channel, so the cache drops it before
+    // waiting requests, woken by the retirement, ask for a fresh one.
+    const drain = uncache;
     const forget = (closed?: MeshChannel) => {
       if (closed !== undefined) live.delete(closed);
       uncache();
@@ -414,18 +401,14 @@ const makeMeshChannels = (options: {
   ) => {
     let current = first;
     // A request waits at the shared cap rather than fail, so a refusal here always means a drain;
-    // `send` opens its stream in the turn the room was found, and a retired channel is closed by
-    // this side once its last stream ends.
+    // `send` opens its stream in the turn the room was found.
     return waitForMeshStream({
       current: () => current,
       fresh: async () => {
         current = (await connect(fingerprint)).channel;
         return current;
       },
-      open: (channel) =>
-        send(channel, outgoing, body, () => {
-          if (channel.retired && channel.streams === 0) channel.close();
-        }),
+      open: (channel) => send(channel, outgoing, body),
       signal: outgoing.signal,
     });
   };

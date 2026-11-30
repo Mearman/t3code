@@ -186,8 +186,9 @@ describe("the initiator over an in-memory transport", () => {
       features: 0,
       afterHandshake: (served) => {
         served.channel.open("http", EMPTY, watched);
-        served.channel.open("control", encoder.encode("drain"), watched);
+        // The ticket comes first: a drained channel holding no stream closes itself.
         ticketNotice(served);
+        served.channel.open("control", encoder.encode("drain"), watched);
       },
     });
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;

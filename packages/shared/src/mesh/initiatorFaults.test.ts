@@ -124,39 +124,42 @@ describe("a fault on this side during the handshake", () => {
 });
 
 describe("a hook that throws", () => {
+  // A drained channel holding no stream closes itself, as this side's own close, never the responder's violation.
   it.each([
-    ["onDrain", "drain"],
-    ["onTicket", "ticket abc"],
-  ] as const)("in %s leaves the channel open and surfaces as the caller's", async (hook, text) => {
-    using microtasks = collectingMicrotaskErrors();
-    const pinned = pinnedResponder();
-    const { a, b } = memoryTransportPair();
-    let refused: () => void = () => {};
-    const noticeRefused = new Promise<void>((resolve) => {
-      refused = resolve;
-    });
-    serveResponder(b.transport, {
-      ...pinned,
-      features: 0,
-      afterHandshake: (served) =>
-        served.channel.open("control", encoder.encode(text), {
-          ...silentStream,
-          reset: () => refused(),
-        }),
-    });
-    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
-      [hook]: () => {
-        throw bug;
-      },
-    }).opening;
-    await noticeRefused;
-    await Promise.resolve();
-    expect({ closed: channel.closed, resets: a.resets, errors: microtasks.errors }).toEqual({
-      closed: false,
-      resets: [],
-      errors: [bug],
-    });
-  });
+    ["onDrain", "drain", { closed: true, resets: ["local"] }],
+    ["onTicket", "ticket abc", { closed: false, resets: [] }],
+  ] as const)(
+    "in %s is never read as the responder's violation, and surfaces as the caller's",
+    async (hook, text, after) => {
+      using microtasks = collectingMicrotaskErrors();
+      const pinned = pinnedResponder();
+      const { a, b } = memoryTransportPair();
+      let refused: () => void = () => {};
+      const noticeRefused = new Promise<void>((resolve) => {
+        refused = resolve;
+      });
+      serveResponder(b.transport, {
+        ...pinned,
+        features: 0,
+        afterHandshake: (served) =>
+          served.channel.open("control", encoder.encode(text), {
+            ...silentStream,
+            reset: () => refused(),
+          }),
+      });
+      const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+        [hook]: () => {
+          throw bug;
+        },
+      }).opening;
+      await noticeRefused;
+      await microtasks.first;
+      expect({ closed: channel.closed, resets: a.resets, errors: microtasks.errors }).toEqual({
+        ...after,
+        errors: [bug],
+      });
+    },
+  );
 
   it("in onMissed still closes the dark route's channel, and surfaces as the caller's", async () => {
     using microtasks = collectingMicrotaskErrors();
@@ -409,6 +412,31 @@ describe("what the responder sends", () => {
     });
   });
 
+  it("retires the channel on a drain notice even when the drain hook throws", async () => {
+    using microtasks = collectingMicrotaskErrors();
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    let sendDrain: () => void = () => {};
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        sendDrain = () => served.channel.open("control", encoder.encode("drain"), silentStream);
+      },
+    });
+    const channel = await openInitiator(a.transport, pinned.identity.publicKey, {
+      onDrain: () => {
+        throw bug;
+      },
+    }).opening;
+    sendDrain();
+    await microtasks.first;
+    expect({ retired: channel.retired, errors: microtasks.errors }).toEqual({
+      retired: true,
+      errors: [bug],
+    });
+  });
+
   it("retires the channel on a drain notice, waking whatever waits for a stream there", async () => {
     const pinned = pinnedResponder();
     const { a, b } = memoryTransportPair();
@@ -425,9 +453,10 @@ describe("what the responder sends", () => {
     expect(channel.retired).toBe(false);
     sendDrain();
     await woken;
+    // It held no stream, so it closed itself as well.
     expect({ retired: channel.retired, closed: channel.closed }).toEqual({
       retired: true,
-      closed: false,
+      closed: true,
     });
   });
 
