@@ -44,6 +44,7 @@ import * as HttpClient from "effect/http/HttpClient";
 
 import { nodeMeshCrypto } from "./MeshCrypto.ts";
 import { meshSocketTransport } from "./MeshSocketTransport.ts";
+import { makeMeshTickets } from "./MeshTickets.ts";
 import { MeshStreamReset, MeshStreamSocket } from "./MeshStreamSocket.ts";
 
 const isMeshStreamReset = Schema.is(MeshStreamReset);
@@ -441,10 +442,8 @@ const makeMeshChannels = (options: {
     }
   };
 
-  // The latest resumption each identity's responder handed out, with the route that earned it,
-  // used once and only there, and only by a request's dial: measuring moves no channel between
-  // pools, and an address another host took gets nothing it can redeem.
-  const tickets = new Map<string, { readonly resumption: MeshResumption; readonly url: string }>();
+  // Only a request's dial takes a ticket: measuring moves no channel between the machine's pools.
+  const tickets = makeMeshTickets();
 
   /** A channel that takes no new streams: requests go to a fresh one, its own streams finish. */
   const onDrain = (machine: Machine, channel: MeshChannel) => {
@@ -467,16 +466,15 @@ const makeMeshChannels = (options: {
     let opened: LiveChannel | undefined;
     // Single use: taken for the upgrade, and given back only when that upgrade never went out
     // or was answered 503, as the responder keeps it then; dropped once its certificate expired.
-    const kept = tickets.get(machine.fingerprint);
-    const offered = forRequest && kept?.url === route.url;
-    const resumption = offered
-      ? startMeshResumption({
-          resumption: kept.resumption,
-          nowSeconds: options.nowSeconds(),
-          crypto: nodeMeshCrypto,
-        })
-      : undefined;
-    if (offered) tickets.delete(machine.fingerprint);
+    const kept = forRequest ? tickets.take(machine.fingerprint, route.url) : undefined;
+    const resumption =
+      kept === undefined
+        ? undefined
+        : startMeshResumption({
+            resumption: kept.resumption,
+            nowSeconds: options.nowSeconds(),
+            crypto: nodeMeshCrypto,
+          });
     let sent = false;
     const onDrainOf = () => {
       if (opened !== undefined) onDrain(machine, opened.channel);
@@ -497,8 +495,7 @@ const makeMeshChannels = (options: {
           onSent: () => {
             sent = true;
           },
-          onTicket: (issued) =>
-            tickets.set(machine.fingerprint, { resumption: issued, url: route.url }),
+          onTicket: (issued) => tickets.earned(machine.fingerprint, issued, route.url),
           every: options.every,
           after: options.after,
           deadlineMs: options.dialTimeoutMs,
@@ -522,8 +519,9 @@ const makeMeshChannels = (options: {
       );
       return opened.channel;
     } catch (error) {
-      const giveBack = kept !== undefined && resumption !== undefined && (!sent || isBusy(error));
-      if (giveBack && !tickets.has(machine.fingerprint)) tickets.set(machine.fingerprint, kept);
+      if (kept !== undefined && resumption !== undefined && (!sent || isBusy(error))) {
+        tickets.giveBack(machine.fingerprint, kept);
+      }
       recordFailure(machine, route.key, error, options.nowMillis());
       throw error;
     }
