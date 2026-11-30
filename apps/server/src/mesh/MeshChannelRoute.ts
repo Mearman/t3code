@@ -374,11 +374,17 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
   let ending: MeshChannelEnd = "closed";
   yield* Effect.addFinalizer(() => Effect.sync(() => writer.end(ending)));
   const nextRecord = writer.nextRecord;
-  const handshake = yield* Effect.gen(function* () {
+  const clock = yield* Clock.Clock;
+  // Monotonic, so a wall-clock step (an NTP correction, a resumed machine) never moves a deadline.
+  const now = () => monotonicMillis(clock);
+  // The channel opens as its reply goes out: read before the write, so no time the initiator sees
+  // pass after the reply arrives is ever left off its idle limit or lifetime.
+  const replied = (reply: Uint8Array) =>
+    Effect.sync(now).pipe(Effect.tap(() => writer.write(reply)));
+  const { handshake, openedAt } = yield* Effect.gen(function* () {
     // A resumed channel's reply goes in place of the certificate: the initiator knows it by size.
     if (input.resumed !== undefined) {
-      yield* writer.write(input.resumed.reply);
-      return input.resumed;
+      return { handshake: input.resumed, openedAt: yield* replied(input.resumed.reply) };
     }
     yield* writer.write(yield* key.certificateRecord);
     const first = yield* nextRecord;
@@ -392,16 +398,11 @@ const serveChannel = Effect.fn("MeshChannel.serve")(function* (
         }),
       catch: (cause) => new MeshHandshakeRefused({ cause }),
     }).pipe(Effect.tapError(() => Effect.sync(() => (ending = "violation"))));
-    yield* writer.write(accepted.reply);
-    return accepted;
+    return { handshake: accepted, openedAt: yield* replied(accepted.reply) };
   }).pipe(
     Effect.timeout(limits.handshakeDeadline),
     Effect.raceFirst(Queue.take(closing).pipe(Effect.andThen(Effect.interrupt))),
   );
-  const clock = yield* Clock.Clock;
-  // Monotonic, so a wall-clock step (an NTP correction, a resumed machine) never moves a deadline.
-  const now = () => monotonicMillis(clock);
-  const openedAt = now();
   let lastActivity = openedAt;
   let draining = false;
   let queuedBytes = 0;
