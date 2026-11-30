@@ -281,7 +281,9 @@ export function createNkResponderCore(
   if (localStatic.privateKey.length !== KEY_BYTES) {
     throw invalidInput("An X25519 private key is 32 bytes.");
   }
-  const e = localKeyPair(options.ephemeralPrivateKey, primitives);
+  if (options.ephemeralPrivateKey.length !== KEY_BYTES) {
+    throw invalidInput("An X25519 private key is 32 bytes.");
+  }
   const state = new SymmetricState(options.prologue, primitives);
   state.mixHash(localStatic.publicKey);
   let phase:
@@ -306,6 +308,8 @@ export function createNkResponderCore(
       checkPayloadSize(KEY_BYTES + payload.length + TAG_BYTES);
       const { re } = phase;
       phase = { step: "done" };
+      // Derived only now, so a first message the caller reads and turns away costs one X25519.
+      const e = localKeyPair(options.ephemeralPrivateKey, primitives);
       state.mixHash(e.publicKey);
       state.mixKey(dh(e.privateKey, re, primitives));
       const message = concat(e.publicKey, state.encryptAndHash(payload));

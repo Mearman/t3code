@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 
 import {
+  acceptMeshEarlyFirstMessage,
   acceptMeshInitiator,
   createMeshChannel,
   createMeshRecordReader,
@@ -15,7 +16,7 @@ import {
   meshRecord,
 } from "./channel.ts";
 import { generateNoiseKeyPair } from "./keys.testkit.ts";
-import { nobleMeshCrypto } from "./crypto.ts";
+import { type MeshCrypto, nobleMeshCrypto, nobleMeshPrimitives } from "./crypto.ts";
 import { reasonOf } from "./errors.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { encodeMeshFrame } from "./mux.ts";
@@ -100,11 +101,21 @@ describe("handshake", () => {
     }
   });
 
-  it("reads a ticket in the first message only where the caller asked for one", () => {
+  it("reads a ticket only from an early message, and writes no reply for one turned away", () => {
     const staticKey = generateNoiseKeyPair();
-    const crypto = nobleMeshCrypto((length) =>
-      globalThis.crypto.getRandomValues(new Uint8Array(length)),
-    );
+    const calls = { agreements: 0, publicKeys: 0 };
+    const crypto: MeshCrypto = {
+      ...nobleMeshPrimitives,
+      x25519SharedSecret: (privateKey, publicKey) => {
+        calls.agreements += 1;
+        return nobleMeshPrimitives.x25519SharedSecret(privateKey, publicKey);
+      },
+      x25519PublicKey: (privateKey) => {
+        calls.publicKeys += 1;
+        return nobleMeshPrimitives.x25519PublicKey(privateKey);
+      },
+      randomBytes: (length) => globalThis.crypto.getRandomValues(new Uint8Array(length)),
+    };
     const ticket = new Uint8Array(MESH_TICKET_BYTES).fill(7);
     const early = () => {
       const started = startMeshResumption({
@@ -116,18 +127,37 @@ describe("handshake", () => {
       if (first === undefined) throw new Error("no resumption");
       return first;
     };
-    const accept = (allowTicket?: boolean) =>
-      acceptMeshInitiator({
-        staticKey,
-        first: early(),
-        features: MESH_SUPPORTED_FEATURES,
-        crypto,
-        ...(allowTicket === undefined ? {} : { allowTicket }),
-      });
+    const input = { staticKey, features: MESH_SUPPORTED_FEATURES, crypto };
     // After a certificate an initiator sends an empty payload, so a ticket there is refused.
-    expect(reasonOf(() => accept())).toBe("unexpected_payload");
-    expect(reasonOf(() => accept(false))).toBe("unexpected_payload");
-    expect(accept(true).ticket).toEqual(ticket);
+    expect(reasonOf(() => acceptMeshInitiator({ ...input, first: early() }))).toBe(
+      "unexpected_payload",
+    );
+    const first = early();
+    Object.assign(calls, { agreements: 0, publicKeys: 0 });
+    const seen: Array<Uint8Array> = [];
+    const refused = acceptMeshEarlyFirstMessage({
+      ...input,
+      first,
+      admits: (carried) => seen.push(carried) < 0,
+    });
+    // Turned away: the one agreement that opens the ticket, and no ephemeral key derived.
+    expect(refused).toBeUndefined();
+    expect(seen).toEqual([ticket]);
+    expect(calls).toEqual({ agreements: 1, publicKeys: 0 });
+    Object.assign(calls, { agreements: 0, publicKeys: 0 });
+    const admitted = acceptMeshEarlyFirstMessage({ ...input, first, admits: () => true });
+    expect(admitted?.features).toBe(MESH_SUPPORTED_FEATURES);
+    expect(calls).toEqual({ agreements: 2, publicKeys: 1 });
+    // An early message carries a ticket; an empty one is not an early message.
+    expect(
+      reasonOf(() =>
+        acceptMeshEarlyFirstMessage({
+          ...input,
+          first: new Uint8Array(48),
+          admits: () => true,
+        }),
+      ),
+    ).toBe("unexpected_payload");
   });
 });
 

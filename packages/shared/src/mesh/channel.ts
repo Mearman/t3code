@@ -132,7 +132,7 @@ export const MESH_FEATURE_KEEPALIVE = 1;
 /** The responder hands `ws` streams to its listener (`meshListenerStreamKinds` in `streamKinds.ts`). */
 export const MESH_FEATURE_WS_STREAMS = 2;
 /**
- * The responder issues resumption tickets and answers an early first message (`meshResumption.ts`).
+ * The responder issues resumption tickets and answers an early first message (`resumption.ts`).
  * It sends a ticket only on a channel whose initiator announced it can resume, which an initiator
  * does only when this bit is agreed, so no ticket goes to a build that would send it in clear.
  */
@@ -201,10 +201,14 @@ function drawResponderKey(crypto: MeshCrypto): Uint8Array {
   return bytes;
 }
 
-/**
- * Answers an initiator's first handshake message, and gives the ticket it carried, if any: only an early first message, read at the upgrade (`allowTicket`), may carry one, and after a certificate the message must be empty. Its size is checked before any key agreement, so a message of the wrong shape costs nothing, and only then is the responder's ephemeral key drawn. Throws `MeshProtocolError`: a peer violation on a bad message, `invalid_input` when the random-bytes function fails or gives other than a key's bytes.
- */
-export function acceptMeshInitiator(input: {
+/** A responder's answer to an initiator's first handshake message. */
+export interface MeshAcceptedInitiator {
+  readonly reply: Uint8Array;
+  readonly transport: NoiseTransport;
+  readonly features: number;
+}
+
+interface AcceptInput {
   /** The responder's static key pair, derived once when the key was made. */
   readonly staticKey: NoiseKeyPair;
   readonly first: Uint8Array;
@@ -212,35 +216,53 @@ export function acceptMeshInitiator(input: {
   readonly features: number;
   /** Every primitive and the random bytes the responder's ephemeral key is drawn from. */
   readonly crypto: MeshCrypto;
-  /** An early first message from the upgrade, which may carry a ticket; false after a certificate. */
-  readonly allowTicket?: boolean;
-}): {
-  readonly reply: Uint8Array;
-  readonly transport: NoiseTransport;
-  readonly features: number;
-  readonly ticket: Uint8Array | undefined;
-} {
-  const ticketed = meshFirstMessageCarriesTicket(input.first);
-  if (ticketed && input.allowTicket !== true) {
-    throw new MeshProtocolError({
-      reason: "unexpected_payload",
-      detail: "The first NK message after a certificate is an ephemeral key and an empty payload.",
-    });
-  }
+}
+
+/** Reads the first message (one X25519 agreement); `answer` then writes the reply. */
+function readFirst(input: AcceptInput) {
   const responder = createNkResponderWith({
     staticKey: input.staticKey,
     ephemeralPrivateKey: drawResponderKey(input.crypto),
     primitives: input.crypto,
   });
   const payload = responder.readFirst(input.first);
-  const features = input.features & MESH_SUPPORTED_FEATURES;
-  const { message, transport } = responder.writeSecond(encodeFeatures(features));
   return {
-    reply: meshRecord(message),
-    transport,
-    features,
-    ticket: ticketed ? payload : undefined,
+    payload,
+    answer: (): MeshAcceptedInitiator => {
+      const features = input.features & MESH_SUPPORTED_FEATURES;
+      const { message, transport } = responder.writeSecond(encodeFeatures(features));
+      return { reply: meshRecord(message), transport, features };
+    },
   };
+}
+
+/**
+ * Answers an initiator's first handshake message, read after the responder's certificate, which carries an empty payload. Its size is checked before any key agreement, so a message of the wrong shape costs nothing, and only then is the responder's ephemeral key drawn. Throws `MeshProtocolError`: a peer violation on a bad message or one carrying a ticket, `invalid_input` when the random-bytes function fails or gives other than a key's bytes.
+ */
+export function acceptMeshInitiator(input: AcceptInput): MeshAcceptedInitiator {
+  if (meshFirstMessageCarriesTicket(input.first)) {
+    throw new MeshProtocolError({
+      reason: "unexpected_payload",
+      detail: "The first NK message after a certificate is an ephemeral key and an empty payload.",
+    });
+  }
+  return readFirst(input).answer();
+}
+
+/**
+ * Answers an early first message, read at the upgrade, only if `admits` takes the ticket it carries: `admits` runs once the message has decrypted, and the reply is written only after it returns true, so a message it turns away costs one X25519 agreement, one ChaCha20-Poly1305 open of the ticket and the random draw of a key never used. Undefined when `admits` refuses the ticket. Throws `MeshProtocolError` as `acceptMeshInitiator` does, and for a message carrying no ticket.
+ */
+export function acceptMeshEarlyFirstMessage(
+  input: AcceptInput & { readonly admits: (ticket: Uint8Array) => boolean },
+): MeshAcceptedInitiator | undefined {
+  if (!meshFirstMessageCarriesTicket(input.first)) {
+    throw new MeshProtocolError({
+      reason: "unexpected_payload",
+      detail: "An early first message carries a ticket.",
+    });
+  }
+  const read = readFirst(input);
+  return input.admits(read.payload) ? read.answer() : undefined;
 }
 
 /** What a stream's owner hears from the other side. */

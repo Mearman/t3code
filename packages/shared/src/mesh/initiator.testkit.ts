@@ -2,7 +2,9 @@ import { EnvironmentId } from "@t3tools/contracts";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import {
+  acceptMeshEarlyFirstMessage,
   acceptMeshInitiator,
+  type MeshAcceptedInitiator,
   createMeshChannel,
   createMeshRecordReader,
   decodeMeshFeatures,
@@ -200,19 +202,27 @@ export function serveResponder(
     resolveServed = resolve;
   });
   const answer = (record: Uint8Array, early: boolean) => {
-    let accepted: ReturnType<typeof acceptMeshInitiator>;
+    let accepted: MeshAcceptedInitiator | undefined;
+    let ticket: Uint8Array | undefined;
+    const input = {
+      staticKey: options.staticKey,
+      crypto: options.crypto ?? testMeshCrypto,
+      first: record,
+      features: options.features,
+    };
     try {
-      accepted = acceptMeshInitiator({
-        staticKey: options.staticKey,
-        crypto: options.crypto ?? testMeshCrypto,
-        first: record,
-        features: options.features,
-        allowTicket: early,
-      });
+      // This responder takes any ticket an early message carries, recording it.
+      accepted = early
+        ? acceptMeshEarlyFirstMessage({
+            ...input,
+            admits: (carried) => (ticket = carried) !== undefined,
+          })
+        : acceptMeshInitiator(input);
     } catch {
       transport.reset("violation");
       return false;
     }
+    if (accepted === undefined) return false;
     // The responder's reply is typed for a socket; a copy gives the transport its own buffer.
     void transport.write(new Uint8Array(accepted.reply));
     const channel: MeshChannel = createMeshChannel({
@@ -233,7 +243,7 @@ export function serveResponder(
     served = {
       channel,
       noise: accepted.transport,
-      ticket: accepted.ticket,
+      ticket,
       notices,
       raw: (frame) =>
         void transport.write(meshRecord(accepted.transport.encrypt(encodeMeshFrame(frame)))),

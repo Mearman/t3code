@@ -1,13 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - Inner connections are served by a Node listener.
 import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
 
 import { NodeHttpServer } from "@effect/platform-node";
+import { MESH_CHANNEL_ROUTE } from "@t3tools/contracts";
 import {
   MESH_MAX_REFUSED_STREAMS,
   MESH_TICKET_BYTES,
   meshRecord,
 } from "@t3tools/shared/mesh/channel";
-import type { MeshResumption } from "@t3tools/shared/mesh/resumption";
+import { type MeshResumption, startMeshResumption } from "@t3tools/shared/mesh/resumption";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { encodeMeshFrame } from "@t3tools/shared/mesh/mux";
 import { assert, expect, it } from "@effect/vitest";
@@ -20,6 +22,7 @@ import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
+import { nodeMeshCrypto } from "./MeshCrypto.ts";
 import {
   ANSWER_WITHIN_MS,
   certified,
@@ -667,7 +670,7 @@ it("a ticket stands for its lifetime and no longer, and a spent one admits nothi
   expect(tickets.valid(new Uint8Array(MESH_TICKET_BYTES))).toBe(false);
 });
 
-both("a ticket offered while the authenticated pool is full is not spent", (open) =>
+both("a good ticket answered with a first contact is spent with it", (open) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* machine({
@@ -678,19 +681,41 @@ both("a ticket offered while the authenticated pool is full is not spent", (open
       if (earner.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(earner.channel, GET("/test/authenticated", bearer));
       const ticket = yield* ticketOf(earner);
-      // The pool's only slot is the earner's, so this one comes in anonymous, ticket unspent.
+      // The pool's only slot is the earner's, so this one is admitted as a first contact.
       const early = yield* open(b, presenting(ticket));
       expect(early.channel).toBeDefined();
       earner.socket.destroy();
       yield* Effect.promise(() => earner.closed);
       early.socket.destroy();
       yield* Effect.promise(() => early.closed);
-      // With room again, the same ticket still admits, past a full anonymous pool.
-      const blockers = [];
+      // With room again, the same ticket admits nothing past a full anonymous pool: it was spent.
       for (let index = 0; index < DEFAULTS.anonymous.maxPerSource; index += 1) {
-        blockers.push(yield* open(b));
+        expect((yield* open(b)).channel).toBeDefined();
       }
-      expect((yield* open(b)).status).toContain(" 503 ");
+      expect((yield* open(b, presenting(ticket))).status).toContain(" 503 ");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+both("a good ticket answered 503 stays good, and admits once there is room", (open) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* machine({
+        limits: {
+          anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 },
+          authenticated: { ...DEFAULTS.authenticated, maxOpen: 1, maxPerSource: 1 },
+        },
+      });
+      const bearer = yield* linkBearer(b);
+      const earner = yield* open(b);
+      if (earner.channel === undefined) return yield* Effect.die("no channel");
+      yield* requestOver(earner.channel, GET("/test/authenticated", bearer));
+      const ticket = yield* ticketOf(earner);
+      // Both pools full: the earner holds the authenticated slot, another the anonymous one.
+      expect((yield* open(b)).channel).toBeDefined();
+      expect((yield* open(b, presenting(ticket))).status).toContain(" 503 ");
+      earner.socket.destroy();
+      yield* Effect.promise(() => earner.closed);
       expect((yield* open(b, presenting(ticket))).channel).toBeDefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -767,6 +792,95 @@ const forgedResumption = (b: Effect.Success<ReturnType<typeof machine>>, bearer:
     return { ...real, ticket: new Uint8Array(MESH_TICKET_BYTES).fill(9) } satisfies MeshResumption;
   });
 const openUpgrade: Open = (b, options) => rawChannel(b.url, b.identity, box.environmentId, options);
+
+/**
+ * Senders' /64s in the flood below: sixteen times the sources a rate table tracks, so any state
+ * shared between untracked sources would be spent long before the linked machine's turn.
+ */
+const FLOOD_SOURCES = 65_536;
+/**
+ * Flood upgrades in flight at once, each answered 503 and closed by the responder: well under the
+ * smallest default listen backlog (128 on macOS), so a loaded host never resets a connection.
+ */
+const FLOOD_IN_FLIGHT = 32;
+/** A budget per flood upgrade: one key agreement and one refusal on loopback, with wide margin. */
+const FLOOD_MILLIS_PER_UPGRADE = 4;
+
+/** Status lines of custom upgrades carrying `field`, one from each of `sources`, `FLOOD_IN_FLIGHT` at a time. */
+const flood = (url: string, field: string, sources: ReadonlyArray<string>) =>
+  Effect.promise(async () => {
+    const target = new URL(url);
+    const statuses = new Map<string, number>();
+    const one = (source: string) =>
+      new Promise<void>((resolve) => {
+        const socket = NodeNet.connect(Number(target.port), target.hostname);
+        let head = "";
+        let failed = false;
+        // Counted once the responder has closed: it closes first, so the wait in its closed state
+        // is its own, and this side's ports are free again at once, however many upgrades run.
+        socket.on("error", () => {
+          failed = true;
+        });
+        socket.on("close", () => {
+          const status = failed ? "error" : head.slice(9, 12) || "closed";
+          statuses.set(status, (statuses.get(status) ?? 0) + 1);
+          resolve();
+        });
+        socket.on("data", (chunk: Buffer) => {
+          head += chunk.toString("latin1");
+        });
+        socket.write(
+          `GET ${MESH_CHANNEL_ROUTE} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n` +
+            `Upgrade: t3-mesh\r\nt3-mesh-ticket: ${field}\r\nX-Forwarded-For: ${source}\r\n\r\n`,
+        );
+      });
+    for (let start = 0; start < sources.length; start += FLOOD_IN_FLIGHT) {
+      await Promise.all(sources.slice(start, start + FLOOD_IN_FLIGHT).map(one));
+    }
+    return Object.fromEntries(statuses);
+  });
+
+it.effect(
+  "a linked machine's good early message is admitted however many /64s others send false ones from",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // A full anonymous pool, a frozen test clock so no bucket refills, and a free
+        // authenticated slot: only state shared between sources could keep the ticket out.
+        const b = yield* machine({
+          limits: { anonymous: { ...LONG_LIVED_ANONYMOUS, maxOpen: 1, maxPerSource: 1 } },
+        });
+        const bearer = yield* linkBearer(b);
+        const linked = "X-Forwarded-For: 10.200.0.1\r\n";
+        const earner = yield* openUpgrade(b, { headers: linked });
+        if (earner.channel === undefined) return yield* Effect.die("no channel");
+        yield* requestOver(earner.channel, GET("/test/authenticated", bearer));
+        const resumption = yield* ticketOf(earner);
+        earner.socket.destroy();
+        yield* Effect.promise(() => earner.closed);
+        const forged = yield* forgedResumption(b, bearer);
+        const blocker = yield* openUpgrade(b, { headers: "X-Forwarded-For: 10.201.0.1\r\n" });
+        expect(blocker.channel).toBeDefined();
+        const field = startMeshResumption({
+          resumption: forged,
+          nowSeconds: Math.floor((yield* Clock.currentTimeMillis) / 1000),
+          crypto: nodeMeshCrypto,
+        })?.field;
+        if (field === undefined) return yield* Effect.die("no field");
+        const sources = Array.from(
+          { length: FLOOD_SOURCES },
+          (_, index) =>
+            `2001:db8:${(index >> 16).toString(16)}:${(index & 0xffff).toString(16)}::1`,
+        );
+        // Every false early message meets the full anonymous pool.
+        expect(yield* flood(b.url, field, sources)).toEqual({ "503": FLOOD_SOURCES });
+        const resumed = yield* openUpgrade(b, { headers: linked, resumption });
+        expect(resumed.status).toBeUndefined();
+        expect(resumed.channel).toBeDefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  FLOOD_SOURCES * FLOOD_MILLIS_PER_UPGRADE,
+);
 
 both(
   "a resumed upgrade that never reads its reply holds only a slot a credential takes back",
@@ -1346,6 +1460,8 @@ both("a good ticket that finds the authenticated pool full keeps its ticket-rate
         limits: {
           anonymous: {
             ...LONG_LIVED_ANONYMOUS,
+            maxOpen: 1,
+            maxPerSource: 1,
             admissionBurst: burst,
             admissionRefill: Duration.days(1),
           },
@@ -1357,8 +1473,9 @@ both("a good ticket that finds the authenticated pool full keeps its ticket-rate
       if (earner.channel === undefined) return yield* Effect.die("no channel");
       yield* requestOver(earner.channel, GET("/test/authenticated", bearer));
       const resuming = presenting(yield* ticketOf(earner));
-      // The earner holds the only authenticated slot: each presentation reads a good ticket that
-      // buys nothing, more times than the ticket rate's burst.
+      expect((yield* open(b)).channel).toBeDefined();
+      // Both pools full: each presentation reads a good ticket answered 503, which keeps it, more
+      // times than the ticket rate's burst.
       for (let index = 0; index < burst * 2; index += 1) yield* open(b, resuming);
       earner.socket.destroy();
       yield* Effect.promise(() => earner.closed);
