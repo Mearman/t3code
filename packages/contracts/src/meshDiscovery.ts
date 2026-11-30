@@ -82,6 +82,12 @@ export const MESH_IDENTITY_PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
 /** Where the encrypted mesh channel is served: an HTTP upgrade to `MESH_CHANNEL_PROTOCOL`. */
 export const MESH_CHANNEL_ROUTE = "/.well-known/t3/mesh-channel";
 export const MESH_CHANNEL_PROTOCOL = "t3-mesh";
+/**
+ * Marks a channel upgrade as resuming, as a header on the custom upgrade and as a second
+ * subprotocol on a WebSocket one: the first handshake message will carry a ticket, inside the
+ * channel, so a full anonymous pool lets the upgrade wait for it. It says only that a ticket is held.
+ */
+export const MESH_CHANNEL_RESUME = "t3-mesh-resume";
 
 /** The longest origin a proof request may name, so the whole request is a few hundred bytes. */
 export const MESH_IDENTITY_PROOF_MAX_ORIGIN_LENGTH = 256;

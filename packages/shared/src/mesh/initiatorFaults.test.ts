@@ -22,6 +22,8 @@ import {
   pinnedResponder,
   seededRandom,
   serveResponder,
+  TEST_TICKET,
+  TEST_TICKET_NOTICE,
 } from "./initiator.testkit.ts";
 import { MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
 import { createNkResponderWith } from "./noise.ts";
@@ -127,7 +129,7 @@ describe("a hook that throws", () => {
   // A drained channel holding no stream closes itself, as this side's own close, never the responder's violation.
   it.each([
     ["onDrain", "drain", { closed: true, resets: ["local"] }],
-    ["onTicket", "ticket abc", { closed: false, resets: [] }],
+    ["onTicket", TEST_TICKET_NOTICE, { closed: false, resets: [] }],
   ] as const)(
     "in %s is never read as the responder's violation, and surfaces as the caller's",
     async (hook, text, after) => {
@@ -480,14 +482,18 @@ describe("what the responder sends", () => {
       ...pinned,
       features: 0,
       afterHandshake: (served) => {
-        served.channel.open("control", encoder.encode("ticketabc"), counting);
-        served.channel.open("control", encoder.encode("ticket abc"), counting);
+        served.channel.open(
+          "control",
+          encoder.encode(TEST_TICKET_NOTICE.replace(" ", "")),
+          counting,
+        );
+        served.channel.open("control", encoder.encode(TEST_TICKET_NOTICE), counting);
       },
     });
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
     await refused;
     await heard.ticket;
-    expect(heard.heard.tickets).toEqual(["abc"]);
+    expect(heard.heard.tickets).toEqual([TEST_TICKET]);
   });
 
   it("is read as a notice only on a control stream", async () => {
@@ -511,7 +517,7 @@ describe("what the responder sends", () => {
       features: 0,
       afterHandshake: (served) => {
         served.channel.open("http", encoder.encode("drain"), counting);
-        served.channel.open("http", encoder.encode("ticket abc"), counting);
+        served.channel.open("http", encoder.encode(TEST_TICKET_NOTICE), counting);
       },
     });
     await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;

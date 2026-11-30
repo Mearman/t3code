@@ -27,6 +27,26 @@ export const MESH_MAX_RECORD_BYTES = RECORD_HEADER_BYTES + NOISE_MAX_MESSAGE_BYT
 export const MESH_CERTIFICATE_MAX_BYTES = 1024;
 /** The first NK message is an ephemeral key and an empty payload's tag. */
 const MESH_HANDSHAKE_MESSAGE_BYTES = 48;
+/**
+ * A resumption ticket's size. One rides in the first NK message's payload, encrypted to the
+ * responder's certified static key, so only that identity's responder can read it.
+ */
+export const MESH_TICKET_BYTES = 32;
+
+/**
+ * Whether an initiator's first handshake message carries a ticket, from its size alone, so a
+ * responder decides what it may cost before any key agreement. Throws `MeshProtocolError` for any
+ * size but an empty payload's or a ticket's.
+ */
+export function meshFirstMessageCarriesTicket(first: Uint8Array): boolean {
+  if (first.length === MESH_HANDSHAKE_MESSAGE_BYTES) return false;
+  if (first.length === MESH_HANDSHAKE_MESSAGE_BYTES + MESH_TICKET_BYTES) return true;
+  throw new MeshProtocolError({
+    reason:
+      first.length < MESH_HANDSHAKE_MESSAGE_BYTES ? "message_too_short" : "unexpected_payload",
+    detail: "The first NK message is an ephemeral key and an empty payload or a ticket.",
+  });
+}
 
 /** The responder's first record: its static key certificate as JSON. */
 export function meshCertificateRecord(
@@ -164,8 +184,7 @@ function drawResponderKey(crypto: MeshCrypto): Uint8Array {
 }
 
 /**
- * Answers an initiator's first handshake message. Its size is checked before any key agreement, so
- * a message of the wrong shape costs nothing, and only then is the responder's ephemeral key drawn. Throws `MeshProtocolError`: a peer violation on a bad message, `invalid_input` when the random-bytes function fails or gives other than a key's bytes.
+ * Answers an initiator's first handshake message, and gives the ticket it carried, if any. Its size is checked before any key agreement, so a message of the wrong shape costs nothing, and only then is the responder's ephemeral key drawn. Throws `MeshProtocolError`: a peer violation on a bad message, `invalid_input` when the random-bytes function fails or gives other than a key's bytes.
  */
 export function acceptMeshInitiator(input: {
   /** The responder's static key pair, derived once when the key was made. */
@@ -175,25 +194,27 @@ export function acceptMeshInitiator(input: {
   readonly features: number;
   /** Every primitive and the random bytes the responder's ephemeral key is drawn from. */
   readonly crypto: MeshCrypto;
-}): { readonly reply: Uint8Array; readonly transport: NoiseTransport; readonly features: number } {
-  if (input.first.length !== MESH_HANDSHAKE_MESSAGE_BYTES) {
-    throw new MeshProtocolError({
-      reason:
-        input.first.length < MESH_HANDSHAKE_MESSAGE_BYTES
-          ? "message_too_short"
-          : "unexpected_payload",
-      detail: "The first NK message is an ephemeral key and an empty payload.",
-    });
-  }
+}): {
+  readonly reply: Uint8Array;
+  readonly transport: NoiseTransport;
+  readonly features: number;
+  readonly ticket: Uint8Array | undefined;
+} {
+  const ticketed = meshFirstMessageCarriesTicket(input.first);
   const responder = createNkResponderWith({
     staticKey: input.staticKey,
     ephemeralPrivateKey: drawResponderKey(input.crypto),
     primitives: input.crypto,
   });
-  responder.readFirst(input.first);
+  const payload = responder.readFirst(input.first);
   const features = input.features & MESH_SUPPORTED_FEATURES;
   const { message, transport } = responder.writeSecond(encodeFeatures(features));
-  return { reply: meshRecord(message), transport, features };
+  return {
+    reply: meshRecord(message),
+    transport,
+    features,
+    ticket: ticketed ? payload : undefined,
+  };
 }
 
 /** What a stream's owner hears from the other side. */

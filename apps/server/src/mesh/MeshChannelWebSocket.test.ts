@@ -130,9 +130,9 @@ describe("the handshake", () => {
     { name: "another protocol alone", protocols: "chat" },
     { name: "t3-mesh with another", protocols: "t3-mesh, chat" },
     { name: "t3-mesh twice", protocols: "t3-mesh, t3-mesh" },
-    { name: "a ticket alone", protocols: "t3-mesh-ticket.abc" },
-    { name: "two tickets", protocols: "t3-mesh, t3-mesh-ticket.abc, t3-mesh-ticket.def" },
-    { name: "a ticket that is not base64url", protocols: "t3-mesh, t3-mesh-ticket.a+b" },
+    { name: "an earlier build's clear ticket", protocols: "t3-mesh, t3-mesh-ticket.abc" },
+    { name: "the resume marker alone", protocols: "t3-mesh-resume" },
+    { name: "the resume marker twice", protocols: "t3-mesh, t3-mesh-resume, t3-mesh-resume" },
     { name: "an empty entry", protocols: "t3-mesh, " },
   ])("refuses $name as the subprotocols, before admission", ({ protocols }) =>
     live(
@@ -151,17 +151,13 @@ describe("the handshake", () => {
     ),
   );
 
-  it.effect("takes a ticket offered as a second subprotocol, and never echoes it", () =>
+  it.effect("takes the resume marker as a second subprotocol, and selects only t3-mesh", () =>
     live(
       Effect.gen(function* () {
         const b = yield* machine();
-        for (const protocols of [
-          "t3-mesh-ticket.c2VjcmV0LXRpY2tldA, t3-mesh",
-          "t3-mesh, t3-mesh-ticket.c2VjcmV0LXRpY2tldA",
-        ]) {
+        for (const protocols of ["t3-mesh-resume, t3-mesh", "t3-mesh, t3-mesh-resume"]) {
           const raw = yield* openWs(b, { protocols });
           expect(raw.channel).toBeDefined();
-          expect(raw.head).not.toContain("c2VjcmV0LXRpY2tldA");
           expect((raw.head ?? "").toLowerCase()).toMatch(SELECTED_MESH);
         }
       }),

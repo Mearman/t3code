@@ -1,5 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Hex from "effect/encoding/Hex";
 import { x25519 } from "@noble/curves/ed25519";
 import { vi } from "vite-plus/test";
 
@@ -19,8 +21,10 @@ import {
   openInitiator,
   pinnedResponder,
   seededRandom,
-  serveResponder,
   type ServedResponder,
+  serveResponder,
+  TEST_TICKET,
+  TEST_TICKET_NOTICE,
   ticketNotice,
 } from "./initiator.testkit.ts";
 import { MESH_KEEPALIVE_INTERVAL_MS, MESH_KEEPALIVE_MAX_MISSES } from "./keepalive.ts";
@@ -196,7 +200,7 @@ describe("the initiator over an in-memory transport", () => {
     await refused;
     expect({ drains: heard.heard.drains, tickets: heard.heard.tickets, resets }).toEqual({
       drains: 1,
-      tickets: ["abc"],
+      tickets: [TEST_TICKET],
       resets: ["refused", "refused"],
     });
   });
@@ -278,6 +282,106 @@ describe("the initiator over an in-memory transport", () => {
     const channel = await openInitiator(a.transport, pinned.identity.publicKey).opening;
     channel.close();
     expect(a.resets).toEqual(["local"]);
+  });
+});
+
+describe("a resumption ticket", () => {
+  it("rides encrypted in the first handshake message, to the pinned identity's responder", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    let presented: Uint8Array | undefined;
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        presented = served.ticket;
+      },
+    });
+    let taken = 0;
+    await openInitiator(a.transport, pinned.identity.publicKey, {
+      takeTicket: () => {
+        taken += 1;
+        return TEST_TICKET;
+      },
+    }).opening;
+    expect({ presented, taken }).toEqual({ presented: TEST_TICKET, taken: 1 });
+    // Encrypted: its bytes are nowhere in what was written.
+    const written = a.written.map((chunk) => Hex.encode(chunk)).join("");
+    expect(written.includes(Hex.encode(TEST_TICKET))).toBe(false);
+  });
+
+  it("is never taken for a certificate the pinned identity did not sign", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    const stranger = generateMeshIdentityKeyPair();
+    let taken = 0;
+    const failure = await failureOf(
+      openInitiator(a.transport, stranger.publicKey, {
+        takeTicket: () => {
+          taken += 1;
+          return TEST_TICKET;
+        },
+      }).opening,
+    );
+    expect({ failure, taken }).toEqual({ failure: "identity_refused", taken: 0 });
+  });
+
+  it("is never taken for the pinned identity's own certificate once it has expired", async () => {
+    const pinned = pinnedResponder(NOW - 1);
+    const { a, b } = memoryTransportPair();
+    serveResponder(b.transport, { ...pinned, features: 0 });
+    let taken = 0;
+    const failure = await failureOf(
+      openInitiator(a.transport, pinned.identity.publicKey, {
+        takeTicket: () => {
+          taken += 1;
+          return TEST_TICKET;
+        },
+      }).opening,
+    );
+    expect({ failure, taken }).toEqual({ failure: "certificate_expired", taken: 0 });
+  });
+
+  it("is presented as none when it is not the size a first message carries", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    let presented: Uint8Array | undefined = TEST_TICKET;
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        presented = served.ticket;
+      },
+    });
+    await openInitiator(a.transport, pinned.identity.publicKey, {
+      takeTicket: () => TEST_TICKET.slice(1),
+    }).opening;
+    expect(presented).toBeUndefined();
+  });
+
+  it("is kept from a notice only when it is the size a first message carries", async () => {
+    const pinned = pinnedResponder();
+    const { a, b } = memoryTransportPair();
+    const heard = initiatorHooks();
+    serveResponder(b.transport, {
+      ...pinned,
+      features: 0,
+      afterHandshake: (served) => {
+        const short = `ticket ${Base64Url.encode(TEST_TICKET.slice(1))}`;
+        for (const notice of [short, "ticket not base64url!", TEST_TICKET_NOTICE]) {
+          served.channel.open("control", new TextEncoder().encode(notice), {
+            data: () => {},
+            end: () => {},
+            reset: () => {},
+            credit: () => {},
+          });
+        }
+      },
+    });
+    await openInitiator(a.transport, pinned.identity.publicKey, { hooks: heard }).opening;
+    await heard.ticket;
+    expect(heard.heard.tickets).toEqual([TEST_TICKET]);
   });
 });
 

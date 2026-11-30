@@ -2,7 +2,7 @@
 import type * as NodeHttp from "node:http";
 import type * as NodeStream from "node:stream";
 
-import { MESH_CHANNEL_PROTOCOL } from "@t3tools/contracts";
+import { MESH_CHANNEL_PROTOCOL, MESH_CHANNEL_RESUME } from "@t3tools/contracts";
 import { createMeshRecordReader, MESH_MAX_RECORD_BYTES } from "@t3tools/shared/mesh/channel";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -44,30 +44,21 @@ const MESH_WEBSOCKET_CLOSE = {
   channelViolation: 1008,
 } as const;
 
-/** The second subprotocol a page offers to present a resumption ticket, as `t3-mesh-ticket.<ticket>`. */
-const MESH_WEBSOCKET_TICKET_PREFIX = "t3-mesh-ticket.";
-const TICKET = /^[A-Za-z0-9_-]+$/u;
-
 /**
- * What `header` (`Sec-WebSocket-Protocol`) offers when it is exactly `t3-mesh`, optionally with one `t3-mesh-ticket.<ticket>`: the ticket, if any, which a page cannot send as a header. Any other set has no offer and is refused. The responder selects only `t3-mesh`, so a ticket is never echoed.
+ * What `header` (`Sec-WebSocket-Protocol`) offers when it is exactly `t3-mesh`, optionally with `t3-mesh-resume`, which a page cannot send as a header: whether the upgrade is resuming. Any other set has no offer and is refused, an earlier build's `t3-mesh-ticket.<ticket>` included. The responder selects only `t3-mesh`.
  */
 export function meshWebSocketOffer(
   header: string | undefined,
-): { readonly ticket: string | undefined } | undefined {
+): { readonly resuming: boolean } | undefined {
   if (header === undefined) return undefined;
   let mesh = false;
-  let ticket: string | undefined;
+  let resuming = false;
   for (const offered of header.split(",").map((protocol) => protocol.trim())) {
     if (offered === MESH_CHANNEL_PROTOCOL && !mesh) mesh = true;
-    else if (
-      offered.startsWith(MESH_WEBSOCKET_TICKET_PREFIX) &&
-      ticket === undefined &&
-      TICKET.test(offered.slice(MESH_WEBSOCKET_TICKET_PREFIX.length))
-    ) {
-      ticket = offered.slice(MESH_WEBSOCKET_TICKET_PREFIX.length);
-    } else return undefined;
+    else if (offered === MESH_CHANNEL_RESUME && !resuming) resuming = true;
+    else return undefined;
   }
-  return mesh ? { ticket } : undefined;
+  return mesh ? { resuming } : undefined;
 }
 
 // One whole record per message at most, never `permessage-deflate` (ciphertext does not compress), and text delivered unchecked so every text message is refused the same way, with 1003.

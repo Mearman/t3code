@@ -1,4 +1,6 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import {
@@ -6,6 +8,7 @@ import {
   createMeshRecordReader,
   decodeMeshFeatures,
   MESH_FEATURE_KEEPALIVE,
+  MESH_TICKET_BYTES,
   type MeshChannel,
   meshRecord,
   parseMeshCertificate,
@@ -61,9 +64,13 @@ export interface MeshInitiatorOptions {
   /** The responder takes no new streams on this channel. Runs before the initiator retires it (which happens even if this throws), so the caller can drop the channel before waiting requests, woken by the retirement, ask `waitForMeshStream`'s `fresh` for another. The retired channel closes itself once its last stream ends. */
   readonly onDrain: () => void;
   /**
-   * A ticket the responder issued on this channel, for the caller to present when it opens the next one. Presenting it belongs to whoever opens the transport while a ticket travels outside the channel (an upgrade header, a WebSocket subprotocol).
+   * The ticket to present, read only once the certificate has verified as the pinned identity's, so it goes to no other machine. It rides encrypted in the first handshake message, and a ticket is single use, so the store gives it up as it is taken. Undefined to present none.
    */
-  readonly onTicket: (ticket: string) => void;
+  readonly takeTicket?: () => Uint8Array | undefined;
+  /**
+   * A ticket the responder issued on this channel, for the caller to hand back through `takeTicket` when it opens the next channel to the same identity. Whoever opens that transport also marks it as resuming (`t3-mesh-resume`), so a full anonymous pool lets it wait for its first message.
+   */
+  readonly onTicket: (ticket: Uint8Array) => void;
   /** The route missed too many keepalives in a row; the channel closes right after. */
   readonly onMissed: () => void;
   /** Runs once when an established channel closes, with the violation that closed it, or nothing. */
@@ -229,7 +236,8 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
         );
       }
       phase = { step: "reply", nk };
-      write(meshRecord(nk.writeFirst()));
+      const ticket = options.takeTicket?.();
+      write(meshRecord(nk.writeFirst(ticket?.length === MESH_TICKET_BYTES ? ticket : undefined)));
     };
 
     const readReply = (nk: NkInitiator, record: Uint8Array) => {
@@ -280,8 +288,12 @@ export function openMeshInitiator(options: MeshInitiatorOptions): Promise<MeshCh
                 }
               });
             } else if (notice.startsWith(TICKET_NOTICE)) {
-              const ticket = notice.slice(TICKET_NOTICE.length);
-              callHook(() => options.onTicket(ticket));
+              // Only a ticket of the size a first message carries is kept; anything else is noise.
+              const ticket = Base64Url.decode(notice.slice(TICKET_NOTICE.length));
+              if (Result.isSuccess(ticket) && ticket.success.length === MESH_TICKET_BYTES) {
+                const issued = ticket.success;
+                callHook(() => options.onTicket(issued));
+              }
             }
           }
           return undefined;

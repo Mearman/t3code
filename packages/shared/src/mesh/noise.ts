@@ -1,5 +1,4 @@
 import type { MeshPrimitives } from "./crypto.ts";
-import { MeshProtocolError } from "./errors.ts";
 import {
   createNkInitiatorCore,
   createNkResponderCore,
@@ -16,14 +15,19 @@ export {
   type NoiseTransport,
 } from "./noiseCore.ts";
 
-// Bump with any change to the handshake or framing, so mismatched peers fail at the first message.
+// Bump with any change to the handshake or framing that an earlier peer could misread, so mismatched
+// peers fail at the first message. A first message carrying a ticket needs none: an earlier
+// responder refuses its size outright, and the initiator, its ticket given up, sends none next time.
 const MESH_NOISE_PROLOGUE = new TextEncoder().encode("t3code-mesh/v1");
 const EMPTY = new Uint8Array(0);
 
 /** The side that knows the responder's static key in advance and sends first. */
 export interface NkInitiator {
-  /** `-> e, es`: the first handshake message. It carries no payload. */
-  writeFirst(): Uint8Array<ArrayBuffer>;
+  /**
+   * `-> e, es`: the first handshake message, carrying `payload` (empty by default) encrypted to the
+   * responder's static key.
+   */
+  writeFirst(payload?: Uint8Array): Uint8Array<ArrayBuffer>;
   /** `<- e, ee`: reads the reply, completing the handshake. */
   readSecond(message: Uint8Array): {
     readonly payload: Uint8Array;
@@ -40,13 +44,13 @@ export function createNkInitiatorWith(options: {
   readonly primitives?: MeshPrimitives;
 }): NkInitiator {
   const core = createNkInitiatorCore({ prologue: MESH_NOISE_PROLOGUE, ...options });
-  return { writeFirst: () => core.writeFirst(EMPTY), readSecond: core.readSecond };
+  return { writeFirst: (payload = EMPTY) => core.writeFirst(payload), readSecond: core.readSecond };
 }
 
 /** The side holding the static key; it learns nothing about who the initiator is. */
 export interface NkResponder {
-  /** `-> e, es`: reads the first message, which must carry no payload. */
-  readFirst(message: Uint8Array): void;
+  /** `-> e, es`: reads the first message and returns its payload. */
+  readFirst(message: Uint8Array): Uint8Array;
   /** `<- e, ee`: the reply, completing the handshake. */
   writeSecond(payload?: Uint8Array): {
     readonly message: Uint8Array;
@@ -61,25 +65,9 @@ export function createNkResponderWith(options: {
   readonly primitives?: MeshPrimitives;
 }): NkResponder {
   const core = createNkResponderCore({ prologue: MESH_NOISE_PROLOGUE, ...options });
-  let rejected = false;
+  // A failed `readFirst` leaves the core out of order, so `writeSecond` is refused after it.
   return {
-    readFirst(message) {
-      if (core.readFirst(message).length > 0) {
-        rejected = true;
-        throw new MeshProtocolError({
-          reason: "unexpected_payload",
-          detail: "The first NK message carries no payload.",
-        });
-      }
-    },
-    writeSecond(payload = EMPTY) {
-      if (rejected) {
-        throw new MeshProtocolError({
-          reason: "handshake_order",
-          detail: "The handshake failed at its first message.",
-        });
-      }
-      return core.writeSecond(payload);
-    },
+    readFirst: core.readFirst,
+    writeSecond: (payload = EMPTY) => core.writeSecond(payload),
   };
 }
