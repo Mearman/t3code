@@ -41,7 +41,7 @@ export const MESH_TICKET_BYTES = 32;
  * responder decides what it may cost before any key agreement. Throws `MeshProtocolError` for any
  * size but an empty payload's or a ticket's.
  */
-export function meshFirstMessageCarriesTicket(first: Uint8Array): boolean {
+function meshFirstMessageCarriesTicket(first: Uint8Array): boolean {
   if (first.length === MESH_HANDSHAKE_MESSAGE_BYTES) return false;
   if (first.length === MESH_HANDSHAKE_MESSAGE_BYTES + MESH_TICKET_BYTES) return true;
   throw new MeshProtocolError({
@@ -147,14 +147,9 @@ const FEATURE_BYTES = 4;
 /**
  * The responder's handshake reply as a record's contents: its ephemeral key, the feature list and
  * the tag. An initiator that resumed tells this from a certificate by its size alone, so a reply
- * that grows must stay apart from every certificate's size (`MESH_CERTIFICATE_MIN_BYTES`).
+ * that grows must stay shorter than every certificate, which carries a signature of its own size.
  */
 export const MESH_REPLY_BYTES = NOISE_KEY_BYTES + FEATURE_BYTES + NOISE_TAG_BYTES;
-/**
- * Every certificate record is longer than a handshake reply, so an initiator that resumed tells
- * the two apart by size; a shorter record is refused unread as a certificate.
- */
-export const MESH_CERTIFICATE_MIN_BYTES = MESH_REPLY_BYTES + 1;
 
 function encodeFeatures(features: number): Uint8Array {
   const out = new Uint8Array(FEATURE_BYTES);
@@ -175,7 +170,7 @@ function decodeFeatures(payload: Uint8Array): number {
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 function parseCertificate(record: Uint8Array): unknown {
-  if (record.length > MESH_CERTIFICATE_MAX_BYTES || record.length < MESH_CERTIFICATE_MIN_BYTES) {
+  if (record.length > MESH_CERTIFICATE_MAX_BYTES) {
     return undefined;
   }
   try {

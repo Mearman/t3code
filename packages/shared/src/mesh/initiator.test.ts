@@ -8,12 +8,10 @@ import { vi } from "vite-plus/test";
 import { generateMeshIdentityKeyPair, generateNoiseKeyPair } from "./keys.testkit.ts";
 import {
   createMeshRecordReader,
-  MESH_CERTIFICATE_MIN_BYTES,
   MESH_FEATURE_KEEPALIVE,
   MESH_FEATURE_RESUME,
   MESH_REPLY_BYTES,
   MESH_SUPPORTED_FEATURES,
-  parseMeshCertificate,
 } from "./channel.ts";
 import { type MeshCrypto, nobleMeshCrypto, nobleMeshPrimitives } from "./crypto.ts";
 import {
@@ -355,9 +353,13 @@ describe("a resumption", () => {
     });
     if (started === undefined) throw new Error("no resumption");
     expect(meshEarlyFirstMessage(started.field)).toHaveLength(MESH_EARLY_FIRST_MESSAGE_BYTES);
-    // An earlier build's clear ticket, a padded spelling and a truncated one are no early message.
+    // An earlier build's clear ticket, a padded spelling, a truncated one and canonical fields of
+    // any other size (an empty-payload message among them) are no early message.
     for (const field of [
       Base64Url.encode(TEST_TICKET),
+      ...[48, MESH_EARLY_FIRST_MESSAGE_BYTES - 1, MESH_EARLY_FIRST_MESSAGE_BYTES + 1].map((size) =>
+        Base64Url.encode(new Uint8Array(size).fill(5)),
+      ),
       `${started.field}=`,
       started.field.slice(1),
       undefined,
@@ -412,6 +414,14 @@ describe("a resumption", () => {
           `ticket ${Base64Url.encode(TEST_TICKET.slice(1))} ${certificate(pinned)}`,
           `ticket ${ticket}`,
           `ticket ${ticket} ${certificate(other)}`,
+          // The pinned identity's, but for another static key than this channel's.
+          `ticket ${ticket} ${Base64Url.encode(
+            certificateRecordFor({
+              identityPrivateKey: pinned.identity.privateKey,
+              staticPublicKey: other.staticKey.publicKey,
+              notAfter: NOW + 60,
+            }).subarray(2),
+          )}`,
           `ticket ${ticket} ${certificate(pinned)} extra`,
           testTicketNotice(pinned),
         ]) {
@@ -509,8 +519,8 @@ describe("the reply and the certificate", () => {
   it("differ in size, so a resumed initiator tells them apart by size alone", () => {
     const pinned = pinnedResponder();
     expect(pinned.certificate.length - 2).toBeGreaterThan(MESH_REPLY_BYTES);
-    expect(MESH_CERTIFICATE_MIN_BYTES).toBe(MESH_REPLY_BYTES + 1);
-    expect(parseMeshCertificate(new Uint8Array(MESH_REPLY_BYTES))).toBeUndefined();
+    // Every certificate carries its Ed25519 signature in base64url, alone longer than a reply.
+    expect(Base64Url.encode(new Uint8Array(64)).length).toBeGreaterThan(MESH_REPLY_BYTES);
   });
 });
 
