@@ -80,7 +80,7 @@ export class MeshChannelError extends Schema.TaggedError<MeshChannelError>()("Me
 
 const channelError = (failure: MeshChannelFailure) => new MeshChannelError({ failure });
 const isMeshChannelError = Schema.is(MeshChannelError);
-/** A responder full before it read anything: an early first message it got is still unspent. */
+/** A 503: the responder keeps a good ticket it answered so, and the initiator keeps it too. */
 const isBusy = (error: unknown) => isMeshChannelError(error) && error.failure === "busy";
 
 // The most specific failure across a route's addresses is the one reported.
@@ -104,12 +104,11 @@ interface DialHooks {
   readonly onClosed: (channel: MeshChannel) => void;
   /** The channel takes no new streams: requests from now on need a fresh one. */
   readonly onDrain: () => void;
-  /**
-   * The ticket to present, taken only once the certificate has verified, inside the channel; the
-   * upgrade is marked as resuming when there is one to take.
-   */
+  /** The early first message this upgrade carries, built from a kept ticket, if any. */
   readonly resumption: ReturnType<typeof startMeshResumption>;
   readonly onTicket: (resumption: MeshResumption) => void;
+  /** The connection is up, so the upgrade, and any early first message in it, goes out now. */
+  readonly onSent: () => void;
   /** The channel missed too many keepalives in a row; it is closed after this. */
   readonly onMissed: (url: string) => void;
   /** Runs `tick` every `ms` until the returned cancel runs. */
@@ -178,6 +177,12 @@ const dial = (url: string, route: MeshRoute, nowSeconds: number, hooks: DialHook
       fail("unreachable"),
     );
     request.on("error", () => fail("unreachable"));
+    // Node writes the request as soon as the connection is up, TLS included.
+    request.on("socket", (socket) => {
+      const event = target.protocol === "https:" ? "secureConnect" : "connect";
+      if (socket.connecting) socket.once(event, hooks.onSent);
+      else hooks.onSent();
+    });
     // A 404 is a server with no channel route, or one with linking off; a 503 is full for now.
     request.on("response", (response) => {
       response.resume();
@@ -317,13 +322,14 @@ const makeMeshChannels = (options: {
   const establish = async (
     route: MeshRoute,
     key: string,
-    hooks: Omit<DialHooks, "resumption" | "onTicket" | "onMissed" | "every" | "after">,
+    hooks: Omit<DialHooks, "resumption" | "onTicket" | "onSent" | "onMissed" | "every" | "after">,
   ) => {
     const failures: Array<MeshChannelFailure> = [];
     for (const url of route.urls) {
       try {
-        // Single use: taken as the upgrade carries it, and given back only when the responder was
-        // full before reading it; past its certificate's expiry it is dropped.
+        // Single use: taken for the upgrade, and given back only when that upgrade never went out
+        // (no connection) or was answered 503, as the responder keeps it then; dropped after
+        // anything else, and once its certificate has expired.
         const kept = tickets.get(key);
         const resumption =
           kept?.url === url
@@ -335,9 +341,13 @@ const makeMeshChannels = (options: {
             : undefined;
         if (resumption !== undefined || (kept !== undefined && kept.url === url))
           tickets.delete(key);
+        let sent = false;
         const dialled = dial(url, route, options.nowSeconds(), {
           ...hooks,
           resumption,
+          onSent: () => {
+            sent = true;
+          },
           onTicket: (issued) => tickets.set(key, { resumption: issued, url }),
           every: options.every,
           after: options.after,
@@ -351,7 +361,7 @@ const makeMeshChannels = (options: {
           if (
             kept !== undefined &&
             resumption !== undefined &&
-            isBusy(error) &&
+            (!sent || isBusy(error)) &&
             !tickets.has(key)
           ) {
             tickets.set(key, kept);
