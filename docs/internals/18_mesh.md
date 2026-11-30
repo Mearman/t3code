@@ -186,13 +186,16 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   shows the channel itself works, where a handshake shows only that the address takes new ones. The
   check says nothing about price, since its time includes the machine answering, and counts as
   failed only when it goes unanswered: a stream the channel refuses, full here or draining there,
-  says nothing about the route. Prices come from handshakes alone. A route's price is the median of
-  its last three, and it is compared with another only once three back it, so neither a lone slow
-  first sample nor one outlier later moves the active route; a route already priced takes two
-  agreeing samples to change, a new one three. The open channel's route is priced first from the
-  budget, ahead of the others, while it is short of those three, after a network change and again
-  every few intervals, so a path that degrades under a long-lived channel is left. Each kind of
-  route can add a standing cost, which is how a relay route
+  says nothing about the route. A handshake over the open channel's route that fails counts against
+  the route only when nothing shows that channel alive: its check this round unanswered or refused,
+  and no keepalives on it. Otherwise it is only new connections that fail, as when the machine's
+  handshake slots are taken, and the working channel stays. Prices come from handshakes alone. A
+  route's price is the median of its last three, and it is compared with another only once three
+  back it, so neither a lone slow first sample nor one outlier later moves the active route; a route
+  already priced takes two agreeing samples to change, a new one three. The open channel's route is
+  priced first from the budget, ahead of the others, while it is short of those three, after a
+  network change and again every few intervals, so a path that degrades under a long-lived channel
+  is left. Each kind of route can add a standing cost, which is how a relay route
   ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
 - **Busy answers.** A machine that answers that it is full was reached, but anything that holds the
   address can answer that, so only a few busy answers in a row count as reaching it; after that each
@@ -205,9 +208,9 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   takes new requests at once, and a channel over the down route is closed, so requests stuck on it
   fail rather than hang. A channel whose keepalives go unanswered marks its route down the same way,
   at once. A down route is measured or dialled again only after a longer wait, except that when
-  every route is down a request may still try the one it tried least recently, at most once a
-  measuring interval, so a machine whose only route comes back is reached without waiting out the
-  longer wait.
+  every route is down a request may still try the one it tried least recently, at most one such dial
+  a measuring interval for the machine, so a machine whose route comes back is reached without
+  waiting out the longer wait.
 - **Channels end.** The machine closes an idle channel, and at an anonymous channel's lifetime it
   drains it: no new streams, a grace for open ones, then close. A drain is not a failed route: the
   draining channel stops taking requests, the ones on it finish, and the next request opens a new
@@ -229,8 +232,11 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
 - **Clock.** Routes are scheduled on a monotonic clock, so a wall clock step neither stalls
   measuring nor blocks a switch.
 - **Known limits.** A request already riding a route that went dark fails once the channel's
-  keepalives go unanswered; with a responder that offers no keepalive it waits until the channel's
-  check times out twice. Addresses that completed a handshake are kept in memory only. Only the
+  keepalives go unanswered. With a responder that offers no keepalive it waits for two failed
+  measurements: the channel's check timing out, or, while the channel is full and the check has no
+  stream, a handshake to its address failing ([#84](https://github.com/Mearman/t3code/issues/84)).
+  A full channel to such a responder whose address stops taking new connections, though the channel
+  works, is then closed too. Addresses that completed a handshake are kept in memory only. Only the
   server routes so far; browsers and the mobile app cannot open the channel
   ([#79](https://github.com/Mearman/t3code/issues/79)).
 
