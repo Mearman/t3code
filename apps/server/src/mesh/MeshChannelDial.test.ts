@@ -300,10 +300,12 @@ it.effect("an open channel outlives the dial deadline and keeps serving", () =>
       yield* a.channels.setRoutes(() => [entry]);
       const fingerprint = meshIdentityFingerprint(identity.publicKey);
       yield* a.channels.open(fingerprint, "Box");
+      const channel = [...proxy.sockets];
       yield* TestClock.adjust(Duration.sum(DIAL_DEADLINE, Duration.seconds(1)));
       yield* settle;
       yield* a.channels.open(fingerprint, "Box");
-      expect(proxy.connections()).toBe(1);
+      // The first channel is still open; route measuring may have timed a handshake beside it.
+      expect(channel.some((socket) => socket.destroyed)).toBe(false);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

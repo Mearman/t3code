@@ -212,8 +212,8 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   drains it: no new streams, a grace for open ones, then close. A drain is not a failed route: the
   draining channel stops taking requests, the ones on it finish, and the next request opens a new
   channel at the best route. Measuring never opens a channel to keep. Only a request's dial presents
-  a resumption ticket; a measurement never spends one, so measuring cannot move a channel between
-  the machine's pools.
+  a resumption ticket, and only at the address that earned it; a measurement never spends one, so
+  measuring cannot move a channel between the machine's pools.
 - **Network changes.** When discovery sees the interfaces change, each in-use machine is measured
   again at once, the switch delay is lifted until the next deliberate switch (a failover meanwhile
   leaves it lifted), and one failed measurement marks a route down. With discovery off, a dead route
