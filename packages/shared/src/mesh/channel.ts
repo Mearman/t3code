@@ -244,11 +244,11 @@ export interface MeshChannel {
   readonly closed: boolean;
   /** Streams open in either direction. */
   readonly streams: number;
-  /** Open, with as many streams of this side's own as the cap allows each side, so `open` would meet the peer's refusal. The peer's streams count against its own cap, not this one. */
+  /** Open, with as many streams of this side's own as the cap allows each side, so `open` would be refused here (`stream_limit`) before anything is sent. The peer's streams count against its own cap, not this one. */
   readonly full: boolean;
   /** Whether `retire` has run: this side opens no new stream here, though the streams it has go on. */
   readonly retired: boolean;
-  /** Opens no new stream from now on, as after the responder's drain notice, and wakes every `whenStreamFreed` waiter so it moves to a fresh channel. */
+  /** Opens no new stream from now on, as after the responder's drain notice, and wakes every `whenStreamFreed` waiter so it moves to a fresh channel. The channel closes itself once it holds no stream, at once if it holds none now. */
   retire(): void;
   /**
    * Resolves when one of this side's streams goes (all of them do when it closes), when the channel retires, when `wakeStreamWaiters` runs, or once `signal` aborts (at once if it already has, or the channel has closed or retired), leaving nothing behind on the signal or the channel. Others woken with the caller may take the room first, so the caller checks `full` again and opens in the same turn.
@@ -332,6 +332,11 @@ export function createMeshChannel(options: {
   const forgetStream = (streamId: number) => {
     handlers.delete(streamId);
     if (ownStreams.delete(streamId)) wakeStreamWaiters();
+    closeIfRetiredAndEmpty();
+  };
+  // A retired channel carries only the streams it had, so it ends with the last of them.
+  const closeIfRetiredAndEmpty = () => {
+    if (retired && handlers.size === 0) close(undefined);
   };
   // A stream both sides have ended no longer holds its slot in the mux, so it goes here too.
   const forgetIfDone = (streamId: number) => {
@@ -429,6 +434,7 @@ export function createMeshChannel(options: {
     retire() {
       retired = true;
       wakeStreamWaiters();
+      closeIfRetiredAndEmpty();
     },
     whenStreamFreed: (signal) =>
       new Promise<void>((resolve) => {

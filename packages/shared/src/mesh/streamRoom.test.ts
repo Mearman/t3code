@@ -184,6 +184,24 @@ describe("a channel's room for streams", () => {
     expect(initiator.full).toBe(true);
   });
 
+  it("lets an aborted waiter go from the channel, so a channel never woken holds none", async () => {
+    const { initiator } = channelPair();
+    fill(initiator);
+    const deleted = vi.spyOn(Set.prototype, "delete");
+    try {
+      const abort = new AbortController();
+      const freed = initiator.whenStreamFreed(abort.signal);
+      const before = deleted.mock.calls.length;
+      // The signal's listeners run inside `abort`, so the count is read before anything else runs.
+      abort.abort();
+      const during = deleted.mock.calls.length - before;
+      await freed;
+      expect(during).toBe(1);
+    } finally {
+      deleted.mockRestore();
+    }
+  });
+
   it("frees a waiter whose signal aborts, or had already aborted", async () => {
     const { initiator } = channelPair();
     fill(initiator);
@@ -213,6 +231,28 @@ describe("a channel's room for streams", () => {
 });
 
 describe("a retired channel", () => {
+  it("closes at once when it holds no stream, and otherwise once its last stream ends", async () => {
+    const empty = channelPair().initiator;
+    empty.retire();
+    expect(empty.closed).toBe(true);
+
+    const pair = channelPair({ endBack: true });
+    const [kept, reset] = [
+      pair.initiator.open("http", EMPTY, silent),
+      pair.initiator.open("http", EMPTY, silent),
+    ];
+    await pair.accepted(2);
+    pair.initiator.retire();
+    pair.initiator.reset(reset, "cancel");
+    expect(pair.initiator.closed).toBe(false);
+    const peerRead = pair.peerReadEnd();
+    pair.initiator.end(kept);
+    await peerRead;
+    const freed = pair.initiator.whenStreamFreed();
+    await freed;
+    expect(pair.initiator.closed).toBe(true);
+  });
+
   it("opens no new stream, wakes its waiters, and keeps the streams it has", async () => {
     const { initiator } = channelPair();
     const ids = fill(initiator);
@@ -292,16 +332,24 @@ describe("waiting for a stream", () => {
     expect(await waiting).toBe(fresh);
   });
 
-  it("refuses a fresh channel that takes no new streams, rather than wait on it for ever", async () => {
+  it("refuses a full fresh channel that takes no new streams, rather than spin on it for ever", async () => {
     const retired = channelPair().initiator;
+    fill(retired);
     retired.retire();
+    let asked = 0;
     await expect(
       waitForMeshStream({
         current: () => undefined,
-        fresh: () => Promise.resolve(retired),
+        fresh: () => {
+          asked += 1;
+          // A second ask means the loop went round on the retired channel instead of ending.
+          if (asked > 1) return Promise.reject(new Error("asked for a fresh channel again"));
+          return Promise.resolve(retired);
+        },
         open: opener,
       }),
     ).rejects.toMatchObject({ reason: "channel_closed" });
+    expect({ full: retired.full, asked }).toEqual({ full: true, asked: 1 });
   });
 
   it("lets only as many woken waiters open as there is room, the rest waiting on", async () => {

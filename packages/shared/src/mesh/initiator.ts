@@ -58,7 +58,7 @@ export interface MeshInitiatorOptions {
   readonly crypto: MeshCrypto;
   /** Runs `tick` every `ms` until the returned cancel runs; it paces keepalives. */
   readonly every: (ms: number, tick: () => void) => () => void;
-  /** The responder takes no new streams on this channel: the initiator has already retired it, so `waitForMeshStream` moves waiting requests to a fresh one. */
+  /** The responder takes no new streams on this channel. Runs before the initiator retires it (which happens even if this throws), so the caller can drop the channel before waiting requests, woken by the retirement, ask `waitForMeshStream`'s `fresh` for another. The retired channel closes itself once its last stream ends. */
   readonly onDrain: () => void;
   /**
    * A ticket the responder issued on this channel, for the caller to present when it opens the next one. Presenting it belongs to whoever opens the transport while a ticket travels outside the channel (an upgrade header, a WebSocket subprotocol).
