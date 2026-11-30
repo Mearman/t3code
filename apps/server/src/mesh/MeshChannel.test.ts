@@ -1,6 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - A tap sees what the network sees.
+import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeTimers from "node:timers";
+import * as NodeTls from "node:tls";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import {
@@ -990,6 +992,113 @@ it.effect("a ticket whose upgrade never went out is offered on the next", () =>
       expect(m.early()).toEqual([false, true]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/**
+ * An https route to `url`: TLS ends here with the localhost fixture certificate, trusted for the
+ * scope, and the plaintext goes on to `url`. While `breaking`, a connection is accepted and then
+ * closed before TLS completes, so the client's TCP connect succeeds and its TLS handshake fails.
+ */
+const tlsTap = (url: string) =>
+  Effect.acquireRelease(
+    Effect.promise(async () => {
+      const target = new URL(url);
+      const certificate = NodeFS.readFileSync(
+        new URL("../peer/fixtures/localhost-cert.pem", import.meta.url),
+        "utf8",
+      );
+      const defaults = NodeTls.getCACertificates("default");
+      NodeTls.setDefaultCACertificates([...defaults, certificate]);
+      const upgrades: Array<string> = [];
+      const sockets = new Set<NodeNet.Socket>();
+      const keep = (socket: NodeNet.Socket) => {
+        sockets.add(socket);
+        socket.on("error", () => {});
+        socket.on("close", () => sockets.delete(socket));
+      };
+      const tls = NodeTls.createServer(
+        {
+          key: NodeFS.readFileSync(new URL("../peer/fixtures/localhost-key.pem", import.meta.url)),
+          cert: certificate,
+        },
+        (client) => {
+          const upstream = NodeNet.connect(Number(target.port), target.hostname);
+          keep(client);
+          keep(upstream);
+          client.on("close", () => upstream.destroy());
+          upstream.on("close", () => client.destroy());
+          client.once("data", (chunk: Buffer) => upgrades.push(chunk.toString("latin1")));
+          client.pipe(upstream);
+          upstream.pipe(client);
+        },
+      );
+      const state = { breaking: false };
+      const server = NodeNet.createServer((raw) => {
+        keep(raw);
+        if (state.breaking) raw.destroy();
+        else tls.emit("connection", raw);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      return { url: `https://127.0.0.1:${port}/`, upgrades, sockets, state, server, defaults };
+    }),
+    (tap) =>
+      Effect.sync(() => {
+        for (const socket of tap.sockets) socket.destroy();
+        tap.server.close();
+        NodeTls.setDefaultCACertificates(tap.defaults);
+      }),
+  );
+
+it.effect(
+  "a ticket whose https upgrade failed in TLS, before it went out, is offered on the next",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const identity = generateMeshIdentityKeyPair();
+        const b = yield* serveMachine({
+          descriptor: withIdentity(box, identity),
+          proof: identity,
+          channel: certified(identity, box.environmentId),
+        });
+        const tap = yield* tlsTap(b.url);
+        const a = yield* linking;
+        const entry = yield* entryFor(box, identity, tap.url);
+        yield* a.channels.setRoutes(() => [{ ...entry, urls: [tap.url] }]);
+        const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
+        const session = yield* b.auth.issueMcpClientSession({
+          label: "T3 Code · Laptop",
+          access: "read-only",
+          peerLink: true,
+          client: { deviceType: "bot" },
+        });
+        const authenticated = () =>
+          meshFetch(`${meshOriginFor(entry.fingerprint)}/test/authenticated`, {
+            headers: { authorization: `Bearer ${session.token}` },
+          }).then(
+            (response) => response.status,
+            () => 0,
+          );
+        expect(yield* Effect.promise(authenticated)).toBe(200);
+        // The ticket notice has crossed once a second request on the channel is answered.
+        expect(yield* Effect.promise(authenticated)).toBe(200);
+        // TCP connects, TLS fails: the upgrade, and the early message in it, never went out. The
+        // first request may fail on the dropped channel instead, so a second one certainly dials.
+        tap.state.breaking = true;
+        for (const socket of tap.sockets) socket.destroy();
+        expect(yield* Effect.promise(authenticated)).toBe(0);
+        expect(yield* Effect.promise(authenticated)).toBe(0);
+        tap.state.breaking = false;
+        expect(yield* Effect.promise(authenticated)).toBe(200);
+        const early = tap.upgrades.map(
+          (upgrade) =>
+            meshEarlyFirstMessage(/t3-mesh-ticket: ([A-Za-z0-9_-]+)/iu.exec(upgrade)?.[1]) !==
+            undefined,
+        );
+        expect(early).toEqual([false, true]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("a ticket whose upgrade was answered any other way is never offered again", () =>
