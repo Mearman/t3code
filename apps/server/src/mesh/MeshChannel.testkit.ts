@@ -628,7 +628,12 @@ export const rawChannel = (
                 },
                 onClose: () => socket.destroy(),
               });
-              const opened = { status: undefined, channel, transport, features: handshake.features };
+              const opened = {
+                status: undefined,
+                channel,
+                transport,
+                features: handshake.features,
+              };
               // An initiator that can resume says so, as the shared initiator does. The channel is
               // handed over once the responder has refused the notice, so a test that steps the
               // clock next never has the notice's activity land after its step.
