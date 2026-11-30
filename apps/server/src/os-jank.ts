@@ -11,6 +11,7 @@ import {
   setWindowsPath,
   WindowsShellEnvironment,
 } from "@t3tools/shared/shell";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -41,6 +42,13 @@ const LOGIN_SHELL_ENV_NAMES = [
 ] as const;
 const LOGIN_SHELL_TIMEOUT = Duration.seconds(5);
 const SLOW_LOGIN_SHELL_TIMEOUT_MS = 20_000;
+const FIRST_PATH_RETRY_DELAY = Duration.seconds(30);
+const MAX_PATH_RETRY_DELAY = Duration.minutes(5);
+
+/** Whether the server started without the login shell's PATH, because no shell answered `fixPath`. */
+export const LoginShellPathUnread = Context.Reference<boolean>("t3/os-jank/LoginShellPathUnread", {
+  defaultValue: () => false,
+});
 
 function readSlowLoginShellEnvironment(shell: string): Partial<Record<string, string>> {
   return readEnvironmentFromLoginShell(shell, LOGIN_SHELL_ENV_NAMES, (file, args, options) =>
@@ -94,7 +102,8 @@ function applyLoginShellEnvironment(
   }
 }
 
-function hydratePosixPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): void {
+/** Applies the login shell's environment to `env`, and says whether a shell gave a PATH. */
+function hydratePosixPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean {
   let shellEnvironment: Partial<Record<string, string>> = {};
   let waitedForSlowShell = false;
   for (const shell of listLoginShellCandidates(platform, env.SHELL)) {
@@ -124,6 +133,7 @@ function hydratePosixPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): vo
   const launchctlPath =
     platform === "darwin" && !shellEnvironment.PATH ? readPathFromLaunchctl() : undefined;
   applyLoginShellEnvironment(env, platform, shellEnvironment, launchctlPath);
+  return Boolean(shellEnvironment.PATH);
 }
 
 export function hydratePosixHome(
@@ -138,15 +148,16 @@ export function hydratePosixHome(
   }
 }
 
+/** Repairs the server's PATH at startup. True when a login shell was asked for it and none gave one. */
 export const fixPath = Effect.fn("fixPath")(function* (options?: {
   readonly shellEnvironmentPrepared?: boolean | undefined;
-}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+}): Effect.fn.Return<boolean, never, FileSystem.FileSystem | Path.Path> {
   const platform = yield* HostProcess.Platform;
   const env = yield* HostProcess.Environment;
 
   if (platform === "win32") {
     // Desktop already populated the child env; repeating PowerShell probes costs seconds.
-    if (options?.shellEnvironmentPrepared === true) return;
+    if (options?.shellEnvironmentPrepared === true) return false;
     const repairedEnvironment = yield* resolveWindowsEnvironment(env).pipe(
       Effect.catchDefect((defect) =>
         Effect.sync(() => {
@@ -163,10 +174,10 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
         env[key] = value;
       }
     }
-    return;
+    return false;
   }
 
-  if (platform !== "darwin" && platform !== "linux") return;
+  if (platform !== "darwin" && platform !== "linux") return false;
 
   yield* Effect.sync(() => hydratePosixHome(env)).pipe(
     Effect.catchDefect((defect) =>
@@ -175,18 +186,20 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
       }),
     ),
   );
-  if (options?.shellEnvironmentPrepared === true) return;
-  yield* Effect.sync(() => hydratePosixPath(env, platform)).pipe(
+  if (options?.shellEnvironmentPrepared === true) return false;
+  const read = yield* Effect.sync(() => hydratePosixPath(env, platform)).pipe(
     Effect.catchDefect((defect) =>
       Effect.sync(() => {
         logPathHydrationWarning("Failed to hydrate PATH from the user environment.", defect);
+        return false;
       }),
     ),
   );
+  return !read;
 });
 
 const readLoginShellOutput = Effect.fn("readLoginShellOutput")(
-  function* (shell: string) {
+  function* (shell: string, _timeout: Duration.Duration) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const child = yield* spawner.spawn(
       ChildProcess.make(
@@ -213,20 +226,22 @@ const readLoginShellOutput = Effect.fn("readLoginShellOutput")(
     return "";
   },
   Effect.scoped,
-  Effect.timeoutOption(LOGIN_SHELL_TIMEOUT),
+  (effect, _shell, timeout) => Effect.timeoutOption(effect, timeout),
 );
 
 // Runs even when the desktop prepared the environment: that capture was taken
 // once at launch. Only the user's own shell counts; a fallback shell's PATH is
-// not their environment. Failure leaves PATH alone.
-export const refreshPathFromLoginShell = Effect.fn("refreshPathFromLoginShell")(function* () {
+// not their environment. Failure leaves PATH alone. True when the shell gave a PATH.
+export const refreshPathFromLoginShell = Effect.fn("refreshPathFromLoginShell")(function* (
+  timeout: Duration.Duration = LOGIN_SHELL_TIMEOUT,
+) {
   const platform = yield* HostProcess.Platform;
-  if (platform !== "darwin" && platform !== "linux") return;
+  if (platform !== "darwin" && platform !== "linux") return false;
   const env = yield* HostProcess.Environment;
   const [shell] = listLoginShellCandidates(platform, env.SHELL);
-  if (!shell) return;
+  if (!shell) return false;
 
-  const output = yield* readLoginShellOutput(shell).pipe(
+  const output = yield* readLoginShellOutput(shell, timeout).pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning(`Failed to read PATH from login shell ${shell}.`, cause).pipe(
         Effect.as(Option.some("")),
@@ -235,15 +250,30 @@ export const refreshPathFromLoginShell = Effect.fn("refreshPathFromLoginShell")(
   );
   if (Option.isNone(output)) {
     yield* Effect.logWarning(
-      `Timed out reading PATH from login shell ${shell} after ${Duration.format(LOGIN_SHELL_TIMEOUT)}; PATH is unchanged.`,
+      `Timed out reading PATH from login shell ${shell} after ${Duration.format(timeout)}; PATH is unchanged.`,
     );
-    return;
+    return false;
   }
   const shellEnvironment = extractEnvironmentValues(output.value, LOGIN_SHELL_ENV_NAMES);
   if (shellEnvironment.PATH) {
     applyLoginShellEnvironment(env, platform, shellEnvironment);
-  } else {
-    yield* Effect.logWarning(`Login shell ${shell} printed no PATH; PATH is unchanged.`);
+    return true;
+  }
+  yield* Effect.logWarning(`Login shell ${shell} printed no PATH; PATH is unchanged.`);
+  return false;
+});
+
+/**
+ * Returns once the login shell has given its PATH, applied to the server's environment. A shell that
+ * could not answer at startup is usually waiting for a busy machine, so it is asked again, less
+ * often each time, for as long as it takes.
+ */
+export const awaitLoginShellPath = Effect.fn("awaitLoginShellPath")(function* () {
+  let delay = FIRST_PATH_RETRY_DELAY;
+  for (;;) {
+    yield* Effect.sleep(delay);
+    if (yield* refreshPathFromLoginShell(Duration.millis(SLOW_LOGIN_SHELL_TIMEOUT_MS))) return;
+    delay = Duration.min(Duration.times(delay, 2), MAX_PATH_RETRY_DELAY);
   }
 });
 

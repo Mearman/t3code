@@ -60,12 +60,13 @@ effectIt.effect("hydrates PATH when the desktop handoff is absent", () =>
       Effect.gen(function* () {
         const env: NodeJS.ProcessEnv = { SHELL: "/bin/bash", PATH: "/usr/bin" };
 
-        yield* fixPath().pipe(
+        const unread = yield* fixPath().pipe(
           Effect.provideService(HostProcess.Platform, "linux"),
           Effect.provideService(HostProcess.Environment, env),
           Effect.provide(NodeServices.layer),
         );
 
+        assert.equal(unread, false);
         assert.equal(probe.mock.calls.length, 1);
         assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
       }),
@@ -112,7 +113,7 @@ effectIt.effect("waits longer for only one hung login shell", () =>
       Effect.gen(function* () {
         const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
 
-        yield* fixPath().pipe(
+        const unread = yield* fixPath().pipe(
           Effect.provideService(HostProcess.Platform, "linux"),
           Effect.provideService(HostProcess.Environment, env),
           Effect.provide(NodeServices.layer),
@@ -121,6 +122,7 @@ effectIt.effect("waits longer for only one hung login shell", () =>
         const timeouts = probe.mock.calls.map(([, , options]) => options?.timeout);
         assert.equal(timeouts.filter((timeout) => (timeout ?? 0) > 5_000).length, 1);
         assert.equal(env.PATH, "/usr/bin");
+        assert.equal(unread, true);
       }),
     (probe) => Effect.sync(() => probe.mockRestore()),
   ),
