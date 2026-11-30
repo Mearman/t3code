@@ -628,11 +628,20 @@ export const rawChannel = (
                 },
                 onClose: () => socket.destroy(),
               });
-              // An initiator that can resume says so, as the shared initiator does.
+              const opened = { status: undefined, channel, transport, features: handshake.features };
+              // An initiator that can resume says so, as the shared initiator does. The channel is
+              // handed over once the responder has refused the notice, so a test that steps the
+              // clock next never has the notice's activity land after its step.
               if ((handshake.features & MESH_FEATURE_RESUME) !== 0 && options.announce !== false) {
-                channel.open("control", new TextEncoder().encode(RESUME_NOTICE), silentHandlers);
+                channel.open("control", new TextEncoder().encode(RESUME_NOTICE), {
+                  ...silentHandlers,
+                  reset: () => done(opened),
+                });
+                // A channel that ends first is handed over as it is, for the test to see it closed.
+                socket.once("close", () => settled || done(opened));
+              } else {
+                done(opened);
               }
-              done({ status: undefined, channel, transport, features: handshake.features });
             }
           };
           const onBytes = (bytes: Uint8Array) => {
