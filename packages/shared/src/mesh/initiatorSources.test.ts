@@ -4,7 +4,7 @@ import * as NodeModule from "node:module";
 
 import { describe, expect, it } from "@effect/vitest";
 
-// The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, so nothing it imports, however indirectly, may use them. Every key either side of the channel draws comes from the function the platform passes in; `meshSources.test.ts` holds what any mesh module may take from noble. Comments and string contents are stripped first, so prose and protocol names may mention what the code must not use.
+// The initiator runs in browsers and Hermes, which have no Node modules, no DOM and, in Hermes, no engine crypto global, so nothing it imports, however indirectly, may use them. Every key either side of the channel draws comes from the function the platform passes in; the `t3code/mesh-noble-allowance` lint rule holds what any mesh module may take from noble. Comments and string contents are stripped first, so prose and protocol names may mention what the code must not use.
 const ENTRY_MODULES = [
   "initiator.ts",
   "channelWebSocket.ts",
