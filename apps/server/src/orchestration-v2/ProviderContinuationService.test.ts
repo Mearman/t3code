@@ -274,6 +274,7 @@ describe("ProviderContinuationService", () => {
                       instanceId: ProviderInstanceId.make(
                         "instance-provider-continuation-disabled",
                       ),
+                      reason: "disabled",
                     }) as never,
                   ),
                 ),
@@ -343,6 +344,7 @@ describe("ProviderContinuationService", () => {
               new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
                 projectId: ProjectId.make("project-provider-continuation-disabled"),
                 instanceId: ProviderInstanceId.make("instance-provider-continuation-disabled"),
+                reason: "disabled",
               }) as never,
             ),
         });
@@ -392,6 +394,7 @@ describe("ProviderContinuationService", () => {
               new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
                 projectId: ProjectId.make("project-provider-continuation-disabled"),
                 instanceId: ProviderInstanceId.make("instance-provider-continuation-disabled"),
+                reason: "disabled",
               }) as never,
             ),
         });

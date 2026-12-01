@@ -39,6 +39,7 @@ import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ProviderInstanceId,
   type ProviderSessionId,
+  projectProviderInstanceRefusal,
   resolveProjectProviderInstanceEnabled,
   RunId,
   type ScheduledTaskId,
@@ -374,10 +375,13 @@ export class ThreadManagementProviderInstanceDisabledError extends Schema.Tagged
   {
     projectId: ProjectId,
     instanceId: ProviderInstanceId,
+    reason: Schema.Literals(["disabled", "unconfigured"]),
   },
 ) {
   override get message(): string {
-    return `Provider instance "${this.instanceId}" is disabled for project ${this.projectId}.`;
+    return this.reason === "unconfigured"
+      ? `Provider instance "${this.instanceId}" is not configured on this server.`
+      : `Provider instance "${this.instanceId}" is disabled for project ${this.projectId}.`;
   }
 }
 
@@ -669,14 +673,20 @@ const make = Effect.gen(function* () {
             ? Effect.void
             : serverSettings.getSettings.pipe(
                 Effect.orDie,
-                Effect.flatMap((current) =>
-                  resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId)
+                Effect.flatMap((current) => {
+                  const reason = projectProviderInstanceRefusal(
+                    current,
+                    input.projectId,
+                    input.instanceId,
+                  );
+                  return reason === undefined
                     ? Effect.void
                     : new ThreadManagementProviderInstanceDisabledError({
                         projectId: input.projectId,
                         instanceId: input.instanceId,
-                      }),
-                ),
+                        reason,
+                      });
+                }),
               ),
         ),
       );
