@@ -48,9 +48,9 @@ import * as MeshChannelRoute from "./MeshChannelRoute.ts";
 import * as MeshChannels from "./MeshChannels.ts";
 
 /**
- * The bounds these tests size their fixtures by, as a deployment relies on them. Fixtures never read
- * the constants themselves: a mutated bound would size a fixture by it (a million addresses is a
- * million listeners), so each is pinned here instead and its own tests then fail.
+ * The bounds these tests size their fixtures by, as a deployment relies on them. Fixtures never
+ * read the constants themselves: a mutated bound would size a fixture by it (a million addresses is
+ * a million listeners), so each is pinned here instead and its own tests then fail.
  */
 const STATED = {
   rememberedAddresses: 4,
@@ -206,7 +206,7 @@ const ridesFirstChannel = (a: Linking, identity: MeshIdentityKeyPair, tap: Tap) 
     return (after[0] ?? 0) > (before[0] ?? 0) && others(after) === others(before);
   });
 
-/** A delay per chunk far above a loaded machine's handshake jitter, for routes meant to be equal. */
+/** A delay per chunk far above a loaded machine's handshake jitter, for routes meant equal. */
 const EQUAL_PATH_MS = 40;
 
 /** Measuring rounds that give an open route's price its full window of handshakes. */
@@ -539,7 +539,7 @@ it.effect("lets a request in flight finish on the old route when a cheaper one t
 it.effect("measures nothing for a machine no request has used lately", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      // A responder offering no keepalive, so the only traffic an idle channel carries is measuring.
+      // A responder offering no keepalive: the only traffic an idle channel carries is measuring.
       const { identity, b, a } = yield* routedMachine({ features: 0 });
       const live = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, live.url);
@@ -1156,8 +1156,9 @@ it.effect(
         expect(authenticated.status).toBe(200);
         // The ticket notice has crossed once a second request on the channel is answered.
         expect(yield* askThrough(a, identity)).toBe(200);
-        // The address that earned the ticket refuses connections and its channel ends: the request
-        // that reopens dials it with the ticket, refused before the upgrade went out, then the other.
+        // The address that earned the ticket refuses connections and its channel ends: the
+        // request that reopens dials it with the ticket, refused before the upgrade went out, then
+        // the other.
         const listen = yield* refuseNew(first);
         yield* endChannel(first);
         expect(yield* askAfterClose(a, identity)).toBe(200);
