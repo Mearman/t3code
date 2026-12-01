@@ -1173,6 +1173,43 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "closes a measuring channel on the route a request opened meanwhile, keeping the request's",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { identity, b, a } = yield* routedMachine(LONG_LIVED);
+        const only = yield* tapTo(b.url);
+        const entry = yield* entryFor(box, identity, only.url);
+        yield* a.channels.setRoutes(() => [entry]);
+        expect(yield* askThrough(a, identity)).toBe(200);
+        // The machine closes the channel; it is still in use, so its route is measured next round.
+        yield* endChannel(only);
+        // That measurement's handshake is slow, and connections after it are not.
+        only.slowNew(1_500);
+        let measuring: (() => void) | undefined;
+        const measured = new Promise<void>((started) => {
+          measuring = started;
+        });
+        only.onConnection(() => measuring?.());
+        const round = yield* Effect.forkChild(nextRound(a));
+        yield* Effect.promise(() => measured);
+        only.slowNew(0);
+        // A request opens its own channel on the same route while the measurement is still out.
+        expect(yield* askThrough(a, identity)).toBe(200);
+        const requestConnection = only.sentBy().length - 1;
+        yield* Fiber.join(round);
+        // The measurement's channel was closed, not adopted, so requests stay on the request's.
+        const before = only.sentBy();
+        expect(yield* askThrough(a, identity)).toBe(200);
+        const after = only.sentBy();
+        expect((after[requestConnection] ?? 0) - (before[requestConnection] ?? 0)).toBeGreaterThan(
+          0,
+        );
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("a channel carrying its full share of streams is not counted down by its check", () =>
   Effect.scoped(
     Effect.gen(function* () {
