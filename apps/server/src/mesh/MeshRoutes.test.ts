@@ -14,7 +14,7 @@ import {
   MESH_ROUTE_REPRICE_MS,
   MESH_ROUTE_SWITCH_DWELL_MS,
 } from "@t3tools/shared/mesh/routes";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -1593,11 +1593,14 @@ it.effect("runs no measuring round of its own when the test runs them", () =>
 );
 
 it("times a handshake on the process's clock unless a test states its cost", () => {
-  const elapsed = MeshChannels.MeshHandshakeTimer.defaultValue()("http://127.0.0.1:1/");
-  // Blocks this thread for the wait, so the clock the default reads has moved by about that much; half of it allows for a wake a little early.
-  const waitMs = 40;
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
-  expect(elapsed()).toBeGreaterThanOrEqual(waitMs / 2);
+  // Two made-up readings stand for the dial's start and end, so the price must be their difference in milliseconds: not nothing, not a reading itself, not another unit.
+  const clock = vi.spyOn(performance, "now").mockReturnValueOnce(5_000).mockReturnValueOnce(5_040);
+  try {
+    const elapsed = MeshChannels.MeshHandshakeTimer.defaultValue()("http://127.0.0.1:1/");
+    expect(elapsed()).toBe(40);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it.effect("measures on its own once a probe tick has passed, as deployed", () =>
