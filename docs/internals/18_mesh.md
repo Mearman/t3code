@@ -244,7 +244,10 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   measurements: the channel's check timing out, or, while the channel is full and the check has no
   stream, a handshake to its address failing ([#84](https://github.com/Mearman/t3code/issues/84)).
   A full channel to such a responder whose address stops taking new connections, though the channel
-  works, is then closed too. Addresses that completed a handshake are kept in memory only. Only the
+  works, is then closed too. After a network change that handshake is the open route's pricing, which
+  waits out the measuring interval since it was last asked for, so a route that went dark under such
+  a channel can be marked down up to one interval later than a route with a free stream or
+  keepalives. Addresses that completed a handshake are kept in memory only. Only the
   server routes so far; browsers and the mobile app cannot open the channel
   ([#79](https://github.com/Mearman/t3code/issues/79)).
 
