@@ -1,8 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - A tap sees what the network sees.
-import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeTimers from "node:timers";
-import * as NodeTls from "node:tls";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import {
@@ -40,6 +38,7 @@ import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as MeshChannelKey from "./MeshChannelKey.ts";
 import { nodeMeshCrypto } from "./MeshCrypto.ts";
 import { MeshChannelLimits } from "./MeshChannelRoute.ts";
+import { MeshProbeTick } from "./MeshChannels.ts";
 import {
   certified,
   entryFor,
@@ -53,6 +52,7 @@ import {
   rawChannel,
   requestOver,
   tapTo,
+  tlsTap,
   concatenated,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
@@ -721,7 +721,15 @@ const holdingTap = (url: string) =>
               answerNext: (response) => answers.push(response),
               // Accepting stops at once; the callback, which waits for open connections, is not needed.
               pause: () => void server.close(),
-              listen: () => new Promise<void>((settle) => server.listen(port, "127.0.0.1", settle)),
+              // The port is free between `pause` and here, so something else may bind it: that fails the test at once rather than leaving it waiting for a listener that never comes back.
+              listen: () =>
+                new Promise<void>((settle, fail) => {
+                  server.once("error", fail);
+                  server.listen(port, "127.0.0.1", () => {
+                    server.off("error", fail);
+                    settle();
+                  });
+                }),
               server,
               sockets,
             });
@@ -850,7 +858,10 @@ it.effect("a request whose stream is reset after it was read is never sent again
  * A linked machine, through a holding proxy, that has earned a ticket on a channel which then
  * dropped. `limits` are both pools' caps; `early` reads which upgrades carried an early message.
  */
-const earnedThroughTap = (cap: { readonly maxOpen: number; readonly maxPerSource: number }) =>
+const earnedThroughTap = (
+  cap: { readonly maxOpen: number; readonly maxPerSource: number },
+  options: { readonly measuring?: boolean } = {},
+) =>
   Effect.gen(function* () {
     const identity = generateMeshIdentityKeyPair();
     const defaults = MeshChannelLimits.defaultValue();
@@ -864,7 +875,10 @@ const earnedThroughTap = (cap: { readonly maxOpen: number; readonly maxPerSource
       },
     });
     const tap = yield* holdingTap(b.url);
-    const a = yield* linking;
+    // Without its own measuring rounds the layer dials only for requests, so every upgrade the proxy sees is a request's.
+    const a = yield* options.measuring === false
+      ? linking.pipe(Effect.provideService(MeshProbeTick, undefined))
+      : linking;
     const entry = yield* entryFor(box, identity, tap.url);
     yield* a.channels.setRoutes(() => [{ ...entry, urls: [tap.url] }]);
     const meshFetch = a.channels.fetchVia(yield* FetchHttpClient.Fetch);
@@ -956,63 +970,6 @@ it.effect("a ticket whose upgrade never went out is offered on the next", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/**
- * An https route to `url`: TLS ends here with the localhost fixture certificate, trusted for the
- * scope, and the plaintext goes on to `url`. While `breaking`, a connection is accepted and then
- * closed before TLS completes, so the client's TCP connect succeeds and its TLS handshake fails.
- */
-const tlsTap = (url: string) =>
-  Effect.acquireRelease(
-    Effect.promise(async () => {
-      const target = new URL(url);
-      const certificate = NodeFS.readFileSync(
-        new URL("../peer/fixtures/localhost-cert.pem", import.meta.url),
-        "utf8",
-      );
-      const defaults = NodeTls.getCACertificates("default");
-      NodeTls.setDefaultCACertificates([...defaults, certificate]);
-      const upgrades: Array<string> = [];
-      const sockets = new Set<NodeNet.Socket>();
-      const keep = (socket: NodeNet.Socket) => {
-        sockets.add(socket);
-        socket.on("error", () => {});
-        socket.on("close", () => sockets.delete(socket));
-      };
-      const tls = NodeTls.createServer(
-        {
-          key: NodeFS.readFileSync(new URL("../peer/fixtures/localhost-key.pem", import.meta.url)),
-          cert: certificate,
-        },
-        (client) => {
-          const upstream = NodeNet.connect(Number(target.port), target.hostname);
-          keep(client);
-          keep(upstream);
-          client.on("close", () => upstream.destroy());
-          upstream.on("close", () => client.destroy());
-          client.once("data", (chunk: Buffer) => upgrades.push(chunk.toString("latin1")));
-          client.pipe(upstream);
-          upstream.pipe(client);
-        },
-      );
-      const state = { breaking: false };
-      const server = NodeNet.createServer((raw) => {
-        keep(raw);
-        if (state.breaking) raw.destroy();
-        else tls.emit("connection", raw);
-      });
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const address = server.address();
-      const port = typeof address === "object" && address !== null ? address.port : 0;
-      return { url: `https://127.0.0.1:${port}/`, upgrades, sockets, state, server, defaults };
-    }),
-    (tap) =>
-      Effect.sync(() => {
-        for (const socket of tap.sockets) socket.destroy();
-        tap.server.close();
-        NodeTls.setDefaultCACertificates(tap.defaults);
-      }),
-  );
-
 it.effect(
   "a ticket whose https upgrade failed in TLS, before it went out, is offered on the next",
   () =>
@@ -1069,7 +1026,7 @@ it.effect(
 it.effect("a ticket whose upgrade was answered any other way is never offered again", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const m = yield* earnedThroughTap({ maxOpen: 4, maxPerSource: 4 });
+      const m = yield* earnedThroughTap({ maxOpen: 4, maxPerSource: 4 }, { measuring: false });
       // Something at the route reads the upgrade and refuses it, neither 503 nor a channel.
       m.tap.answerNext("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
       // The first request may fail on the dropped channel instead, if this side has not yet seen
@@ -1077,12 +1034,8 @@ it.effect("a ticket whose upgrade was answered any other way is never offered ag
       while (m.tap.upgrades.length < 2) {
         expect(yield* Effect.promise(m.authenticated)).toBe(0);
       }
-      // Those failures may mark the only route down, which a request tries again only once a
-      // measuring interval has passed. It passes while nothing is accepted, so a measurement then
-      // sends no upgrade and the request's is the only one after the answered one.
-      m.tap.pause();
+      // Those failures may mark the only route down, which a request tries again only once a measuring interval has passed. Nothing measures meanwhile, so the request's upgrade is the only one after the answered one.
       yield* TestClock.adjust(Duration.millis(MESH_ROUTE_PROBE_INTERVAL_MS));
-      yield* Effect.promise(m.tap.listen);
       expect(yield* Effect.promise(m.authenticated)).toBe(200);
       // The answered upgrade carried it; the one after carries nothing, its ticket given up.
       expect(m.early()).toEqual([false, true, false]);

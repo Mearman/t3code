@@ -108,7 +108,7 @@ const FAILURE_ORDER: ReadonlyArray<MeshChannelFailure> = [
 const EMPTY = new Uint8Array(0);
 
 /** How often due routes are measured; the router decides which, within its budget. */
-const MESH_PROBE_TICK = Duration.seconds(10);
+export const MESH_PROBE_TICK = Duration.seconds(10);
 /**
  * A machine is measured only this long after a request last used it. Measuring an open channel
  * resets the machine's idle close, so an unused channel stays open for at most this window plus
@@ -349,6 +349,8 @@ const makeMeshChannels = (options: {
   readonly probeTimeoutMs: number;
   /** How long one dial may take, from connecting to a finished handshake. */
   readonly dialTimeoutMs: number;
+  /** Starts timing a handshake to `url`; what it returns gives the handshake's time once it completed. */
+  readonly timeHandshake: (url: string) => () => number;
 }) => {
   const machines = new Map<string, Machine>();
   const live = new Set<MeshChannel>();
@@ -472,7 +474,7 @@ const makeMeshChannels = (options: {
     forRequest: boolean,
     counted = true,
   ) => {
-    const startedAt = performance.now();
+    const elapsed = options.timeHandshake(route.url);
     let opened: LiveChannel | undefined;
     // Single use: taken for the upgrade, and given back only when that upgrade never went out
     // or was answered 503, as the responder keeps it then; dropped once its certificate expired.
@@ -527,7 +529,7 @@ const makeMeshChannels = (options: {
         },
       );
 
-      machine.router.succeeded(route.key, performance.now() - startedAt, options.nowMillis());
+      machine.router.succeeded(route.key, elapsed(), options.nowMillis());
       if (keepalives) keptAlive.add(opened.channel);
       machine.worked = [route.url, ...machine.worked.filter((url) => url !== route.url)].slice(
         0,
@@ -824,6 +826,26 @@ export const MeshChannelTimings = Context.Reference("t3/mesh/MeshChannels/Timing
   defaultValue: () => ({ probeTimeout: Duration.seconds(10), dialTimeout: Duration.seconds(10) }),
 });
 
+/** Times handshakes on the process's monotonic clock: what prices a route is its real round trip. */
+const timeOnMonotonicClock = (): ((url: string) => () => number) => () => {
+  const startedAt = performance.now();
+  return () => performance.now() - startedAt;
+};
+
+/**
+ * Times one handshake to an address, as `timeHandshake` describes. Real time unless a test states each address's cost, so that which route is cheaper never depends on a loaded machine's jitter.
+ */
+export const MeshHandshakeTimer = Context.Reference("t3/mesh/MeshChannels/HandshakeTimer", {
+  defaultValue: timeOnMonotonicClock,
+});
+
+/**
+ * How often the layer measures the routes due, on its clock; none when a test runs each round itself through `probe`, so no round of the layer's own interleaves with the test's.
+ */
+export const MeshProbeTick = Context.Reference("t3/mesh/MeshChannels/ProbeTick", {
+  defaultValue: (): Duration.Duration | undefined => MESH_PROBE_TICK,
+});
+
 export class MeshChannels extends Context.Service<
   MeshChannels,
   {
@@ -901,6 +923,7 @@ export const layer = Layer.unwrap(
       nowMillis: () => Number(clock.monotonicTimeNanosUnsafe() / 1_000_000n),
       probeTimeoutMs: Duration.toMillis(timings.probeTimeout),
       dialTimeoutMs: Duration.toMillis(timings.dialTimeout),
+      timeHandshake: yield* MeshHandshakeTimer,
     });
     yield* Effect.addFinalizer(() => Effect.sync(channels.closeAll));
     const report = (failures: ReadonlyArray<unknown>) =>
@@ -912,7 +935,9 @@ export const layer = Layer.unwrap(
         },
       );
     const probe = Effect.promise(channels.probe).pipe(Effect.flatMap(report));
-    yield* probe.pipe(Effect.delay(MESH_PROBE_TICK), Effect.forever, Effect.forkScoped);
+    const tick = yield* MeshProbeTick;
+    if (tick !== undefined)
+      yield* probe.pipe(Effect.delay(tick), Effect.forever, Effect.forkScoped);
     return Layer.mergeAll(
       Layer.succeed(
         MeshChannels,
