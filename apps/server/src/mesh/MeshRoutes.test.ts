@@ -1488,6 +1488,8 @@ it.effect.each(OPEN_ADDRESS_CASES)(
         const otherAt: Array<number> = [];
         const openAt: Array<number> = [];
         const roundsAt: Array<number> = [];
+        // Per round where an unanswered pricing dial and a handshake to the other route both ran: whether the other's came first.
+        const otherFirst: Array<boolean> = [];
         const counted = { other: other.connections(), open: open.connections() };
         /**
          * One round, at the layer's cadence. Once `spoiled`, a handshake the open address leaves unanswered waits out its dial deadline while the round runs, as the layer's clock lets it.
@@ -1504,8 +1506,12 @@ it.effect.each(OPEN_ADDRESS_CASES)(
                 Fiber.join(round).pipe(Effect.as("ended" as const)),
                 Effect.promise(() => reached),
               );
+              const otherBeforeDial = other.connections() > counted.other;
               if (first === "dialled") yield* TestClock.adjust(Duration.millis(dialTimeoutMs));
               yield* Fiber.join(round);
+              if (first === "dialled" && other.connections() > counted.other) {
+                otherFirst.push(otherBeforeDial);
+              }
             } else {
               yield* a.channels.probe;
             }
@@ -1542,6 +1548,9 @@ it.effect.each(OPEN_ADDRESS_CASES)(
         expect(Math.max(...gaps([startMs, ...otherAt, endMs]))).toBeLessThanOrEqual(
           MESH_ROUTE_PROBE_INTERVAL_MS + spacingMs,
         );
+        // A pricing dial left unanswered held no other route's handshake behind its deadline.
+        expect(otherFirst.every(Boolean)).toBe(true);
+        if (unanswered) expect(otherFirst.length).toBeGreaterThan(0);
         // The open address was dialled for its price, and at most once a measuring interval.
         expect(openAt.length).toBeGreaterThan(1);
         expect(Math.min(...gaps(openAt))).toBeGreaterThanOrEqual(MESH_ROUTE_PROBE_INTERVAL_MS);
@@ -1549,4 +1558,36 @@ it.effect.each(OPEN_ADDRESS_CASES)(
         expect(yield* ridesFirstChannel(a, identity, open)).toBe(true);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("runs no measuring round of its own when the test runs them", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* productionMachine(undefined, "test");
+      const open = yield* tapTo(b.url);
+      const other = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, open.url, other.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // The other route is due at once, so any round of the layer's own would handshake it, and a handshake reaches the tap well within the settling time.
+      let reached: (() => void) | undefined;
+      const dialled = new Promise<void>((settle) => {
+        reached = settle;
+      });
+      other.onConnection(() => reached?.());
+      yield* TestClock.adjust(Duration.millis(4 * MESH_ROUTE_PROBE_INTERVAL_MS));
+      expect(
+        yield* Effect.promise(() =>
+          settlesWithin(
+            dialled.then(() => true),
+            SETTLE_MS,
+            false,
+          ),
+        ),
+      ).toBe(false);
+      expect(other.connections()).toBe(0);
+      yield* a.channels.probe;
+      expect(other.connections()).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
