@@ -76,7 +76,7 @@ import {
   ProviderInteractionMode,
   isRuntimeModeAbove,
   resolveProviderInstanceEnabled,
-  resolveProjectProviderInstanceEnabled,
+  projectProviderInstanceRefusal,
   type ProviderSessionId,
   RunId,
   RuntimeMode,
@@ -11840,17 +11840,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .getThread(command.threadId)
           .pipe(mapDispatchError(command));
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-        if (
-          !resolveProjectProviderInstanceEnabled(
-            settings,
-            thread.projectId,
-            thread.providerInstanceId,
-          )
-        ) {
+        const refusal = projectProviderInstanceRefusal(
+          settings,
+          thread.projectId,
+          thread.providerInstanceId,
+        );
+        if (refusal !== undefined) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,
-            cause: "The provider for this project is disabled.",
+            cause:
+              refusal === "unconfigured"
+                ? "The provider of this thread is not configured on this server."
+                : "The provider for this project is disabled.",
           });
         }
         const questionIds = new Set(approvalTurnItem.questions.map((question) => question.id));

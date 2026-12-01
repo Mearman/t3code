@@ -172,6 +172,51 @@ it.effect(
   },
 );
 
+it.effect.each([
+  {
+    state: "disabled by the project",
+    instance: "codex_work",
+    reason: "disabled",
+    message:
+      'Provider instance "codex_work" is disabled for project project:thread-management:refusal.',
+  },
+  {
+    state: "unknown to the server",
+    instance: "codex_gone",
+    reason: "unconfigured",
+    message: 'Provider instance "codex_gone" is not configured on this server.',
+  },
+] as const)(
+  "refusing an instance $state says which of the two it is",
+  ({ instance, reason, message }) => {
+    const projectId = ProjectId.make("project:thread-management:refusal");
+    const instanceId = ProviderInstanceId.make(instance);
+    const configuredId = ProviderInstanceId.make("codex_work");
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: { [configuredId]: { driver: "codex", enabled: true } },
+        projectSettingsOverrides: {
+          [projectId]: { providerInstances: { [configuredId]: { enabled: false } } },
+        },
+      }),
+    )([]);
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const error = yield* Effect.flip(
+        threads.assertProviderInstanceEnabled({
+          commandId: CommandId.make("command:thread-management:refusal"),
+          projectId,
+          instanceId,
+        }),
+      );
+
+      expect(error.reason).toBe(reason);
+      expect(error.message).toBe(message);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
 it.effect(
   "a replay of an already-accepted command id dispatches despite the instance now being disabled",
   () => {

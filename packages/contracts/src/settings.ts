@@ -1763,6 +1763,22 @@ export const resolveProjectProviderInstanceEnabled = (
     : isUnconfiguredDefaultInstanceEnabled(instanceId);
 };
 
+/**
+ * Why a project may not run an instance: `disabled` when the machine or the project switched it off, `unconfigured` when neither says anything and the server has no instance of that id. `undefined` when it may run, exactly as `resolveProjectProviderInstanceEnabled` reads it.
+ */
+export const projectProviderInstanceRefusal = (
+  settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
+  projectId: ProjectId,
+  instanceId: ProviderInstanceId,
+): "disabled" | "unconfigured" | undefined => {
+  if (resolveProjectProviderInstanceEnabled(settings, projectId, instanceId)) return undefined;
+  const override =
+    settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]?.enabled;
+  return override === undefined && !Object.hasOwn(settings.providerInstances, instanceId)
+    ? "unconfigured"
+    : "disabled";
+};
+
 /** The text generator a selection names, if any; it takes precedence over a provider instance. */
 export const textGeneratorForSelection = (
   settings: Pick<ServerSettings, "textGenerators">,

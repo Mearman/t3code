@@ -3217,6 +3217,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                   new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
                     projectId,
                     instanceId,
+                    reason: "disabled",
                   }),
                 )
               : Effect.void,
@@ -3441,6 +3442,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                         new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
                           projectId,
                           instanceId,
+                          reason: "disabled",
                         }),
                       ),
                 ),

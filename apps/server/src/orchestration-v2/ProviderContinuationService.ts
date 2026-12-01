@@ -272,6 +272,7 @@ export const layer = Layer.effectDiscard(
             providerThreadId: request.providerThreadId,
             projectId: error.projectId,
             instanceId: error.instanceId,
+            reason: error.reason,
           }).pipe(
             Effect.andThen(
               request.clearIfCurrent !== undefined ? request.clearIfCurrent() : Effect.void,

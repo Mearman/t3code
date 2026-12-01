@@ -319,9 +319,10 @@ const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
           // The bootstrap thread is optional; its launch must not prevent opening the app.
           Effect.catchTags({
             ThreadManagementProviderInstanceDisabledError: (error) =>
-              Effect.logInfo("Skipped bootstrap thread because its provider instance is disabled", {
+              Effect.logInfo("Skipped bootstrap thread because its provider instance cannot run", {
                 projectId: project.id,
                 instanceId: error.instanceId,
+                reason: error.reason,
               }).pipe(Effect.as(undefined)),
             ThreadLaunchError: (error) =>
               Effect.logWarning("Failed to launch bootstrap thread", {

@@ -202,6 +202,7 @@ it.effect.each([
                 new ThreadManagement.ThreadManagementProviderInstanceDisabledError({
                   projectId,
                   instanceId,
+                  reason: "disabled",
                 }),
               );
         },

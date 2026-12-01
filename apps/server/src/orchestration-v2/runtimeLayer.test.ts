@@ -129,6 +129,8 @@ const modelSelection = {
   model: "gpt-5.4",
 } satisfies ModelSelection;
 const alternateInstanceId = ProviderInstanceId.make("codex_alternate");
+// A project whose settings turn the default test instance off.
+const questionDisabledProjectId = ProjectId.make("runtime-question-disabled-project");
 
 const layerVcsDriverRegistryTest = VcsDriverRegistry.layer.pipe(
   Layer.provide(VcsProcess.layer),
@@ -369,7 +371,15 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(
+    ServerSettings.layerTest({
+      projectSettingsOverrides: {
+        [questionDisabledProjectId]: {
+          providerInstances: { [modelSelection.instanceId]: { enabled: false } },
+        },
+      },
+    }),
+  ),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
@@ -2748,6 +2758,56 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           )).map((effect) => effect.request.type),
           ["provider-turn.start"],
         );
+      }),
+  );
+
+  it.effect.each([
+    {
+      state: "disabled",
+      projectId: questionDisabledProjectId,
+      instanceId: modelSelection.instanceId,
+      cause: "The provider for this project is disabled.",
+    },
+    {
+      state: "unconfigured",
+      projectId: ProjectId.make("runtime-question-unconfigured-project"),
+      instanceId: alternateInstanceId,
+      cause: "The provider of this thread is not configured on this server.",
+    },
+  ])(
+    "refuses an answer on a thread whose provider is $state, saying which",
+    ({ state, projectId, instanceId, cause }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make(`runtime-question-${state}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          projectId,
+          title: "Question without a provider",
+          modelSelection: { ...modelSelection, instanceId },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        const { requestId } = yield* seedPendingQuestion(threadId, null, { type: "message" });
+
+        const refused = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`${threadId}:answer`),
+            threadId,
+            requestId,
+            answers: { color: "Blue", sizes: ["Small"] },
+          }),
+        );
+
+        assert.equal(refused._tag, "OrchestratorDispatchError");
+        assert.propertyVal(refused, "cause", cause);
       }),
   );
 
