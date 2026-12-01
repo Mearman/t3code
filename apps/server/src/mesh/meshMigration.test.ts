@@ -7,11 +7,8 @@ import {
   type PeerLink,
   type PeerLinkMigrateToMeshInput,
 } from "@t3tools/contracts";
-import {
-  generateMeshIdentityKeyPair,
-  meshIdentityFingerprint,
-  type MeshIdentityKeyPair,
-} from "@t3tools/shared/mesh/identity";
+import { meshIdentityFingerprint, type MeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
+import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
