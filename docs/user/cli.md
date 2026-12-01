@@ -45,9 +45,9 @@ See [Install T3 Code](./install.md#command-line) for installation (`curl -fsSL h
 
 If you linked machines over an ssh port forward (a link at `http://127.0.0.1:<port>`), `t3 environment migrate` moves each link onto the encrypted mesh channel once both machines hear each other with discovery on. The link keeps its access and history and needs no new pairing code.
 
-- `t3 environment migrate --all --dry-run` lists what would move and each machine's fingerprint, changing nothing. Compare each fingerprint with the one `t3 environment discovered` shows on that machine.
+- `t3 environment migrate --all --dry-run` lists what would move and each machine's fingerprint, changing nothing. Compare each fingerprint with the one `t3 environment discovered` shows on that machine. The comparison binds nothing by itself: a later `--all` pins whatever each tunnel proves when it runs.
 - `t3 environment migrate <environment-id> --fingerprint <fingerprint>` moves one link, only to the identity you checked. `--all` moves every tunnel link, trusting the identity each tunnel proves.
-- Each machine gets its own result. A link moves only after a thread read through the channel works; otherwise it stays as it was. Links without a loopback address are left alone.
+- Each machine gets its own result. A link moves only after a thread read through the channel works; otherwise it stays as it was. Links without a loopback address are left alone. A link reported as expired, or as having lost its credential, needs linking again with a new pairing code.
 - The ssh tunnel keeps running: stop it yourself once the move is done. To go back, unlink and link again over the tunnel with a new pairing code. A moved link needs a server with the mesh channel on both machines, so after a downgrade to one without it, unlink and link again.
 
 ## Diagnostics and maintenance

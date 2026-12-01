@@ -161,10 +161,11 @@ an already trusted machine opens.
   machines there ([#68](https://github.com/Mearman/t3code/issues/68),
   [#69](https://github.com/Mearman/t3code/issues/69)).
 - **Pinning without approval.** Moving a tunnel link onto the mesh (below) is the one path that
-  stores a key no person approved: with no `--fingerprint`, it pins the key the tunnel proves. A
-  dry run lists each fingerprint first, and `--fingerprint` for one machine pins only the approved
-  one. `--all` takes no fingerprint, since one list of approvals per machine is what moving one at
-  a time already is.
+  stores a key no person approved: with no `--fingerprint`, it pins the key the tunnel proves when
+  it runs. A dry run lists each fingerprint, but that comparison binds nothing: a key that changes
+  between the dry run and the move is pinned unseen. Only `--fingerprint` for one machine moves a
+  link to the identity a person compared. `--all` takes no fingerprint, since one list of approvals
+  per machine is what moving one at a time already is.
 - The way out is unlinking, as for any link: the machine drops back to discovered.
 
 ## Routes
@@ -375,22 +376,26 @@ no gain and could only be undone with a new pairing code.
 - **Same credentials.** A link session's token is not bound to the origin it was issued at, so
   the link keeps its token, access and dates and only its addresses change. No pairing code is
   needed, and none is sent.
-- **Which identity.** The link's stored key, or else the key whatever answers at the tunnel's
-  loopback port proves now, which must match `--fingerprint` when one is given. Without it that is
-  pinning on first use: it binds the key to whoever holds that port at the time, not to the machine
-  the link was made with. A local process holding the port while the tunnel is down, announcing the
-  link's environment id, would be pinned, and re-linking the real machine then needs an unlink
-  first. That process can already take the link's token in clear today, since a tunnel link is plain
-  http checked only by environment id, so pinning makes the same exposure lasting rather than new.
-  The machine must be heard with that key; heard with another, nothing is sent.
+- **Which identity.** The link's stored key, or else the key whatever answers at the link's loopback
+  tunnel addresses proves now, which must match `--fingerprint` when one is given. Its other
+  addresses are never asked, since anyone on their network could answer there. Without a fingerprint
+  that is pinning on first use: it binds the key to whoever holds the tunnel's port at the time, not
+  to the machine the link was made with. A local process holding the port while the tunnel is down,
+  announcing the link's environment id, would be pinned, and re-linking the real machine then needs
+  an unlink first. That process can already take the link's token in clear today, since a tunnel
+  link is plain http checked only by environment id, so pinning makes the same exposure lasting
+  rather than new. The machine must be heard with that key, by an announcement within discovery's
+  time-to-live; heard with another, nothing is sent.
 - **Verified first.** With the tunnel link untouched, the channel opens to that identity (it ends
   only at that key), the machine answers as itself there, and a thread read with the link's own
   token succeeds within a bound. A channel that drains at its lifetime is replaced by the channels
   themselves; a connection cut under the read is tried once more. Only then does one transaction
   replace the loopback addresses with the mesh origin and store the key and the heard addresses,
-  refused if the link changed, was linked again or keeps another key. Each machine's failure, an
-  unexpected one or a stored address that does not parse included, is that machine's outcome and
-  `--all` carries on, expired links listed too. A dry run stops before the channel.
+  refused if the link changed, was linked again or keeps another key. Each stored link gets its own
+  outcome and `--all` carries on: an expired link is reported as expired and one whose token is gone
+  as having lost its credential, both needing a new pairing code, and a row, address or key that
+  cannot be read as unreadable, as is any unexpected failure of one link. A dry run stops before the
+  channel.
 - **Going back.** There is no reverse command: unlink, then link again over the tunnel with a new
   pairing code. Linking at the old loopback address while the mesh link stands is refused as
   already linked at another address. A moved link holds only the mesh origin, so a server
