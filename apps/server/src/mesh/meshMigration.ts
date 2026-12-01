@@ -55,31 +55,39 @@ export const migrateToMesh = Effect.fn("MeshDiscovery.migrate")(function* (
     return yield* new PeerLinkError({ reason: "disabled", message: DISCOVERY_OFF_MESSAGE });
   }
   const entries = presentAt(discovery.entries, yield* DateTime.now);
-  if (input.scope._tag === "one") {
-    const { environmentId, fingerprint } = input.scope;
-    const link = yield* mesh.links.get(environmentId);
-    if (Option.isNone(link)) {
-      return yield* new PeerLinkError({
-        reason: "unknown_link",
-        message: `This environment is not linked to ${environmentId}.`,
-      });
-    }
-    const approved = { dryRun: input.dryRun, fingerprint };
-    return {
-      results: [yield* settled(link.value, migrateOne(link.value, entries, approved, mesh))],
-    };
+  const { scope } = input;
+  // Every stored link is read on its own, expired and unreadable ones included, so each one asked for gets a result.
+  const stored = yield* mesh.links.stored;
+  const asked =
+    scope._tag === "all"
+      ? stored
+      : stored.filter(
+          (row) =>
+            (row._tag === "readable" ? row.link.environmentId : row.environmentId) ===
+            scope.environmentId,
+        );
+  if (scope._tag === "one" && asked.length === 0) {
+    return yield* new PeerLinkError({
+      reason: "unknown_link",
+      message: `This environment is not linked to ${scope.environmentId}.`,
+    });
   }
-  // Expired and unreadable links are listed too, so every stored link gets a result.
-  const results = yield* Effect.forEach(yield* mesh.links.stored, (stored) =>
-    stored._tag === "unreadable"
+  const approved = {
+    dryRun: input.dryRun,
+    fingerprint: scope._tag === "one" ? scope.fingerprint : undefined,
+  };
+  const results = yield* Effect.forEach(asked, (row) =>
+    row._tag === "unreadable"
       ? Effect.succeed<PeerLinkMeshMigration>({
-          environmentId: stored.environmentId,
-          label: stored.label,
+          environmentId: row.environmentId,
+          label: row.label,
           outcome: "unreadable",
-          message: printableText(`${stored.label} has a stored link that cannot be read. ${STAYS}`),
+          message: printableText(
+            `${row.label} has a stored link that cannot be read, so it was left as it is.`,
+          ),
           droppedUrls: [],
         })
-      : settled(stored.link, migrateOne(stored.link, entries, { dryRun: input.dryRun }, mesh)),
+      : settled(row.link, migrateOne(row.link, entries, approved, mesh)),
   );
   return { results };
 });
@@ -184,7 +192,11 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
       return report("verification_failed", `${proven.failure.message} ${STAYS}`);
     }
     // The same link still stored means its token is gone, not that the link changed.
-    const now = yield* mesh.links.get(link.environmentId);
+    const reread = yield* mesh.links.get(link.environmentId).pipe(Effect.result);
+    if (Result.isFailure(reread)) {
+      return report("unreadable", `${reread.failure.message} ${STAYS}`);
+    }
+    const now = reread.success;
     const same = Option.isSome(now) && DateTime.Equivalence(now.value.linkedAt, link.linkedAt);
     return same
       ? report("credential_lost", `${proven.failure.message} ${STAYS}`)

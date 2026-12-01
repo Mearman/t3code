@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import * as NodeTimers from "node:timers";
 import * as NodeTls from "node:tls";
 
@@ -230,6 +231,15 @@ const layerTestOnEveryAddress = HttpServer.layerTestClient.pipe(
   ),
   Layer.provideMerge(NodeHttpServer.layer(NodeHttp.createServer, { port: 0, host: "0.0.0.0" })),
 );
+
+/** This machine's first non-loopback IPv4 address; the tests that need one fail where none exists. */
+export const lanAddress = () => {
+  const address = Object.values(NodeOS.networkInterfaces())
+    .flatMap((entries) => entries ?? [])
+    .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+  if (address === undefined) throw new Error("This machine has no non-loopback IPv4 address.");
+  return address;
+};
 
 /**
  * A machine on its own listener. `proof` signs its identity proofs; `channel` is its channel key, or none for a server without the channel, as an older or upstream one.
