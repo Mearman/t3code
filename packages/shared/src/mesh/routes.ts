@@ -1,6 +1,4 @@
-// Chooses how to reach one machine among every route known to it. Pure: the caller dials, times
-// each measurement and passes a monotonic clock in, so the same router serves a server and a
-// client.
+// Chooses how to reach one machine among every route known to it. Pure: the caller dials, times each measurement and passes a monotonic clock in, so the same router serves a server and a client.
 
 /** How a route reaches the machine. A relay route (#67) joins as another kind with its own cost. */
 export type MeshRouteKind = "direct";
@@ -111,9 +109,7 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    */
   alive(key: string, nowMs: number): void;
   /**
-   * Whether `key`'s price needs a handshake now rather than a liveness check: it is backed by fewer
-   * handshakes than the price takes, predates the last network change, or is older than the
-   * re-pricing interval.
+   * Whether `key`'s price needs a handshake now rather than a liveness check: it is backed by fewer handshakes than the price takes, predates the last network change, or is older than the re-pricing interval.
    */
   needsHandshake(key: string, nowMs: number): boolean;
   /** A measurement over `key` did not complete. */
