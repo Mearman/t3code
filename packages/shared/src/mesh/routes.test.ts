@@ -302,18 +302,52 @@ describe("mesh route choice", () => {
     expect(other.at(-1)).toBeGreaterThan(spanMs - MESH_ROUTE_PROBE_INTERVAL_MS);
   });
 
-  it("asks to price the open route again at once after a network change", () => {
+  it.each([
+    { label: "fail", rtt: undefined },
+    { label: "work", rtt: 5 },
+  ])(
+    "keeps measuring the other routes while the network changes before every round and the open route's pricing handshakes $label",
+    ({ rtt }) => {
+      const routes = settled(5, 6);
+      // An interface that changes at every discovery poll, each change starting a round of its own, and rounds more often than the budget refills.
+      const tickMs = MESH_ROUTE_PROBE_REFILL_MS / 3;
+      const startMs = MESH_ROUTE_REPRICE_MS;
+      const spanMs = 20 * MESH_ROUTE_PROBE_INTERVAL_MS;
+      const other: Array<number> = [];
+      const open: Array<number> = [];
+      for (let nowMs = startMs; nowMs <= startMs + spanMs; nowMs += tickMs) {
+        routes.networkChanged();
+        round(routes, nowMs, "active", (key) => {
+          if (key === "active") {
+            open.push(nowMs);
+            return rtt;
+          }
+          other.push(nowMs);
+          return 6;
+        });
+      }
+      const gaps = (marks: ReadonlyArray<number>) =>
+        marks.slice(1).map((time, index) => time - (marks[index] ?? 0));
+      // The open route is asked to price at most once a measuring interval, network changes or not...
+      expect(Math.min(...gaps(open))).toBeGreaterThanOrEqual(MESH_ROUTE_PROBE_INTERVAL_MS);
+      // ...so the budget it leaves measures the other route within every interval of the churn.
+      expect(Math.max(...gaps([startMs, ...other, startMs + spanMs]))).toBeLessThanOrEqual(
+        MESH_ROUTE_PROBE_INTERVAL_MS,
+      );
+    },
+  );
+
+  it("asks to price the open route at most once a measuring interval, network changes included", () => {
     const routes = settled(5, 6);
     const repriceAt = MESH_ROUTE_REPRICE_MS;
     expect(routes.askToPrice("active", repriceAt)).toBe(true);
-    // Its handshake failed; the next ask waits a measuring interval...
-    expect(routes.askToPrice("active", repriceAt + 1)).toBe(false);
-    // ...unless the network changed, which makes its figure suspect now.
+    // Its handshake failed; a network change makes its figure suspect, but the next ask still waits out the interval, or a network that changes often would spend every measurement on it.
     routes.networkChanged();
-    expect(routes.askToPrice("active", repriceAt + 2)).toBe(true);
+    expect(routes.askToPrice("active", repriceAt + 1)).toBe(false);
+    expect(routes.askToPrice("active", repriceAt + MESH_ROUTE_PROBE_INTERVAL_MS)).toBe(true);
     // A route whose price needs no handshake is never asked for.
-    routes.succeeded("other", 6, repriceAt + 2);
-    expect(routes.askToPrice("other", repriceAt + 3)).toBe(false);
+    routes.succeeded("other", 6, repriceAt + MESH_ROUTE_PROBE_INTERVAL_MS);
+    expect(routes.askToPrice("other", repriceAt + MESH_ROUTE_PROBE_INTERVAL_MS + 1)).toBe(false);
   });
 
   it("keeps a route working on a liveness check, without changing its round trip", () => {
