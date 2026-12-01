@@ -106,6 +106,10 @@ export const PeerLinkMeshMigrationOutcome = Schema.Literals([
   "write_failed",
   /** Its stored address or key cannot be read. */
   "unreadable",
+  /** The link expired, so it needs a new pairing code before anything can move it. */
+  "expired",
+  /** Its token is no longer in this machine's secret store, so it needs linking again. */
+  "credential_lost",
   /** Something unexpected went wrong; the server log has the details. */
   "failed",
 ]);

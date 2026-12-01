@@ -69,9 +69,17 @@ export const migrateToMesh = Effect.fn("MeshDiscovery.migrate")(function* (
       results: [yield* settled(link.value, migrateOne(link.value, entries, approved, mesh))],
     };
   }
-  // Expired links are listed too, so every stored link gets a result.
-  const results = yield* Effect.forEach(yield* mesh.links.stored, (link) =>
-    settled(link, migrateOne(link, entries, { dryRun: input.dryRun }, mesh)),
+  // Expired and unreadable links are listed too, so every stored link gets a result.
+  const results = yield* Effect.forEach(yield* mesh.links.stored, (stored) =>
+    stored._tag === "unreadable"
+      ? Effect.succeed<PeerLinkMeshMigration>({
+          environmentId: stored.environmentId,
+          label: stored.label,
+          outcome: "unreadable",
+          message: printableText(`${stored.label} has a stored link that cannot be read. ${STAYS}`),
+          droppedUrls: [],
+        })
+      : settled(stored.link, migrateOne(stored.link, entries, { dryRun: input.dryRun }, mesh)),
   );
   return { results };
 });
@@ -132,6 +140,13 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
     ...extra,
   });
 
+  // An expired link needs a new pairing code whatever else holds, so that is reported first.
+  if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
+    return report(
+      "expired",
+      `The link to ${name} expired. Link it again with a new pairing code from ${name}.`,
+    );
+  }
   const addresses = PeerLinks.linkAddresses(link.urls);
   if (addresses === undefined) {
     return report("unreadable", `${name} has a stored address that cannot be read. ${STAYS}`);
@@ -165,8 +180,15 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
   }
   const proven = yield* mesh.links.linkIdentity(link.environmentId).pipe(Effect.result);
   if (Result.isFailure(proven)) {
-    const outcome = proven.failure.reason === "unknown_link" ? "changed" : "verification_failed";
-    return report(outcome, `${proven.failure.message} ${STAYS}`);
+    if (proven.failure.reason !== "unknown_link") {
+      return report("verification_failed", `${proven.failure.message} ${STAYS}`);
+    }
+    // The same link still stored means its token is gone, not that the link changed.
+    const now = yield* mesh.links.get(link.environmentId);
+    const same = Option.isSome(now) && DateTime.Equivalence(now.value.linkedAt, link.linkedAt);
+    return same
+      ? report("credential_lost", `${proven.failure.message} ${STAYS}`)
+      : report("changed", proven.failure.message);
   }
   const identity = PeerLinks.meshIdentityOf(proven.success);
   if (identity === undefined) {

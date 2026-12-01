@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - The proof test needs a non-loopback address.
+import * as NodeOS from "node:os";
+
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
 import {
@@ -12,6 +15,7 @@ import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -24,14 +28,16 @@ import * as TestClock from "effect/testing/TestClock";
 import { descriptorOf, linkTo } from "../peer/PeerLinks.testkit.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
-import type { DiscoveredEntry } from "./discoveredEnvironments.ts";
+import { type DiscoveredEntry, MESH_DISCOVERED_TTL } from "./discoveredEnvironments.ts";
 import {
   concatenated,
   entryFor,
   type Linking,
   linking as linking_,
   persistentState,
+  serveMachine,
   tapTo,
+  withIdentity,
 } from "./MeshChannel.testkit.ts";
 import { MeshChannelLimits } from "./MeshChannelRoute.ts";
 import { noThreads, serveThreadMachine } from "./meshMigration.testkit.ts";
@@ -126,6 +132,15 @@ const migrate = (
       mcp: Context.get(a.context, PeerMcpClient.PeerMcpClient),
     });
   }).pipe(Effect.provide(a.context));
+
+/** This machine's first non-loopback IPv4 address; the test that needs one fails where none exists. */
+const lanAddress = () => {
+  const address = Object.values(NodeOS.networkInterfaces())
+    .flatMap((entries) => entries ?? [])
+    .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+  if (address === undefined) throw new Error("This machine has no non-loopback IPv4 address.");
+  return address;
+};
 
 const PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
 
@@ -689,25 +704,6 @@ it.effect("with --all, a link unlinked during the run is reported as changed", (
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("with --all, an expired link is listed with its reason", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const a = yield* linking;
-      const b = yield* tunnelLinked(a, box);
-      yield* sqlOf(a)`
-        UPDATE peer_environment_links SET expires_at = linked_at
-        WHERE environment_id = ${box.environmentId}
-      `;
-      const bearers = (yield* Ref.get(b.machine.bearers)).length;
-      const { results } = yield* migrate(a, [b.entry], all);
-      expect(outcomes(results)).toEqual(["verification_failed"]);
-      expect(results[0]?.message).toContain("expired");
-      expect((yield* Ref.get(b.machine.bearers)).length).toBe(bearers);
-      expect(yield* urlsOf(a, box)).toEqual([b.tunnelUrl]);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
 it.effect("two moves of one link at once move it once, and neither says it stayed", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -887,6 +883,136 @@ it.effect("a check whose channel outlived its lifetime still moves the link", ()
       }).pipe(Effect.provide(a.context));
       expect(outcomes(results)).toEqual(["migrated"]);
       expect((yield* Ref.get(b.seenDuringCheck)).length).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("moving a link with a tunnel and another address keeps the other address", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      const https = "https://box.example.invalid";
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET urls_json = ${JSON.stringify([b.tunnelUrl, https])}
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(outcomes(results)).toEqual(["migrated"]);
+      expect(yield* urlsOf(a, box)).toEqual([meshOriginFor(fingerprintOf(b.identity)), https]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a machine last heard longer ago than discovery keeps entries is not heard", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      // Its address may since belong to another machine, so the entry counts for nothing.
+      const lastSeenAt = DateTime.subtractDuration(
+        b.entry.lastSeenAt,
+        Duration.sum(MESH_DISCOVERED_TTL, Duration.seconds(1)),
+      );
+      const { results } = yield* migrate(a, [{ ...b.entry, lastSeenAt }], one(box));
+      expect(outcomes(results)).toEqual(["not_heard"]);
+      expect(b.tap.connections()).toBe(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("with --all, a stored link whose addresses do not decode is its own result", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      yield* tunnelLinked(a, tower);
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET urls_json = 'not json'
+        WHERE environment_id = ${tower.environmentId}
+      `;
+      const { results } = yield* migrate(a, [b.entry], all);
+      expect(
+        Object.fromEntries(results.map((result) => [result.environmentId, result.outcome])),
+      ).toEqual({ [box.environmentId]: "migrated", [tower.environmentId]: "unreadable" });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { name: "heard", state: "heard" },
+  { name: "not heard", state: "unheard" },
+  { name: "already on the mesh", state: "moved" },
+] as const)("reports an expired link as expired: $name", ({ state }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      if (state === "moved") yield* migrate(a, [b.entry], one(box));
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET expires_at = linked_at
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const before = yield* urlsOf(a, box);
+      const bearers = (yield* Ref.get(b.machine.bearers)).length;
+      const { results } = yield* migrate(a, state === "unheard" ? [] : [b.entry], all);
+      expect(outcomes(results)).toEqual(["expired"]);
+      expect(results[0]?.message).toContain("new pairing code");
+      expect((yield* Ref.get(b.machine.bearers)).length).toBe(bearers);
+      expect(yield* urlsOf(a, box)).toEqual(before);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a link whose token is gone from the secret store is reported as such", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      // The row stands but names a token the secret store does not hold.
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET secret_name = 'peer-link-token-gone'
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const { results } = yield* migrate(a, [b.entry], one(box));
+      expect(outcomes(results)).toEqual(["credential_lost"]);
+      expect(results[0]?.message).toContain("Link it again");
+      expect(yield* urlsOf(a, box)).toEqual([b.tunnelUrl]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("asks only the link's tunnel addresses for the identity it pins", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      // Another machine answers as this one at a LAN address the link also keeps.
+      const impostor = generateMeshIdentityKeyPair();
+      const other = yield* serveMachine({
+        descriptor: withIdentity(box, impostor),
+        proof: impostor,
+        channel: undefined,
+        listenOnEveryAddress: true,
+      });
+      const lan = `http://${lanAddress()}:${new URL(other.url).port}`;
+      // What answers at the tunnel now is another environment, so only the LAN address could prove.
+      const elsewhere = generateMeshIdentityKeyPair();
+      const tunnel = (yield* serveMachine({
+        descriptor: withIdentity(tower, elsewhere),
+        proof: elsewhere,
+        channel: undefined,
+      })).url;
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET urls_json = ${JSON.stringify([tunnel, lan])}
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const probes = yield* Ref.get(other.probes);
+      const heard = yield* entryFor(box, impostor, b.tap.url);
+      const { results } = yield* migrate(a, [heard], one(box));
+      expect(outcomes(results)).toEqual(["verification_failed"]);
+      expect(yield* Ref.get(other.probes)).toBe(probes);
+      expect(yield* urlsOf(a, box)).toEqual([tunnel, lan]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
