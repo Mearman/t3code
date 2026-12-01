@@ -218,11 +218,15 @@ const holdThrough = (a: Linking, identity: MeshIdentityKeyPair, ms: number, id: 
   );
 
 /**
- * Whether one more request rides the first connection through `tap`, the channel opened first,
- * with no other connection carrying its bytes. Re-pricing handshakes open and close others.
+ * Whether one more request rides the first connection through `tap`, the channel opened first, with no other connection carrying its bytes. Re-pricing handshakes open and close others, so each still closing is let close first: its last bytes would otherwise read as carrying the request.
  */
 const ridesFirstChannel = (a: Linking, identity: MeshIdentityKeyPair, tap: Tap) =>
   Effect.gen(function* () {
+    for (let others = tap.open() - 1; others > 0; others--) {
+      const closed = tap.nextClose();
+      if (tap.open() <= 1) break;
+      yield* settledWithin(closed, SETTLE_MS);
+    }
     const before = tap.sentBy();
     expect(yield* askThrough(a, identity)).toBe(200);
     const after = tap.sentBy();

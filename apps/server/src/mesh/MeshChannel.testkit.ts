@@ -412,6 +412,7 @@ export const tapTo = (url: string) =>
               busyAnswers += 1;
               sockets.add(client);
               client.on("error", () => {});
+              client.on("close", () => sockets.delete(client));
               client.once("data", () => client.end(BUSY_REPLY));
               return;
             }
