@@ -234,7 +234,7 @@ const layerTestOnEveryAddress = HttpServer.layerTestClient.pipe(
 /**
  * A machine on its own listener. `proof` signs its identity proofs; `channel` is its channel key, or none for a server without the channel, as an older or upstream one.
  */
-export const serveMachine = <E = never, R = never>(options: {
+export const serveMachine = <E = never, R = never, ET = never, RT = never>(options: {
   readonly descriptor: ExecutionEnvironmentDescriptor;
   readonly proof: MeshIdentityKeyPair;
   readonly channel: Effect.Effect<MeshChannelKey.MeshChannelKey["Service"]> | undefined;
@@ -246,6 +246,8 @@ export const serveMachine = <E = never, R = never>(options: {
   readonly listenOnEveryAddress?: boolean;
   /** More of its routes, as a machine serving linked threads has. */
   readonly routes?: Layer.Layer<never, E, R>;
+  /** Its `/mcp` tools, none by default. */
+  readonly tools?: Layer.Layer<never, ET, RT>;
 }) =>
   Layer.build(
     Layer.fresh(
@@ -255,7 +257,7 @@ export const serveMachine = <E = never, R = never>(options: {
     Effect.flatMap((server) =>
       servePeer(
         options.descriptor,
-        Layer.empty,
+        options.tools ?? Layer.empty,
         (options.channel === undefined
           ? Layer.merge(layerProbeRoutes, options.routes ?? Layer.empty)
           : Layer.mergeAll(
