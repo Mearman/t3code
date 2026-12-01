@@ -202,7 +202,7 @@ const migrateOne = Effect.fn("MeshDiscovery.migrateOne")(function* (
     reason: "unreachable",
     message: `${name} did not answer a thread read through the mesh channel in time.`,
   });
-  // A channel may end at its lifetime under a request: the check is tried once more on a new one.
+  // The channels replace one that drains; a connection cut under the read is tried once more.
   const verified = yield* Effect.gen(function* () {
     yield* mesh.channels.open(fingerprint, name);
     const resolved = yield* mesh.links.resolveAtMesh(link.environmentId, identity);

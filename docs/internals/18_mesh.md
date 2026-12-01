@@ -385,11 +385,12 @@ no gain and could only be undone with a new pairing code.
   The machine must be heard with that key; heard with another, nothing is sent.
 - **Verified first.** With the tunnel link untouched, the channel opens to that identity (it ends
   only at that key), the machine answers as itself there, and a thread read with the link's own
-  token succeeds within a bound, tried once more if its channel ended under it. Only then does one
-  transaction replace the loopback addresses with the mesh origin and store the key and the heard
-  addresses, refused if the link changed, was linked again or keeps another key. Each machine's
-  failure, an unexpected one or a stored address that does not parse included, is that machine's
-  outcome and `--all` carries on, expired links listed too. A dry run stops before the channel.
+  token succeeds within a bound. A channel that drains at its lifetime is replaced by the channels
+  themselves; a connection cut under the read is tried once more. Only then does one transaction
+  replace the loopback addresses with the mesh origin and store the key and the heard addresses,
+  refused if the link changed, was linked again or keeps another key. Each machine's failure, an
+  unexpected one or a stored address that does not parse included, is that machine's outcome and
+  `--all` carries on, expired links listed too. A dry run stops before the channel.
 - **Going back.** There is no reverse command: unlink, then link again over the tunnel with a new
   pairing code. Linking at the old loopback address while the mesh link stands is refused as
   already linked at another address. A moved link holds only the mesh origin, so a server

@@ -12,6 +12,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { certified, serveMachine, withIdentity } from "./MeshChannel.testkit.ts";
+import type * as MeshChannelRoute from "./MeshChannelRoute.ts";
 
 const threadToolkit = Toolkit.make(
   Tool.make("t3_thread_list", {
@@ -43,8 +44,10 @@ export const serveThreadMachine = (options: {
     input: OrchestratorMcpThreadListInput,
   ) => Effect.Effect<OrchestratorMcpThreadListResult, OrchestratorMcpFailure>;
   readonly channel?: boolean;
+  readonly limits?: Partial<typeof MeshChannelRoute.MeshChannelLimits.Service>;
 }) =>
   serveMachine({
+    ...(options.limits === undefined ? {} : { limits: options.limits }),
     descriptor: withIdentity(options.descriptor, options.identity),
     proof: options.identity,
     channel:
