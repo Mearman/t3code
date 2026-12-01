@@ -195,10 +195,11 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   already priced takes two agreeing samples to change, a new one three. The open channel's route is
   priced first from the budget, ahead of the others, while it is short of those three, after a
   network change and again every few intervals, so a path that degrades under a long-lived channel
-  is left. That pricing is asked for at most once a measuring interval and its handshake goes after
-  the other routes' in the round, so an address that refuses new connections, answers them busy or
-  leaves them unanswered while its channel works neither takes the whole budget nor holds the other
-  routes' measurements behind its dial deadline. Each kind of route can add a standing cost, which
+  is left. That pricing is asked for at most once a measuring interval, a network change included,
+  and its handshake goes after the other routes' in the round, so neither an address that refuses
+  new connections, answers them busy or leaves them unanswered while its channel works, nor an
+  interface that changes at every poll, lets it take the whole budget or hold the other routes'
+  measurements behind its dial deadline. Each kind of route can add a standing cost, which
   is how a relay route
   ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
 - **Busy answers.** A machine that answers that it is full was reached, but anything that holds the
@@ -223,9 +224,10 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   a resumption ticket, and only at the address that earned it; a measurement never spends one, so
   measuring cannot move a channel between the machine's pools.
 - **Network changes.** When discovery sees the interfaces change, each in-use machine is measured
-  again at once, the switch delay is lifted until the next deliberate switch (a failover meanwhile
-  leaves it lifted), and one failed measurement marks a route down. With discovery off, a dead route
-  is found by the periodic measurement, later.
+  again at once (the open channel checked inside it, its route priced once its pricing wait from the
+  last interval has passed), the switch delay is lifted until the next deliberate switch (a failover
+  meanwhile leaves it lifted), and one failed measurement marks a route down. With discovery off, a
+  dead route is found by the periodic measurement, later.
 - **Cost.** A machine is measured only for a while after a request last used it. Measuring an open
   channel is traffic that keeps it from the machine's idle close, so a channel nobody uses stays
   open for at most that while plus the idle limit, then closes. Handshakes run one at a time, so

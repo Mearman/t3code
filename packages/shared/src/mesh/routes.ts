@@ -98,7 +98,7 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    */
   dialing(key: string, nowMs: number): boolean;
   /**
-   * Asks for a handshake to price `key` apart from `dueProbes`, as the route under an open channel, which is checked for free: true, spending one measurement from the budget `dueProbes` draws on, when its price needs a handshake, none was asked for it this way within a measuring interval (a network change lifts that wait) and the budget has one. Called before `dueProbes`, it is served first, but a route whose pricing keeps failing takes at most one measurement a measuring interval, so the other routes are still measured.
+   * Asks for a handshake to price `key` apart from `dueProbes`, as the route under an open channel, which is checked for free: true, spending one measurement from the budget `dueProbes` draws on, when its price needs a handshake, none was asked for it this way within a measuring interval and the budget has one. A network change makes its price need a handshake but does not lift that wait, so however often networks change it takes at most one measurement a measuring interval: called before `dueProbes`, it is served first, and the budget, which earns more than one an interval, still measures the other routes.
    */
   askToPrice(key: string, nowMs: number): boolean;
   /** A measurement over `key` completed after `rttMs`. */
@@ -361,7 +361,6 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       for (const route of routes.values()) {
         route.stale = true;
         route.pending = true;
-        route.pricingAskedAtMs = undefined;
       }
       dwellLifted = true;
     },
