@@ -588,9 +588,11 @@ it.effect("keeps a standby that answered busy a few times, and fails over to it"
       const entry = yield* entryFor(box, identity, first.url, standby.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
-      // Busy, busy, then a completed handshake: the standby works.
+      // Busy, busy, then a completed handshake: the standby works. Counted down, it would not be
+      // measured again within its wait, and the last handshake would never be made.
       for (let round = 0; round <= MESH_ROUTE_BUSY_LIMIT; round++) yield* nextRound(a);
       expect(standby.busyAnswers()).toBe(MESH_ROUTE_BUSY_LIMIT);
+      expect(standby.connections()).toBe(MESH_ROUTE_BUSY_LIMIT + 1);
 
       first.goDark();
       for (let round = 0; round < MESH_ROUTE_DOWN_AFTER_FAILURES; round++) yield* nextRound(a);
