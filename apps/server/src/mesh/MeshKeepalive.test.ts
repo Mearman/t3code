@@ -190,7 +190,7 @@ it.effect(
           fingerprint: meshIdentityFingerprint(m.identity.publicKey),
           url: m.proxy.url,
         });
-        // The next request opens a channel over the standby, and never dials the dark address again.
+        // The next request opens a channel over the standby and never dials the dark address again.
         const dialled = m.proxy.connections();
         expect(yield* i.get(m.entry.fingerprint)).toBe(200);
         expect(m.proxy.connections()).toBe(dialled);
