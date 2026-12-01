@@ -212,9 +212,10 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   takes new requests at once, and a channel over the down route is closed, so requests stuck on it
   fail rather than hang. A channel whose keepalives go unanswered marks its route down the same way,
   at once. A down route is measured or dialled again only after a longer wait, except that when
-  every route is down a request may still try the one it tried least recently, at most one such dial
-  a measuring interval for the machine, so a machine whose route comes back is reached without
-  waiting out the longer wait.
+  every route is down a request may still try one: at once a route whose channel was found dead
+  since a request last dialled it, since that was no failed dial, and otherwise the one tried least
+  recently, at most one such dial a measuring interval for the machine, so a machine whose route
+  comes back is reached without waiting out the longer wait.
 - **Channels end.** The machine closes an idle channel, and at an anonymous channel's lifetime it
   drains it: no new streams, a grace for open ones, then close. A drain is not a failed route: the
   draining channel stops taking requests, the ones on it finish, and the next request opens a new

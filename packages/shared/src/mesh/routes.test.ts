@@ -638,6 +638,45 @@ describe("mesh route choice", () => {
     expect(keys(routes.dialPlan(2))).toEqual([]);
   });
 
+  it("tries a route found dead at once, though a request dialled another within the interval", () => {
+    const routes = settled(5, 6);
+    expect(routes.active?.key).toBe("active");
+    // A request dials the other route and it fails; a measurement fails it too, so it is down.
+    expect(routes.dialing("other", 1_000)).toBe(true);
+    routes.failed("other", 1_000);
+    routes.failed("other", 2_000);
+    // The active route's channel misses its keepalives: every route is now down.
+    routes.down("active", 6_000);
+    expect(keys(routes.dialPlan(7_000))).toEqual(["active"]);
+    // Tried once at once, it is paced like any last resort from then.
+    expect(routes.dialing("active", 7_000)).toBe(true);
+    routes.failed("active", 7_000);
+    expect(keys(routes.dialPlan(8_000))).toEqual([]);
+    expect(keys(routes.dialPlan(7_000 + MESH_ROUTE_PROBE_INTERVAL_MS))).toHaveLength(1);
+  });
+
+  it("paces a last resort by the machine's latest dial when no channel was found dead", () => {
+    const routes = router();
+    routes.update([route("a"), route("b")], 0);
+    expect(routes.dialing("b", 1_000)).toBe(true);
+    for (const key of ["a", "b"]) failUntilDown(routes, key, 1_000);
+    expect(keys(routes.dialPlan(1_000 + MESH_ROUTE_PROBE_INTERVAL_MS - 1))).toEqual([]);
+    expect(keys(routes.dialPlan(1_000 + MESH_ROUTE_PROBE_INTERVAL_MS))).toEqual(["a"]);
+  });
+
+  it("drops the try at once for a route measured working again before any request", () => {
+    const routes = router();
+    routes.update([route("only")], 0);
+    expect(routes.dialing("only", 0)).toBe(true);
+    routes.succeeded("only", 5, 0);
+    routes.down("only", 1);
+    // Measured working again, then failed until down by measurements alone: no channel was found dead since, so a request waits out the machine's pace from its own dial.
+    routes.succeeded("only", 5, 2);
+    failUntilDown(routes, "only", 3);
+    expect(keys(routes.dialPlan(4))).toEqual([]);
+    expect(keys(routes.dialPlan(MESH_ROUTE_PROBE_INTERVAL_MS))).toEqual(["only"]);
+  });
+
   it("keeps the working route when more routes are known than it keeps", () => {
     const routes = router();
     const extra = Array.from({ length: STATED_MAX_CANDIDATES }, (_, index) =>
