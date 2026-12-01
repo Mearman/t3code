@@ -12,6 +12,7 @@ import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
 import { meshOriginFor } from "@t3tools/shared/mesh/origin";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
@@ -32,6 +33,7 @@ import {
   persistentState,
   tapTo,
 } from "./MeshChannel.testkit.ts";
+import { MeshChannelLimits } from "./MeshChannelRoute.ts";
 import { noThreads, serveThreadMachine } from "./meshMigration.testkit.ts";
 import {
   formatMigrations,
@@ -49,7 +51,11 @@ const linking = linking_(laptop);
 const tunnelLinked = Effect.fn(function* (
   a: Linking,
   descriptor: ExecutionEnvironmentDescriptor,
-  options: { readonly channel?: boolean; readonly heardAs?: MeshIdentityKeyPair } = {},
+  options: {
+    readonly channel?: boolean;
+    readonly heardAs?: MeshIdentityKeyPair;
+    readonly limits?: Partial<typeof MeshChannelLimits.Service>;
+  } = {},
 ) {
   const identity = generateMeshIdentityKeyPair();
   // What the link looks like each time the machine answers a thread read, and whether it refuses.
@@ -65,6 +71,7 @@ const tunnelLinked = Effect.fn(function* (
     descriptor,
     identity,
     ...(options.channel === false ? { channel: false } : {}),
+    ...(options.limits === undefined ? {} : { limits: options.limits }),
     list: (input) =>
       Effect.gen(function* () {
         yield* Ref.update(params, (seen) => [...seen, input]);
@@ -849,6 +856,37 @@ it.effect.each([
         expect(b.tap.connections()).toBe(0);
         expect(yield* urlsOf(a, box)).toEqual([b.tunnelUrl]);
       }
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a check whose channel outlived its lifetime still moves the link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const anonymous = MeshChannelLimits.defaultValue().anonymous;
+      // No idle close inside the jump, so only the lifetime ends the channel.
+      const limits = { anonymous: { ...anonymous, idleLimit: Duration.minutes(30) } };
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box, { limits });
+      const entries = [b.entry];
+      yield* a.channels.setRoutes(() => entries);
+      const { results } = yield* migrateToMesh({ active: true, entries }, one(box), {
+        links: a.links,
+        channels: {
+          // The channel opens, then outlives its lifetime before the check asks anything.
+          open: (fingerprint, label) =>
+            a.channels
+              .open(fingerprint, label)
+              .pipe(
+                Effect.andThen(
+                  TestClock.adjust(Duration.sum(anonymous.lifetime, Duration.seconds(1))),
+                ),
+              ),
+        },
+        mcp: Context.get(a.context, PeerMcpClient.PeerMcpClient),
+      }).pipe(Effect.provide(a.context));
+      expect(outcomes(results)).toEqual(["migrated"]);
+      expect((yield* Ref.get(b.seenDuringCheck)).length).toBe(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
