@@ -195,7 +195,11 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   already priced takes two agreeing samples to change, a new one three. The open channel's route is
   priced first from the budget, ahead of the others, while it is short of those three, after a
   network change and again every few intervals, so a path that degrades under a long-lived channel
-  is left. Each kind of route can add a standing cost, which is how a relay route
+  is left. That pricing is asked for at most once a measuring interval and its handshake goes after
+  the other routes' in the round, so an address that refuses new connections, answers them busy or
+  leaves them unanswered while its channel works neither takes the whole budget nor holds the other
+  routes' measurements behind its dial deadline. Each kind of route can add a standing cost, which
+  is how a relay route
   ([#67](https://github.com/Mearman/t3code/issues/67)) joins as another kind.
 - **Busy answers.** A machine that answers that it is full was reached, but anything that holds the
   address can answer that, so only a few busy answers in a row count as reaching it; after that each
@@ -225,7 +229,8 @@ with no I/O of its own; [`MeshChannels.ts`](../../apps/server/src/mesh/MeshChann
   channel is traffic that keeps it from the machine's idle close, so a channel nobody uses stays
   open for at most that while plus the idle limit, then closes. Handshakes run one at a time, so
   measuring holds at most one of the machine's per-source slots, and come from a small budget that
-  refills slowly, spent on the least recently measured route first so every route takes its turn.
+  refills slowly, spent on the least recently measured route first so every route takes its turn;
+  the open route's pricing, served ahead of them, takes less of it each interval than it earns.
   Requests that find no open channel dial from a budget of their own: one dial per known route at
   once, then one more each refill. Routing state is kept for a bounded number of machines; the least
   recently used one with no open channel makes room, and unlinking a machine drops its state.

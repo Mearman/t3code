@@ -637,13 +637,8 @@ const makeMeshChannels = (options: {
     refresh(machine);
     const current = machine.current;
     const nowMs = options.nowMillis();
-    // The open channel's route carries the traffic, so pricing it by a handshake comes first from
-    // the budget, ahead of the other routes: while its price is short of a full window, predates a
-    // network change or is older than the re-pricing interval.
-    const priceOpen =
-      current !== undefined &&
-      machine.router.needsHandshake(current.key, nowMs) &&
-      machine.router.spendProbe(nowMs);
+    // The open channel's route carries the traffic, so pricing it by a handshake comes first from the budget, ahead of the other routes: while its price is short of a full window, predates a network change or is older than the re-pricing interval. The router asks for it at most once a measuring interval, so pricing that keeps failing never takes the whole budget.
+    const priceOpen = current !== undefined && machine.router.askToPrice(current.key, nowMs);
     // The open channel is also checked inside it for free: only that shows the channel works.
     const free = new Set(current === undefined ? [] : [current.key]);
     const due = machine.router.dueProbes(nowMs, free);
@@ -669,10 +664,8 @@ const makeMeshChannels = (options: {
       );
     };
     const handshaken = due.filter((route) => !free.has(route.key));
-    // One handshake at a time, the open route's first, so probing a machine holds at most one of
-    // its per-source slots; the open channel is checked alongside, since that takes no slot.
+    // One handshake at a time, so probing a machine holds at most one of its per-source slots; the open channel is checked alongside, since that takes no slot. The open route's pricing goes last, so an address that leaves new handshakes unanswered until the dial deadline delays no other route's measurement.
     const handshakes = (async () => {
-      await priceOpenRoute();
       for (const route of handshaken) {
         const channel = await measure(machine, route, false).catch(() => undefined);
         if (channel === undefined) continue;
@@ -684,6 +677,7 @@ const makeMeshChannels = (options: {
         if (replaces) adopt(machine, channel, route.key);
         else channel.close();
       }
+      await priceOpenRoute();
     })();
     await Promise.all([handshakes, checked]);
     closeDead(machine);

@@ -53,6 +53,8 @@ interface RouteState<C extends MeshRouteCandidate> {
   askedAtMs: number | undefined;
   /** When a request last dialled it, which paces a last-resort dial apart from measuring. */
   dialedAtMs: number | undefined;
+  /** When a handshake was last asked for to price it apart from `dueProbes`, as under an open channel. */
+  pricingAskedAtMs: number | undefined;
   /** Measured before the last network change, so its figures may describe another network. */
   stale: boolean;
   /** Due at once, as after a network change; cleared when it is asked for. */
@@ -98,10 +100,9 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    */
   dialing(key: string, nowMs: number): boolean;
   /**
-   * Spends one measurement from the budget `dueProbes` draws on, for a handshake asked for apart
-   * from it, as pricing a route already checked for free. False when the budget is spent.
+   * Asks for a handshake to price `key` apart from `dueProbes`, as the route under an open channel, which is checked for free: true, spending one measurement from the budget `dueProbes` draws on, when its price needs a handshake, none was asked for it this way within a measuring interval (a network change lifts that wait) and the budget has one. Called before `dueProbes`, it is served first, but a route whose pricing keeps failing takes at most one measurement a measuring interval, so the other routes are still measured.
    */
-  spendProbe(nowMs: number): boolean;
+  askToPrice(key: string, nowMs: number): boolean;
   /** A measurement over `key` completed after `rttMs`. */
   succeeded(key: string, rttMs: number, nowMs: number): void;
   /**
@@ -188,6 +189,12 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     }
   };
 
+  const needsHandshake = (route: RouteState<C>, nowMs: number) =>
+    route.stale ||
+    route.samples.length < MESH_ROUTE_PRICE_SAMPLES ||
+    route.pricedAtMs === undefined ||
+    nowMs - route.pricedAtMs >= MESH_ROUTE_REPRICE_MS;
+
   const waited = (route: RouteState<C>, nowMs: number, waitMs: number) =>
     route.askedAtMs === undefined || nowMs - route.askedAtMs >= waitMs;
 
@@ -238,6 +245,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
                 busy: 0,
                 askedAtMs: undefined,
                 dialedAtMs: undefined,
+                pricingAskedAtMs: undefined,
                 stale: false,
                 pending: false,
               }
@@ -258,7 +266,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     },
     order: () => order().map((route) => route.candidate),
     dueProbes(nowMs, free = new Set()) {
-      // Least recently asked first, so every route takes its turn however small the budget.
+      // Least recently asked first, so every route takes its turn: pricing asked apart from this takes at most one measurement a measuring interval, and the budget earns more than one.
       const waiting = [...routes.values()]
         .filter((route) => due(route, nowMs))
         .sort(
@@ -273,7 +281,15 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       }
       return picked;
     },
-    spendProbe: (nowMs) => probes.take(nowMs),
+    askToPrice(key, nowMs) {
+      const route = routes.get(key);
+      if (route === undefined || !needsHandshake(route, nowMs)) return false;
+      const asked = route.pricingAskedAtMs;
+      if (asked !== undefined && nowMs - asked < MESH_ROUTE_PROBE_INTERVAL_MS) return false;
+      if (!probes.take(nowMs)) return false;
+      route.pricingAskedAtMs = nowMs;
+      return true;
+    },
     dialPlan(nowMs) {
       const all = order();
       const ready = all.filter(
@@ -317,13 +333,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
     },
     needsHandshake(key, nowMs) {
       const route = routes.get(key);
-      if (route === undefined) return false;
-      return (
-        route.stale ||
-        route.samples.length < MESH_ROUTE_PRICE_SAMPLES ||
-        route.pricedAtMs === undefined ||
-        nowMs - route.pricedAtMs >= MESH_ROUTE_REPRICE_MS
-      );
+      return route !== undefined && needsHandshake(route, nowMs);
     },
     failed(key, nowMs) {
       const route = routes.get(key);
@@ -353,6 +363,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       for (const route of routes.values()) {
         route.stale = true;
         route.pending = true;
+        route.pricingAskedAtMs = undefined;
       }
       dwellLifted = true;
     },
