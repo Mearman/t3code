@@ -1448,3 +1448,101 @@ it.effect("re-prices the open route with a channel it then closes, keeping the o
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+/**
+ * What the address of an open channel does to new connections while the channel itself works: the test's own case, or a healthy address as the control.
+ */
+const OPEN_ADDRESS_CASES = [
+  { label: "healthy (control)", spoil: () => undefined, unanswered: false },
+  { label: "answering busy", spoil: (tap: Tap) => tap.answerBusy(), unanswered: false },
+  { label: "cutting new connections", spoil: (tap: Tap) => tap.cutNew(true), unanswered: false },
+  {
+    label: "leaving new handshakes unanswered",
+    // Far past the span, and within a timer's range, which would otherwise fire at once.
+    spoil: (tap: Tap) => tap.slowNew(Duration.toMillis(Duration.days(1))),
+    unanswered: true,
+  },
+] as const;
+
+it.effect.each(OPEN_ADDRESS_CASES)(
+  "measures the other routes every interval while the open channel's address is $label",
+  ({ spoil, unanswered }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // The test runs each round at the layer's own cadence, so every round is counted.
+        const { identity, b, a } = yield* productionMachine(undefined, "test");
+        const dialTimeoutMs = Duration.toMillis(
+          MeshChannels.MeshChannelTimings.defaultValue().dialTimeout,
+        );
+        const open = yield* tapTo(b.url);
+        const other = yield* tapTo(b.url);
+        const entry = yield* entryFor(box, identity, open.url, other.url);
+        yield* a.channels.setRoutes(() => [entry]);
+        expect(yield* askThrough(a, identity)).toBe(200);
+        let dialled: (() => void) | undefined;
+        open.onConnection(() => dialled?.());
+        const otherAt: Array<number> = [];
+        const openAt: Array<number> = [];
+        const roundsAt: Array<number> = [];
+        const counted = { other: other.connections(), open: open.connections() };
+        /**
+         * One round, at the layer's cadence. Once `spoiled`, a handshake the open address leaves unanswered waits out its dial deadline while the round runs, as the layer's clock lets it.
+         */
+        const tick = (spoiled: boolean) =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust(Duration.millis(STATED.probeTickMs));
+            if (spoiled && unanswered) {
+              const reached = new Promise<"dialled">((settle) => {
+                dialled = () => settle("dialled");
+              });
+              const round = yield* Effect.forkChild(a.channels.probe);
+              const first = yield* Effect.raceFirst(
+                Fiber.join(round).pipe(Effect.as("ended" as const)),
+                Effect.promise(() => reached),
+              );
+              if (first === "dialled") yield* TestClock.adjust(Duration.millis(dialTimeoutMs));
+              yield* Fiber.join(round);
+            } else {
+              yield* a.channels.probe;
+            }
+            dialled = undefined;
+            const nowMs = yield* Clock.currentTimeMillis;
+            roundsAt.push(nowMs);
+            if (other.connections() > counted.other) otherAt.push(nowMs);
+            if (open.connections() > counted.open) openAt.push(nowMs);
+            counted.other = other.connections();
+            counted.open = open.connections();
+          });
+        // Both routes are priced first, the open one by a full window of handshakes.
+        const pricingTicks = (PRICING_ROUNDS * MESH_ROUTE_PROBE_INTERVAL_MS) / STATED.probeTickMs;
+        for (let round = 0; round < pricingTicks; round++) yield* tick(false);
+        expect(yield* ridesFirstChannel(a, identity, open)).toBe(true);
+        spoil(open);
+        otherAt.length = 0;
+        openAt.length = 0;
+        roundsAt.length = 0;
+        const startMs = yield* Clock.currentTimeMillis;
+        // Long enough for the open route's price to age past the re-pricing interval several times, with a request well inside each in-use window to keep the machine measured.
+        const spanMs = 4 * MESH_ROUTE_REPRICE_MS;
+        for (let round = 1; (yield* Clock.currentTimeMillis) - startMs < spanMs; round++) {
+          yield* tick(true);
+          if (round % (MESH_ROUTE_REPRICE_MS / STATED.probeTickMs) === 0) {
+            expect(yield* askThrough(a, identity)).toBe(200);
+          }
+        }
+        const endMs = yield* Clock.currentTimeMillis;
+        const gaps = (marks: ReadonlyArray<number>) =>
+          marks.slice(1).map((time, index) => time - (marks[index] ?? 0));
+        // The other route was handshaken in every measuring interval of the span, as in the control, give or take the spacing of the rounds: the open route's pricing never took the budget from it nor held the queue ahead of it.
+        const spacingMs = Math.max(...gaps([startMs, ...roundsAt]));
+        expect(Math.max(...gaps([startMs, ...otherAt, endMs]))).toBeLessThanOrEqual(
+          MESH_ROUTE_PROBE_INTERVAL_MS + spacingMs,
+        );
+        // The open address was dialled for its price, and at most once a measuring interval.
+        expect(openAt.length).toBeGreaterThan(1);
+        expect(Math.min(...gaps(openAt))).toBeGreaterThanOrEqual(MESH_ROUTE_PROBE_INTERVAL_MS);
+        // And requests still ride the channel opened first.
+        expect(yield* ridesFirstChannel(a, identity, open)).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

@@ -52,27 +52,29 @@ const settled = (activeRtt: number, otherRtt: number) => {
 };
 
 /**
- * One measuring round as the channel manager drives it, with `open` the route under the open
- * channel: it is checked for free, and handshaken too when its price needs one; every other due
- * route is handshaken, at the round trip `rtt` gives.
+ * One measuring round as the channel manager drives it, in its order, with `open` the route under the open channel: its pricing handshake is asked for first, then the due routes; the open one is checked for free, and answers. Every handshake takes the round trip `rtt` gives, or fails when it gives none; a failed one to the open route counts nothing, its channel shown alive.
  */
 const round = (
   routes: ReturnType<typeof router>,
   nowMs: number,
   open: string | undefined,
-  rtt: (key: string) => number,
+  rtt: (key: string) => number | undefined,
 ) => {
+  const priced = open !== undefined && routes.askToPrice(open, nowMs);
   const free = new Set(open === undefined ? [] : [open]);
-  for (const probe of routes.dueProbes(nowMs, free)) {
-    if (!free.has(probe.key)) {
-      routes.succeeded(probe.key, rtt(probe.key), nowMs);
-      continue;
-    }
-    routes.alive(probe.key, nowMs);
-    if (routes.needsHandshake(probe.key, nowMs) && routes.spendProbe(nowMs)) {
-      routes.succeeded(probe.key, rtt(probe.key), nowMs);
-    }
+  const due = routes.dueProbes(nowMs, free);
+  if (open !== undefined && (priced || due.some((probe) => probe.key === open))) {
+    routes.alive(open, nowMs);
   }
+  for (const probe of due) {
+    if (free.has(probe.key)) continue;
+    const measured = rtt(probe.key);
+    if (measured === undefined) routes.failed(probe.key, nowMs);
+    else routes.succeeded(probe.key, measured, nowMs);
+  }
+  if (open === undefined || !priced) return;
+  const measured = rtt(open);
+  if (measured !== undefined) routes.succeeded(open, measured, nowMs);
 };
 const failUntilDown = (routes: ReturnType<typeof router>, key: string, nowMs: number) => {
   for (let attempt = 0; attempt < MESH_ROUTE_DOWN_AFTER_FAILURES; attempt++) {
@@ -270,6 +272,48 @@ describe("mesh route choice", () => {
     const gaps = handshakes.slice(1).map((time, index) => time - (handshakes[index] ?? 0));
     expect(handshakes.length).toBeGreaterThan(0);
     expect(Math.min(...gaps)).toBeGreaterThanOrEqual(MESH_ROUTE_REPRICE_MS);
+  });
+
+  it("keeps measuring the other routes while handshakes to the open route keep failing", () => {
+    const routes = settled(5, 6);
+    // Rounds come more often than the budget refills, as the channel manager's do, and every handshake to the open channel's address fails while the channel itself answers.
+    const tickMs = MESH_ROUTE_PROBE_REFILL_MS / 3;
+    const spanMs = 20 * MESH_ROUTE_PROBE_INTERVAL_MS;
+    const other: Array<number> = [];
+    const open: Array<number> = [];
+    for (let nowMs = tickMs; nowMs <= spanMs; nowMs += tickMs) {
+      round(routes, nowMs, "active", (key) => {
+        if (key === "active") {
+          open.push(nowMs);
+          return undefined;
+        }
+        other.push(nowMs);
+        return 6;
+      });
+    }
+    // The open route's price is due from the re-pricing interval on, and stays due as each try fails; it is asked for at most once a measuring interval, never the whole budget.
+    expect(open.length).toBeGreaterThan(0);
+    const openGaps = open.slice(1).map((time, index) => time - (open[index] ?? 0));
+    expect(Math.min(...openGaps)).toBeGreaterThanOrEqual(MESH_ROUTE_PROBE_INTERVAL_MS);
+    // The other route is measured every interval throughout, as it is while the open one prices.
+    const otherGaps = other.slice(1).map((time, index) => time - (other[index] ?? 0));
+    expect(other[0]).toBeLessThanOrEqual(MESH_ROUTE_PROBE_INTERVAL_MS);
+    expect(Math.max(...otherGaps)).toBe(MESH_ROUTE_PROBE_INTERVAL_MS);
+    expect(other.at(-1)).toBeGreaterThan(spanMs - MESH_ROUTE_PROBE_INTERVAL_MS);
+  });
+
+  it("asks to price the open route again at once after a network change", () => {
+    const routes = settled(5, 6);
+    const repriceAt = MESH_ROUTE_REPRICE_MS;
+    expect(routes.askToPrice("active", repriceAt)).toBe(true);
+    // Its handshake failed; the next ask waits a measuring interval...
+    expect(routes.askToPrice("active", repriceAt + 1)).toBe(false);
+    // ...unless the network changed, which makes its figure suspect now.
+    routes.networkChanged();
+    expect(routes.askToPrice("active", repriceAt + 2)).toBe(true);
+    // A route whose price needs no handshake is never asked for.
+    routes.succeeded("other", 6, repriceAt + 2);
+    expect(routes.askToPrice("other", repriceAt + 3)).toBe(false);
   });
 
   it("keeps a route working on a liveness check, without changing its round trip", () => {
