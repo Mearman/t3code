@@ -99,6 +99,11 @@ export interface ResolvedPeerLink {
   readonly capabilities: ExecutionEnvironmentCapabilities;
 }
 
+/** A stored link, or the id and label of a row whose other fields do not decode. */
+export type StoredPeerLink =
+  | { readonly _tag: "readable"; readonly link: PeerLink }
+  | { readonly _tag: "unreadable"; readonly environmentId: EnvironmentId; readonly label: string };
+
 /** A link resolved at the mesh origin of the identity its machine proved. */
 export interface MeshResolvedPeerLink extends ResolvedPeerLink {
   readonly identity: MeshIdentity;
@@ -174,8 +179,11 @@ export class PeerLinks extends Context.Service<
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
-    /** Every stored link, expired ones too, without asking any machine. */
-    readonly stored: Effect.Effect<ReadonlyArray<PeerLink>, PeerLinkError>;
+    /**
+     * Every stored link, expired ones too, without asking any machine. A row that does not decode
+     * is listed by its id and label alone, so one bad row hides no other link.
+     */
+    readonly stored: Effect.Effect<ReadonlyArray<StoredPeerLink>, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
     readonly get: (
       environmentId: EnvironmentId,
@@ -200,7 +208,8 @@ export class PeerLinks extends Context.Service<
     readonly recordMeshAddresses: (route: MeshRouteEntry) => Effect.Effect<void>;
     /**
      * The mesh identity key of the linked machine: the one stored on its link, or else the one the
-     * machine proves over the link's own addresses now. No credential is sent for it.
+     * machine proves now over the link's loopback tunnel addresses, never its others, which anyone
+     * on that network could answer at. No credential is sent for it.
      */
     readonly linkIdentity: (environmentId: EnvironmentId) => Effect.Effect<string, PeerLinkError>;
     /**
@@ -917,11 +926,24 @@ const make = Effect.gen(function* () {
   });
 
   const stored: PeerLinks["Service"]["stored"] = Effect.suspend(() => readRows).pipe(
-    Effect.flatMap((rows) => Effect.forEach(rows, toLink)),
+    Effect.flatMap((rows) =>
+      Effect.forEach(rows, (row) =>
+        toLink(row).pipe(
+          Effect.match({
+            onSuccess: (link): StoredPeerLink => ({ _tag: "readable", link }),
+            onFailure: (): StoredPeerLink => ({
+              _tag: "unreadable",
+              environmentId: EnvironmentId.make(row.environment_id),
+              label: row.label,
+            }),
+          }),
+        ),
+      ),
+    ),
   );
 
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
-    const links = yield* stored;
+    const links = yield* Effect.forEach(yield* readRows, toLink);
     const now = yield* DateTime.now;
     return links.flatMap((link) =>
       DateTime.isGreaterThan(link.expiresAt, now)
@@ -1095,11 +1117,12 @@ const make = Effect.gen(function* () {
       if (link.meshIdentityKey !== undefined) return link.meshIdentityKey;
       const unproven = new PeerLinkError({
         reason: "unreachable",
-        message: `${printableText(link.label)} did not prove a mesh identity at ${link.urls.join(", ")}.`,
+        message: `${printableText(link.label)} did not prove a mesh identity at its tunnel address.`,
       });
-      // An address that does not parse is not one to ask; a race over none never settles.
-      const origins = link.urls.flatMap((url) => URL.parse(url)?.origin ?? []);
-      if (origins.length === 0) return yield* unproven;
+      // Only a tunnel is this machine's own route to the linked one; a race over none never settles.
+      const addresses = linkAddresses(link.urls);
+      if (addresses === undefined || addresses.tunnels.length === 0) return yield* unproven;
+      const origins = addresses.tunnels.map((url) => new URL(url).origin);
       return yield* Effect.raceAll(
         origins.map((origin) =>
           Effect.gen(function* () {
