@@ -1,8 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - A raw initiator speaks to the route over a socket.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeTimers from "node:timers";
+import * as NodeTls from "node:tls";
 
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
@@ -340,7 +342,13 @@ export interface Tap {
    * on them stays in flight while new connections, a measuring handshake among them, carry on.
    */
   readonly hold: () => void;
+  /** Replies on the next connection made are held until `release`, as `hold` does for open ones. */
+  readonly holdNext: () => void;
   readonly release: () => void;
+  /**
+   * While on, each new connection is cut as it is accepted, before any byte crosses, as an address that stopped taking connections does; connections already open carry on.
+   */
+  readonly cutNew: (on: boolean) => void;
   /**
    * Connections open now carry each chunk `ms` late from here on, and new ones do not: a machine
    * slow to answer requests on its open channel while a fresh handshake is quick.
@@ -358,16 +366,16 @@ export interface Tap {
   readonly nextClose: () => Promise<void>;
 }
 
+/** The longest delay a Node timer keeps; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 const BUSY_REPLY =
   "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
 /**
- * Every byte between two machines, each way, as anyone on the network could record it. A tap can
- * go dark as a route does when its network goes away (open connections carry nothing, new ones are
- * cut), answer busy as a full machine or a host that took the address over does, or delay each
- * chunk by `delayMs` of real time, as a slower path does.
+ * Every byte between two machines, each way, as anyone on the network could record it. A tap can go dark as a route does when its network goes away (open connections carry nothing, new ones are cut), answer busy as a full machine or a host that took the address over does, cut new connections alone, or carry new connections' chunks late, as a path that stopped answering does.
  */
-export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) =>
+export const tapTo = (url: string) =>
   Effect.acquireRelease(
     Effect.promise(
       () =>
@@ -380,6 +388,8 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
           let busy = 0;
           let busyAnswers = 0;
           let dark = false;
+          let cutting = false;
+          let holdingNext = false;
           const holding = new Set<number>();
           const heldReplies: Array<() => void> = [];
           const waiting: Array<() => void> = [];
@@ -390,10 +400,9 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
           let newLagMs = 0;
           const connectionHooks: Array<() => void> = [];
           const later = (lag: { delayMs: number }, act: () => void) => {
-            const delayMs = (options.delayMs ?? 0) + lag.delayMs;
-            if (delayMs === 0) return act();
-            // @effect-diagnostics-next-line globalTimers:off - a slower path takes real time.
-            NodeTimers.setTimeout(act, delayMs);
+            if (lag.delayMs === 0) return act();
+            // @effect-diagnostics-next-line globalTimers:off - a path that stopped answering.
+            NodeTimers.setTimeout(act, lag.delayMs);
           };
           const server = NodeNet.createServer((client) => {
             connections += 1;
@@ -406,10 +415,12 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               client.once("data", () => client.end(BUSY_REPLY));
               return;
             }
-            if (dark) return client.destroy();
+            if (dark || cutting) return client.destroy();
             const lag = { delayMs: newLagMs };
             slowed.push(lag);
             const index = perConnection.push(0) - 1;
+            if (holdingNext) holding.add(index);
+            holdingNext = false;
             const upstream = NodeNet.connect(Number(target.port), target.hostname);
             for (const socket of [client, upstream]) {
               sockets.add(socket);
@@ -459,6 +470,12 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
               hold: () => {
                 for (let open = 0; open < perConnection.length; open++) holding.add(open);
               },
+              holdNext: () => {
+                holdingNext = true;
+              },
+              cutNew: (on) => {
+                cutting = on;
+              },
               release: () => {
                 holding.clear();
                 for (const deliver of heldReplies.splice(0)) deliver();
@@ -467,6 +484,9 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
                 connectionHooks.push(react);
               },
               slowNew: (ms) => {
+                // A timer past this fires at once, which would answer what the test meant to hold.
+                if (ms > MAX_TIMER_MS)
+                  throw new RangeError(`A tap delay of ${ms} ms is past a timer's range.`);
                 newLagMs = ms;
               },
               slowOpen: (ms) => {
@@ -483,6 +503,61 @@ export const tapTo = (url: string, options: { readonly delayMs?: number } = {}) 
       Effect.sync(() => {
         for (const socket of tap.sockets) socket.destroy();
         tap.server.close();
+      }),
+  );
+
+/**
+ * An https route to `url`: TLS ends here with the localhost fixture certificate, trusted for the scope, and the plaintext goes on to `url`. While `breaking`, a connection is accepted and then closed before TLS completes, so the client's TCP connect succeeds and its TLS handshake fails.
+ */
+export const tlsTap = (url: string) =>
+  Effect.acquireRelease(
+    Effect.promise(async () => {
+      const target = new URL(url);
+      const certificate = NodeFS.readFileSync(
+        new URL("../peer/fixtures/localhost-cert.pem", import.meta.url),
+        "utf8",
+      );
+      const defaults = NodeTls.getCACertificates("default");
+      NodeTls.setDefaultCACertificates([...defaults, certificate]);
+      const upgrades: Array<string> = [];
+      const sockets = new Set<NodeNet.Socket>();
+      const keep = (socket: NodeNet.Socket) => {
+        sockets.add(socket);
+        socket.on("error", () => {});
+        socket.on("close", () => sockets.delete(socket));
+      };
+      const tls = NodeTls.createServer(
+        {
+          key: NodeFS.readFileSync(new URL("../peer/fixtures/localhost-key.pem", import.meta.url)),
+          cert: certificate,
+        },
+        (client) => {
+          const upstream = NodeNet.connect(Number(target.port), target.hostname);
+          keep(client);
+          keep(upstream);
+          client.on("close", () => upstream.destroy());
+          upstream.on("close", () => client.destroy());
+          client.once("data", (chunk: Buffer) => upgrades.push(chunk.toString("latin1")));
+          client.pipe(upstream);
+          upstream.pipe(client);
+        },
+      );
+      const state = { breaking: false };
+      const server = NodeNet.createServer((raw) => {
+        keep(raw);
+        if (state.breaking) raw.destroy();
+        else tls.emit("connection", raw);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      return { url: `https://127.0.0.1:${port}/`, upgrades, sockets, state, server, defaults };
+    }),
+    (tap) =>
+      Effect.sync(() => {
+        for (const socket of tap.sockets) socket.destroy();
+        tap.server.close();
+        NodeTls.setDefaultCACertificates(tap.defaults);
       }),
   );
 

@@ -41,6 +41,7 @@ import {
   settlesWithin,
   type Tap,
   tapTo,
+  tlsTap,
   trust,
   withIdentity,
 } from "./MeshChannel.testkit.ts";
@@ -57,6 +58,7 @@ const STATED = {
   maxCandidates: 16,
   maxMachines: 256,
   probeBurst: 4,
+  probeTickMs: 10_000,
 };
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
@@ -75,9 +77,21 @@ const SETTLE_MS = 5_000;
 /** The dial deadline runs on the test clock too: a round's jump must not cut a real dial. */
 const UNHURRIED_DIAL = Duration.days(1);
 
-/** The machine that reaches others, measuring open channels within `probeTimeout`. */
-const linkingWith = (probeTimeout: Duration.Duration, dialTimeout = UNHURRIED_DIAL) =>
-  Layer.build(
+/**
+ * What a handshake to any address costs here unless a test states that address's own: equal, so which route is cheaper never turns on a loaded machine's jitter, only on what a test sets.
+ */
+const HANDSHAKE_MS = 20;
+
+/**
+ * The machine that reaches others, measuring open channels within `probeTimeout`. Each handshake costs what `costs` holds for its address, set by the test. With `rounds: "test"` the layer runs no measuring round of its own, so only the test's calls to `probe` measure.
+ */
+const linkingWith = (
+  probeTimeout: Duration.Duration,
+  dialTimeout = UNHURRIED_DIAL,
+  rounds: "layer" | "test" = "layer",
+) => {
+  const costs = new Map<string, number>();
+  return Layer.build(
     Layer.fresh(
       layerLinkingEnvironment(laptop).pipe(
         Layer.provide(
@@ -85,6 +99,15 @@ const linkingWith = (probeTimeout: Duration.Duration, dialTimeout = UNHURRIED_DI
             probeTimeout,
             dialTimeout,
           }),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            MeshChannels.MeshHandshakeTimer,
+            (url: string) => () => costs.get(url) ?? HANDSHAKE_MS,
+          ),
+        ),
+        Layer.provide(
+          rounds === "test" ? Layer.succeed(MeshChannels.MeshProbeTick, undefined) : Layer.empty,
         ),
       ),
     ),
@@ -99,8 +122,10 @@ const linkingWith = (probeTimeout: Duration.Duration, dialTimeout = UNHURRIED_DI
       context,
       links: Context.get(context, PeerLinks.PeerLinks),
       channels: Context.get(context, MeshChannels.MeshChannels),
+      costs,
     })),
   );
+};
 type Linking = Effect.Success<ReturnType<typeof linkingWith>>;
 
 const ANONYMOUS = MeshChannelRoute.MeshChannelLimits.defaultValue().anonymous;
@@ -113,9 +138,7 @@ const LONG_LIVED = {
 };
 
 /**
- * The responder's handshake deadline runs on the test clock, so a round's jump would pass it while
- * a
- * dial the layer's own tick started is still on the real network. These tests are about routes.
+ * The responder's handshake deadline runs on the test clock, so a round's jump would pass it while a dial the layer's own tick started is still on the real network. These tests are about routes.
  */
 const UNHURRIED = { handshakeDeadline: Duration.days(1) };
 
@@ -140,11 +163,9 @@ const routedMachine = (
   });
 
 /**
- * A machine and the one that reaches it on every production deadline, the dial's and the
- * responder's
- * handshake's: measuring handshakes there fail by deadline whenever the clock jumps past one.
+ * A machine and the one that reaches it on every production deadline, the dial's and the responder's handshake's: measuring handshakes there fail by deadline whenever the clock jumps past one. With `rounds: "test"` only the test's own calls to `probe` measure.
  */
-const productionMachine = (features?: number) =>
+const productionMachine = (features?: number, rounds: "layer" | "test" = "layer") =>
   Effect.gen(function* () {
     const identity = generateMeshIdentityKeyPair();
     const b = yield* serveMachine({
@@ -154,7 +175,11 @@ const productionMachine = (features?: number) =>
       limits: { ...LONG_LIVED, ...(features === undefined ? {} : { features }) },
     });
     const timings = MeshChannels.MeshChannelTimings.defaultValue();
-    return { identity, b, a: yield* linkingWith(timings.probeTimeout, timings.dialTimeout) };
+    return {
+      identity,
+      b,
+      a: yield* linkingWith(timings.probeTimeout, timings.dialTimeout, rounds),
+    };
   });
 
 /** One request to `identity`'s mesh origin, as link traffic makes it. */
@@ -206,9 +231,6 @@ const ridesFirstChannel = (a: Linking, identity: MeshIdentityKeyPair, tap: Tap) 
     return (after[0] ?? 0) > (before[0] ?? 0) && others(after) === others(before);
   });
 
-/** A delay per chunk far above a loaded machine's handshake jitter, for routes meant equal. */
-const EQUAL_PATH_MS = 40;
-
 /** Measuring rounds that give an open route's price its full window of handshakes. */
 const PRICING_ROUNDS = 3;
 
@@ -248,6 +270,7 @@ it("states the bounds a deployment relies on", () => {
     maxCandidates: MESH_ROUTE_MAX_CANDIDATES,
     maxMachines: MeshChannels.MESH_MAX_MACHINES,
     probeBurst: MESH_ROUTE_PROBE_BURST,
+    probeTickMs: Duration.toMillis(MeshChannels.MESH_PROBE_TICK),
   }).toEqual(STATED);
 });
 
@@ -387,10 +410,9 @@ it.effect("stays on a route whose open channel answers slowly while its handshak
   Effect.scoped(
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine(LONG_LIVED);
-      // Both routes cost the same by construction: each chunk is this late, which buries the
-      // jitter a loaded machine adds to a handshake, so only the slow answers could move it.
-      const live = yield* tapTo(b.url, { delayMs: EQUAL_PATH_MS });
-      const other = yield* tapTo(b.url, { delayMs: EQUAL_PATH_MS });
+      // Both routes' handshakes cost the same, so only the slow answers could move it.
+      const live = yield* tapTo(b.url);
+      const other = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, live.url, other.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
@@ -434,7 +456,8 @@ it.effect("does not count a slow but working open channel down", () =>
       // Each chunk over this route takes longer than a quick probe allows, as under load.
       const slowMs = Duration.toMillis(QUICK_PROBE_TIMEOUT) + 200;
       const { identity, b, a } = yield* routedMachine(LONG_LIVED);
-      const slow = yield* tapTo(b.url, { delayMs: slowMs });
+      const slow = yield* tapTo(b.url);
+      slow.slowNew(slowMs);
       const entry = yield* entryFor(box, identity, slow.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
@@ -504,10 +527,10 @@ it.effect("lets a request in flight finish on the old route when a cheaper one t
         { ...LONG_LIVED, features: 0 },
         { quickProbe: true },
       );
-      // Each chunk takes this long each way over the slow route, so the fast one is clearly
-      // cheaper.
-      const slow = yield* tapTo(b.url, { delayMs: 40 });
+      // A handshake over the slow route costs this much more, so the fast one is clearly cheaper.
+      const slow = yield* tapTo(b.url);
       const fast = yield* tapTo(b.url);
+      a.costs.set(slow.url, 5 * HANDSHAKE_MS);
       let entries = [yield* entryFor(box, identity, slow.url)];
       yield* a.channels.setRoutes(() => entries);
       expect(yield* askThrough(a, identity)).toBe(200);
@@ -948,16 +971,14 @@ it.effect("reuses the open channel when the chosen route fails, instead of openi
     Effect.gen(function* () {
       const { identity, b, a } = yield* routedMachine({ ...LONG_LIVED, features: 0 });
       // Two routes of equal cost, both priced by a full window: requests stay on the first.
-      const first = yield* tapTo(b.url, { delayMs: EQUAL_PATH_MS });
-      const other = yield* tapTo(b.url, { delayMs: EQUAL_PATH_MS });
+      const first = yield* tapTo(b.url);
+      const other = yield* tapTo(b.url);
       const entry = yield* entryFor(box, identity, first.url, other.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
       for (let round = 0; round < PRICING_ROUNDS; round++) yield* nextRound(a);
-      // New connections over the first route get much slower. Its second slow re-pricing makes the
-      // other route the choice; that route goes dark as the handshake starts, so the same round's
-      // handshake to it fails and no channel over it is adopted.
-      first.slowNew(10 * EQUAL_PATH_MS);
+      // Handshakes over the first route get much dearer. Its second dear re-pricing makes the other route the choice; that route goes dark as that handshake starts, so nothing measures it working again and the next request's dial there fails.
+      a.costs.set(first.url, 10 * HANDSHAKE_MS);
       let slow = 0;
       first.onConnection(() => {
         slow += 1;
@@ -1026,7 +1047,8 @@ it.effect("a request in flight when its channel drains finishes there, and the r
       const { identity, b, a } = yield* routedMachine(limits);
       // The standby is slower, so a drain read as a dead route would move requests to it.
       const best = yield* tapTo(b.url);
-      const standby = yield* tapTo(b.url, { delayMs: 40 });
+      const standby = yield* tapTo(b.url);
+      a.costs.set(standby.url, 5 * HANDSHAKE_MS);
       const entry = yield* entryFor(box, identity, best.url, standby.url);
       yield* a.channels.setRoutes(() => [entry]);
       expect(yield* askThrough(a, identity)).toBe(200);
@@ -1123,17 +1145,15 @@ it.effect("presents a ticket only at the address that earned it", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/**
- * Stops `tap` taking connections, so a dial there is refused before anything goes out; open ones
- * stay.
- */
-const refuseNew = (tap: Tap) =>
-  Effect.sync(() => {
-    const port = Number(new URL(tap.url).port);
-    tap.server.close();
-    return Effect.promise(
-      () => new Promise<void>((listening) => tap.server.listen(port, "127.0.0.1", listening)),
+/** Ends every connection through a TLS tap, as when the machine ends its channel there. */
+const endTlsChannel = (tap: Effect.Success<ReturnType<typeof tlsTap>>) =>
+  Effect.gen(function* () {
+    const sockets = [...tap.sockets];
+    const closed = Promise.all(
+      sockets.map((socket) => new Promise<void>((settle) => socket.once("close", () => settle()))),
     );
+    for (const socket of sockets) socket.destroy();
+    yield* settledWithin(closed, SETTLE_MS);
   });
 
 it.effect(
@@ -1142,7 +1162,8 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const { identity, b, a } = yield* routedMachine(LONG_LIVED);
-        const first = yield* tapTo(b.url);
+        // An https route, where a dial whose TLS fails has connected but sent nothing: that keeps the address listening throughout, with no port another process could take meanwhile.
+        const first = yield* tlsTap(b.url);
         const second = yield* tapTo(b.url);
         const entry = yield* entryFor(box, identity, first.url, second.url);
         yield* trust(a, entry, b);
@@ -1156,20 +1177,17 @@ it.effect(
         expect(authenticated.status).toBe(200);
         // The ticket notice has crossed once a second request on the channel is answered.
         expect(yield* askThrough(a, identity)).toBe(200);
-        // The address that earned the ticket refuses connections and its channel ends: the
-        // request that reopens dials it with the ticket, refused before the upgrade went out, then
-        // the other.
-        const listen = yield* refuseNew(first);
-        yield* endChannel(first);
+        // The address that earned the ticket fails TLS on new connections and its channel ends: the request that reopens dials it with the ticket, which never goes out, then the other.
+        first.state.breaking = true;
+        yield* endTlsChannel(first);
         expect(yield* askAfterClose(a, identity)).toBe(200);
-        // One failure is short of a down route, so with no clock moved the next dial there is an
-        // ordinary one, not a last resort, and it carries the ticket the refused dial gave back.
-        yield* listen;
-        const sentFirst = first.sent.length;
+        // One failure is short of a down route, so with no clock moved the next dial there is an ordinary one, not a last resort, and it carries the ticket the failed dial gave back.
+        first.state.breaking = false;
+        const upgradesFirst = first.upgrades.length;
         second.goDark();
         yield* endChannel(second);
         expect(yield* askAfterClose(a, identity)).toBe(200);
-        expect(concatenated(first.sent.slice(sentFirst))).toContain("t3-mesh-ticket");
+        expect(first.upgrades.slice(upgradesFirst).join("")).toContain("t3-mesh-ticket");
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1186,8 +1204,8 @@ it.effect(
         expect(yield* askThrough(a, identity)).toBe(200);
         // The machine closes the channel; it is still in use, so its route is measured next round.
         yield* endChannel(only);
-        // That measurement's handshake is slow, and connections after it are not.
-        only.slowNew(1_500);
+        // That measurement's handshake gets no answer until released, and connections after it do.
+        only.holdNext();
         let measuring: (() => void) | undefined;
         const measured = new Promise<void>((started) => {
           measuring = started;
@@ -1195,10 +1213,10 @@ it.effect(
         only.onConnection(() => measuring?.());
         const round = yield* Effect.forkChild(nextRound(a));
         yield* Effect.promise(() => measured);
-        only.slowNew(0);
         // A request opens its own channel on the same route while the measurement is still out.
         expect(yield* askThrough(a, identity)).toBe(200);
         const requestConnection = only.sentBy().length - 1;
+        only.release();
         yield* Fiber.join(round);
         // The measurement's channel was closed, not adopted, so requests stay on the request's.
         const before = only.sentBy();
@@ -1374,8 +1392,9 @@ it.effect("closes a channel retiring over a route found down, failing what is le
         { ...LONG_LIVED, features: 0 },
         { quickProbe: true },
       );
-      const slow = yield* tapTo(b.url, { delayMs: 40 });
+      const slow = yield* tapTo(b.url);
       const fast = yield* tapTo(b.url);
+      a.costs.set(slow.url, 5 * HANDSHAKE_MS);
       let entries = [yield* entryFor(box, identity, slow.url)];
       yield* a.channels.setRoutes(() => entries);
       expect(yield* askThrough(a, identity)).toBe(200);
