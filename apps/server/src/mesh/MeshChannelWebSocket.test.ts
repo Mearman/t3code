@@ -25,6 +25,7 @@ import {
   ANSWER_WITHIN_MS,
   certified,
   closesWithin,
+  lanAddress,
   MESH_TRANSPORTS,
   meshSettings,
   rawChannel,
@@ -428,15 +429,6 @@ describe("message boundaries", () => {
 });
 
 describe("origins", () => {
-  /** This machine's first non-loopback IPv4 address; the tests that need one fail where none exists. */
-  const lanAddress = () => {
-    const address = Object.values(NodeOS.networkInterfaces())
-      .flatMap((entries) => entries ?? [])
-      .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
-    if (address === undefined) throw new Error("This machine has no non-loopback IPv4 address.");
-    return address;
-  };
-
   /**
    * A page at `origin` whose browser dialled `via` on the machine's port, sending `host` as its `Host` (by default the address it dialled), so `via` is the connection's local address and, for a LAN address, its peer too.
    */

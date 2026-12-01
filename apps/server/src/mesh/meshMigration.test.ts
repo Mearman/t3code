@@ -1,14 +1,14 @@
-// @effect-diagnostics nodeBuiltinImport:off - The proof test needs a non-loopback address.
-import * as NodeOS from "node:os";
-
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
 import {
+  EnvironmentId,
   type ExecutionEnvironmentDescriptor,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
   type PeerLink,
+  PeerLinkError,
   type PeerLinkMigrateToMeshInput,
+  PeerLinkMigrateToMeshResult,
 } from "@t3tools/contracts";
 import { meshIdentityFingerprint, type MeshIdentityKeyPair } from "@t3tools/shared/mesh/identity";
 import { generateMeshIdentityKeyPair } from "@t3tools/shared/mesh/keys.testkit";
@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
@@ -32,6 +33,7 @@ import { type DiscoveredEntry, MESH_DISCOVERED_TTL } from "./discoveredEnvironme
 import {
   concatenated,
   entryFor,
+  lanAddress,
   type Linking,
   linking as linking_,
   persistentState,
@@ -132,15 +134,6 @@ const migrate = (
       mcp: Context.get(a.context, PeerMcpClient.PeerMcpClient),
     });
   }).pipe(Effect.provide(a.context));
-
-/** This machine's first non-loopback IPv4 address; the test that needs one fails where none exists. */
-const lanAddress = () => {
-  const address = Object.values(NodeOS.networkInterfaces())
-    .flatMap((entries) => entries ?? [])
-    .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
-  if (address === undefined) throw new Error("This machine has no non-loopback IPv4 address.");
-  return address;
-};
 
 const PROOF_ROUTE = "/.well-known/t3/mesh-identity-proof";
 
@@ -593,6 +586,10 @@ const outcomes = (results: ReadonlyArray<{ readonly outcome: string }>) =>
   results.map((result) => result.outcome);
 const all = { scope: { _tag: "all" }, dryRun: false } as const;
 
+const resultJson = Schema.fromJsonString(PeerLinkMigrateToMeshResult);
+const encodeResult = Schema.encodeEffect(resultJson);
+const decodeResult = Schema.decodeUnknownEffect(resultJson);
+
 /** Moves the link once, which stores its key, then puts `urls` back on it. */
 const keyStoredWith = (
   a: Linking,
@@ -921,20 +918,128 @@ it.effect("a machine last heard longer ago than discovery keeps entries is not h
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("with --all, a stored link whose addresses do not decode is its own result", () =>
+/** Every column of a stored link that a read decodes, each damaged in its own way. */
+const damagedColumns = [
+  {
+    column: "environment_id",
+    id: " ",
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET environment_id = ' ' WHERE environment_id = ${id}`,
+  },
+  {
+    column: "environment_id (padded)",
+    id: ` ${tower.environmentId}`,
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET environment_id = ${` ${id}`} WHERE environment_id = ${id}`,
+  },
+  {
+    column: "environment_id (blank, beside a kept key)",
+    id: " ",
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET environment_id = ' ' WHERE environment_id = ${id}`.pipe(
+        Effect.andThen(
+          sql`INSERT INTO fork_peer_link_mesh_identity (environment_id, mesh_identity_key, mesh_urls_json) VALUES (' ', 'key', '["https://tower.example.invalid"]')`,
+        ),
+      ),
+  },
+  {
+    column: "environment_id (NULL)",
+    id: "(no environment id)",
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET environment_id = NULL WHERE environment_id = ${id}`,
+  },
+  {
+    column: "urls_json",
+    id: tower.environmentId,
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET urls_json = 'not json' WHERE environment_id = ${id}`,
+  },
+  {
+    column: "access",
+    id: tower.environmentId,
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET access = 'no such access' WHERE environment_id = ${id}`,
+  },
+  {
+    column: "linked_at",
+    id: tower.environmentId,
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET linked_at = 'not a date' WHERE environment_id = ${id}`,
+  },
+  {
+    column: "expires_at",
+    id: tower.environmentId,
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET expires_at = 'not a date', fenced = 1 WHERE environment_id = ${id}`,
+  },
+  {
+    column: "last_reached_at",
+    id: tower.environmentId,
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`UPDATE peer_environment_links SET last_reached_at = 'not a date' WHERE environment_id = ${id}`,
+  },
+  {
+    column: "mesh_urls_json",
+    id: tower.environmentId,
+    damage: (sql: SqlClient.SqlClient, id: string) =>
+      sql`INSERT INTO fork_peer_link_mesh_identity (environment_id, mesh_identity_key, mesh_urls_json) VALUES (${id}, 'key', 'not json')`,
+  },
+] as const;
+
+it.effect.each(damagedColumns)(
+  "with --all, a stored link whose $column does not decode is its own result",
+  ({ id, damage }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* linking;
+        const b = yield* tunnelLinked(a, box);
+        yield* tunnelLinked(a, tower);
+        yield* damage(sqlOf(a), tower.environmentId);
+        const { results } = yield* migrate(a, [b.entry], all);
+        expect(
+          Object.fromEntries(results.map((result) => [result.environmentId, result.outcome])),
+        ).toEqual({ [box.environmentId]: "migrated", [id]: "unreadable" });
+        // Nothing is known of its addresses, so it is not called a tunnel link.
+        const unreadable = results.find((result) => result.outcome === "unreadable");
+        expect(unreadable?.message).not.toContain("tunnel");
+        // Both forms the command gives carry every link's result, the damaged one's included.
+        expect(formatMigrations(results)).toContain(`(${id}): unreadable.`);
+        const encoded = yield* encodeResult({ results });
+        expect((yield* decodeResult(encoded)).results).toHaveLength(results.length);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("moving one machine that is not linked is refused as unknown", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      yield* tunnelLinked(a, box);
+      const error = yield* Effect.flip(migrate(a, [], one(tower)));
+      expect(error).toMatchObject({ _tag: "PeerLinkError", reason: "unknown_link" });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a stored id with surrounding space names its row, and no other", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const a = yield* linking;
       const b = yield* tunnelLinked(a, box);
-      yield* tunnelLinked(a, tower);
+      const padded = EnvironmentId.make(` ${box.environmentId}`);
       yield* sqlOf(a)`
-        UPDATE peer_environment_links SET urls_json = 'not json'
-        WHERE environment_id = ${tower.environmentId}
+        UPDATE peer_environment_links SET environment_id = ${padded}
+        WHERE environment_id = ${box.environmentId}
       `;
-      const { results } = yield* migrate(a, [b.entry], all);
-      expect(
-        Object.fromEntries(results.map((result) => [result.environmentId, result.outcome])),
-      ).toEqual({ [box.environmentId]: "migrated", [tower.environmentId]: "unreadable" });
+      const { results } = yield* migrate(a, [b.entry], {
+        scope: { _tag: "one", environmentId: padded },
+        dryRun: false,
+      });
+      expect(results.map((result) => [result.environmentId, result.outcome])).toEqual([
+        [padded, "unreadable"],
+      ]);
+      // No name is offered that unlinking could not then find.
+      expect((yield* Effect.flip(a.links.names))._tag).toBe("PeerLinkError");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1013,6 +1118,83 @@ it.effect("asks only the link's tunnel addresses for the identity it pins", () =
       expect(outcomes(results)).toEqual(["verification_failed"]);
       expect(yield* Ref.get(other.probes)).toBe(probes);
       expect(yield* urlsOf(a, box)).toEqual([tunnel, lan]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** Runs `--all` with box and tower heard; `during` runs while box's thread read is answered. */
+const allWithChangeDuringBox = <E>(during: (a: Linking) => Effect.Effect<unknown, E>) =>
+  Effect.gen(function* () {
+    const a = yield* linking;
+    const b = yield* tunnelLinked(a, box);
+    const t = yield* tunnelLinked(a, tower);
+    yield* Ref.set(b.beforeAnswer, () => during(a).pipe(Effect.orDie, Effect.asVoid));
+    const { results } = yield* migrate(a, [b.entry, t.entry], all);
+    return Object.fromEntries(results.map((result) => [result.environmentId, result.outcome]));
+  });
+
+it.effect("a link made again with a token not yet stored is changed, not credential_lost", () =>
+  Effect.scoped(
+    allWithChangeDuringBox(
+      (a) =>
+        sqlOf(a)`
+        UPDATE peer_environment_links
+        SET linked_at = '2000-01-01T00:00:00.000Z', secret_name = 'peer-link-token-gone'
+        WHERE environment_id = ${tower.environmentId}
+      `,
+    ).pipe(
+      Effect.map((outcomes) =>
+        expect(outcomes).toEqual({
+          [box.environmentId]: "migrated",
+          [tower.environmentId]: "changed",
+        }),
+      ),
+    ),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a link left with no tunnel by the time it is checked fails, without hanging", () =>
+  Effect.scoped(
+    allWithChangeDuringBox(
+      (a) =>
+        sqlOf(a)`
+        UPDATE peer_environment_links SET urls_json = ${JSON.stringify(["https://tower.example.invalid"])}
+        WHERE environment_id = ${tower.environmentId}
+      `,
+    ).pipe(
+      Effect.map((outcomes) =>
+        expect(outcomes).toEqual({
+          [box.environmentId]: "migrated",
+          [tower.environmentId]: "verification_failed",
+        }),
+      ),
+    ),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a failed read while telling a lost token from a change is not a failed write", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* linking;
+      const b = yield* tunnelLinked(a, box);
+      yield* sqlOf(a)`
+        UPDATE peer_environment_links SET secret_name = 'peer-link-token-gone'
+        WHERE environment_id = ${box.environmentId}
+      `;
+      const entries = [b.entry];
+      yield* a.channels.setRoutes(() => entries);
+      // The move reads the link by itself only after finding its token missing.
+      const { results } = yield* migrateToMesh({ active: true, entries }, one(box), {
+        links: {
+          ...a.links,
+          get: () =>
+            Effect.fail(new PeerLinkError({ reason: "storage", message: "The read failed." })),
+        },
+        channels: a.channels,
+        mcp: Context.get(a.context, PeerMcpClient.PeerMcpClient),
+      }).pipe(Effect.provide(a.context));
+      expect(outcomes(results)).toEqual(["unreadable"]);
+      expect(yield* urlsOf(a, box)).toEqual([b.tunnelUrl]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

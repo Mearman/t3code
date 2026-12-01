@@ -104,7 +104,7 @@ export const PeerLinkMeshMigrationOutcome = Schema.Literals([
   "changed",
   /** Checked, but saving the move failed. */
   "write_failed",
-  /** Its stored address or key cannot be read. */
+  /** A stored column or key of it cannot be read, or the link could not be read again while it was checked. */
   "unreadable",
   /** The link expired, so it needs a new pairing code before anything can move it. */
   "expired",
@@ -117,7 +117,8 @@ export type PeerLinkMeshMigrationOutcome = typeof PeerLinkMeshMigrationOutcome.T
 
 /** What happened to one link. Only `migrated` is a change this run made to it. */
 export const PeerLinkMeshMigration = Schema.Struct({
-  environmentId: EnvironmentId,
+  /** The stored id as it is; an `unreadable` row's may not be a valid environment id, and a row holding none is given a placeholder. */
+  environmentId: Schema.String,
   label: Schema.String,
   outcome: PeerLinkMeshMigrationOutcome,
   /** Why, in a sentence, naming any machine only as printable text. */

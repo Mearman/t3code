@@ -394,8 +394,8 @@ no gain and could only be undone with a new pairing code.
   refused if the link changed, was linked again or keeps another key. Each stored link gets its own
   outcome and `--all` carries on: an expired link is reported as expired and one whose token is gone
   as having lost its credential, both needing a new pairing code, and a row, address or key that
-  cannot be read as unreadable, as is any unexpected failure of one link. A dry run stops before the
-  channel.
+  cannot be read as unreadable; any unexpected failure of one link is that link's `failed` result. A
+  dry run stops before the channel.
 - **Going back.** There is no reverse command: unlink, then link again over the tunnel with a new
   pairing code. Linking at the old loopback address while the mesh link stands is refused as
   already linked at another address. A moved link holds only the mesh origin, so a server

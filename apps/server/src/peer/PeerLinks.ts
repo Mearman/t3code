@@ -99,10 +99,10 @@ export interface ResolvedPeerLink {
   readonly capabilities: ExecutionEnvironmentCapabilities;
 }
 
-/** A stored link, or the id and label of a row whose other fields do not decode. */
+/** A stored link, or a row with any column that does not decode, named by its raw id and label. */
 export type StoredPeerLink =
   | { readonly _tag: "readable"; readonly link: PeerLink }
-  | { readonly _tag: "unreadable"; readonly environmentId: EnvironmentId; readonly label: string };
+  | { readonly _tag: "unreadable"; readonly environmentId: string; readonly label: string };
 
 /** A link resolved at the mesh origin of the identity its machine proved. */
 export interface MeshResolvedPeerLink extends ResolvedPeerLink {
@@ -180,8 +180,8 @@ export class PeerLinks extends Context.Service<
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
     /**
-     * Every stored link, expired ones too, without asking any machine. A row that does not decode
-     * is listed by its id and label alone, so one bad row hides no other link.
+     * Every stored link, expired ones too, without asking any machine. A row with any column that
+     * does not decode is listed by its raw id and label alone, so one bad row hides no other link.
      */
     readonly stored: Effect.Effect<ReadonlyArray<StoredPeerLink>, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
@@ -238,7 +238,8 @@ export class PeerLinks extends Context.Service<
 >()("t3/peer/PeerLinks") {}
 
 interface PeerLinkRow {
-  readonly environment_id: string;
+  /** The table's text primary key allows NULL, which only damage puts there. */
+  readonly environment_id: string | null;
   readonly secret_name: string;
   readonly label: string;
   readonly urls_json: string;
@@ -255,6 +256,16 @@ interface PeerLinkRow {
 const decodeUrls = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeUrls = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeAccess = Schema.decodeUnknownEffect(AuthMcpClientAccess);
+const decodeStoredId = Schema.decodeUnknownEffect(
+  Schema.String.check(Schema.isTrimmed(), Schema.isNonEmpty()),
+);
+/** A stored environment id exactly as its row holds it, failing as a typed error on one that is NULL, blank or padded: decoding a padded id would trim it into the name of a row that does not exist. */
+const decodeStoredEnvironmentId = (stored: string | null) =>
+  decodeStoredId(stored).pipe(Effect.map((id) => EnvironmentId.make(id)));
+/** What a link whose row holds no id at all is called. */
+const UNNAMED_LINK_ID = "(no environment id)";
+/** A stored timestamp, failing as a typed error rather than throwing when it does not parse. */
+const decodeDate = (text: string) => Effect.fromOption(DateTime.make(text));
 
 /** Fails with a fixed storage error that keeps its cause; the log gets the details. */
 const failStorage = (cause: unknown) =>
@@ -474,7 +485,7 @@ const make = Effect.gen(function* () {
 
   /** Gives the channels the route a mesh link keeps, whether or not discovery hears it. */
   const rememberRoute = Effect.fn("PeerLinks.rememberRoute")(function* (
-    environmentId: string,
+    environmentId: string | null,
     identityKey: string | null,
     urlsJson: string | null,
   ) {
@@ -482,7 +493,7 @@ const make = Effect.gen(function* () {
     const urls = yield* decodeUrls(urlsJson);
     if (urls.length === 0) return;
     yield* channels.remember({
-      environmentId: EnvironmentId.make(environmentId),
+      environmentId: yield* decodeStoredEnvironmentId(environmentId),
       identityKey,
       urls,
     });
@@ -491,15 +502,15 @@ const make = Effect.gen(function* () {
   const toLink = Effect.fn("PeerLinks.toLink")(function* (row: PeerLinkRow) {
     yield* rememberRoute(row.environment_id, row.mesh_identity_key, row.mesh_urls_json);
     return {
-      environmentId: EnvironmentId.make(row.environment_id),
+      environmentId: yield* decodeStoredEnvironmentId(row.environment_id),
       label: row.label,
       urls: yield* decodeUrls(row.urls_json),
       access: yield* decodeAccess(row.access),
-      linkedAt: DateTime.makeUnsafe(row.linked_at),
+      linkedAt: yield* decodeDate(row.linked_at),
       // Its token predates link fencing, so the peer would not fence its work:
       // like an expired link, only a new pairing code brings it back.
-      expiresAt: DateTime.makeUnsafe(row.fenced === 1 ? row.expires_at : row.linked_at),
-      lastReachedAt: row.last_reached_at === null ? null : DateTime.makeUnsafe(row.last_reached_at),
+      expiresAt: yield* decodeDate(row.fenced === 1 ? row.expires_at : row.linked_at),
+      lastReachedAt: row.last_reached_at === null ? null : yield* decodeDate(row.last_reached_at),
       lastError: row.last_error,
       ...(row.mesh_identity_key === null ? {} : { meshIdentityKey: row.mesh_identity_key }),
     } satisfies PeerLink;
@@ -933,7 +944,7 @@ const make = Effect.gen(function* () {
             onSuccess: (link): StoredPeerLink => ({ _tag: "readable", link }),
             onFailure: (): StoredPeerLink => ({
               _tag: "unreadable",
-              environmentId: EnvironmentId.make(row.environment_id),
+              environmentId: row.environment_id ?? UNNAMED_LINK_ID,
               label: row.label,
             }),
           }),
