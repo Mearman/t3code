@@ -1591,3 +1591,32 @@ it.effect("runs no measuring round of its own when the test runs them", () =>
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it("times a handshake on the process's clock unless a test states its cost", () => {
+  const elapsed = MeshChannels.MeshHandshakeTimer.defaultValue()("http://127.0.0.1:1/");
+  // Blocks this thread for the wait, so the clock the default reads has moved by about that much; half of it allows for a wake a little early.
+  const waitMs = 40;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  expect(elapsed()).toBeGreaterThanOrEqual(waitMs / 2);
+});
+
+it.effect("measures on its own once a probe tick has passed, as deployed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { identity, b, a } = yield* routedMachine();
+      const open = yield* tapTo(b.url);
+      const other = yield* tapTo(b.url);
+      const entry = yield* entryFor(box, identity, open.url, other.url);
+      yield* a.channels.setRoutes(() => [entry]);
+      expect(yield* askThrough(a, identity)).toBe(200);
+      // The other route is due at once, so the layer's first round handshakes it, and that reaches the tap well within the settling time.
+      let reached: (() => void) | undefined;
+      const dialled = new Promise<boolean>((settle) => {
+        reached = () => settle(true);
+      });
+      other.onConnection(() => reached?.());
+      yield* TestClock.adjust(Duration.millis(STATED.probeTickMs));
+      expect(yield* Effect.promise(() => settlesWithin(dialled, SETTLE_MS, false))).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
