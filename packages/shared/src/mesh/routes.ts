@@ -53,6 +53,8 @@ interface RouteState<C extends MeshRouteCandidate> {
   askedAtMs: number | undefined;
   /** When a request last dialled it, which paces a last-resort dial apart from measuring. */
   dialedAtMs: number | undefined;
+  /** Its channel was found dead since a request last dialled it, so a request may try it at once. */
+  retryAtOnce: boolean;
   /** When a handshake was last asked for to price it apart from `dueProbes`, as under an open channel. */
   pricingAskedAtMs: number | undefined;
   /** Measured before the last network change, so its figures may describe another network. */
@@ -89,9 +91,7 @@ export interface MeshRouter<C extends MeshRouteCandidate> {
    */
   dueProbes(nowMs: number, free?: ReadonlySet<string>): ReadonlyArray<C>;
   /**
-   * The routes a request may dial now, in order: down ones only once their wait has passed, or,
-   * when every route is down and waiting, the one least recently tried, at most one such dial a
-   * measuring interval for the machine however many routes it has.
+   * The routes a request may dial now, in order: down ones only once their wait has passed, or, when every route is down and waiting, a route whose channel was found dead since a request last dialled it, at once, else the one least recently tried, at most one such dial a measuring interval for the machine however many routes it has.
    */
   dialPlan(nowMs: number): ReadonlyArray<C>;
   /**
@@ -245,6 +245,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
                 busy: 0,
                 askedAtMs: undefined,
                 dialedAtMs: undefined,
+                retryAtOnce: false,
                 pricingAskedAtMs: undefined,
                 stale: false,
                 pending: false,
@@ -296,15 +297,14 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
         (route) => !isDown(route) || waited(route, nowMs, MESH_ROUTE_DOWN_REPROBE_MS),
       );
       if (ready.length > 0) return ready.map((route) => route.candidate);
-      // Every route is down and waiting: a request may still try one, as the only way to reach
-      // the machine, but once a measuring interval after the machine's latest dial to any route,
-      // so a dead machine costs little; a channel found dead clears its route's, to try it at once.
+      // Every route is down and waiting. A route whose channel was found dead since a request last dialled it may be tried at once: that was no failed dial. Otherwise a request may still try one, as the only way to reach the machine, but once a measuring interval after the machine's latest dial to any route, so a dead machine costs little.
+      const byDial = (a: RouteState<C>, b: RouteState<C>) =>
+        (a.dialedAtMs ?? Number.NEGATIVE_INFINITY) - (b.dialedAtMs ?? Number.NEGATIVE_INFINITY);
+      const retried = all.filter((route) => route.retryAtOnce).sort(byDial)[0];
+      if (retried !== undefined) return [retried.candidate];
       const latest = Math.max(...all.map((route) => route.dialedAtMs ?? Number.NEGATIVE_INFINITY));
       const paced = nowMs - latest < MESH_ROUTE_PROBE_INTERVAL_MS;
-      const lastResort = [...all].sort(
-        (a, b) =>
-          (a.dialedAtMs ?? Number.NEGATIVE_INFINITY) - (b.dialedAtMs ?? Number.NEGATIVE_INFINITY),
-      )[0];
+      const lastResort = [...all].sort(byDial)[0];
       return paced || lastResort === undefined ? [] : [lastResort.candidate];
     },
     dialing(key, nowMs) {
@@ -312,6 +312,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       if (route === undefined || !dials.take(nowMs)) return false;
       ask(route, nowMs);
       route.dialedAtMs = nowMs;
+      route.retryAtOnce = false;
       return true;
     },
     succeeded(key, rttMs, nowMs) {
@@ -322,6 +323,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       route.failures = 0;
       route.busy = 0;
       route.stale = false;
+      route.retryAtOnce = false;
       choose(nowMs);
     },
     alive(key, nowMs) {
@@ -346,7 +348,7 @@ export function createMeshRouter<C extends MeshRouteCandidate>(options: {
       route.stale = false;
       route.askedAtMs = nowMs;
       // A channel found dead is not a dial that failed: a request may try the route once at once.
-      route.dialedAtMs = undefined;
+      route.retryAtOnce = true;
       choose(nowMs);
     },
     busy(key, nowMs) {

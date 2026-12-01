@@ -199,6 +199,34 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "a route whose channel misses its keepalives is tried again at once, though a dial to another failed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const m = yield* machine();
+        // Listed first, so a request dials it first; it takes no new connections.
+        const refusing = yield* tapTo(m.b.url);
+        refusing.cutNew(true);
+        const i = yield* initiator;
+        const entry = yield* entryFor(box, m.identity, refusing.url, m.proxy.url);
+        yield* i.a.channels.setRoutes(() => [entry]);
+        // The request's dial to the first address fails, and it opens over the second.
+        expect(yield* i.get(m.entry.fingerprint)).toBe(200);
+        expect(refusing.connections()).toBe(1);
+        // A network change makes that one failure enough: the first route is down.
+        yield* i.a.channels.networkChanged;
+        // The open channel's route then misses its keepalives: every route is down, with the request's dial to the first route well inside a measuring interval.
+        m.proxy.setDark(true);
+        for (let tick = 0; tick < STATED_MAX_MISSES + 2; tick += 1) i.ticks.tick();
+        expect((yield* Queue.take(i.failures)).url).toBe(m.proxy.url);
+        // Its path comes back. A channel found dead was no failed dial, so the next request tries that route at once rather than waiting out the machine's pace.
+        m.proxy.setDark(false);
+        expect(yield* i.get(m.entry.fingerprint)).toBe(200);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("a channel closed for another reason stops its keepalive and reports nothing", () =>
   Effect.scoped(
     Effect.gen(function* () {
