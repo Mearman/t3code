@@ -33,10 +33,12 @@ export function handoffRequestDisplay(
         accepted: true,
         label:
           item.acceptedBySetting === true && item.acceptedLabel !== undefined
-            ? resolve(msg`Moved to ${{ machine: item.acceptedLabel }} without asking, by your setting`)
+            ? resolve(
+                msg`Moved to ${{ machine: item.acceptedLabel }} without asking, by your setting`,
+              )
             : item.acceptedLabel === undefined
-            ? resolve(msg("Accepted"))
-            : resolve(msg`Accepted for ${{ machine: item.acceptedLabel }}`),
+              ? resolve(msg("Accepted"))
+              : resolve(msg`Accepted for ${{ machine: item.acceptedLabel }}`),
       };
     case "declined":
       return { kind: "answered", accepted: false, label: resolve(msg("Declined")) };

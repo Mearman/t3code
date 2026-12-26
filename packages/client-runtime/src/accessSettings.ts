@@ -44,13 +44,7 @@ import type { SwitchTarget } from "./scopedSwitch.ts";
 import { type AtomCommand, type AtomCommandResult, runAtomCommand } from "./state/runtime.ts";
 import { cloudChangeReplacesLink, isManagedTunnelActive } from "./t3ConnectState.ts";
 
-export type AccessSettingId =
-  | "approval"
-  | "moves"
-  | "tunnel"
-  | "preview"
-  | "activity"
-  | "webhooks";
+export type AccessSettingId = "approval" | "moves" | "tunnel" | "preview" | "activity" | "webhooks";
 
 /** The switches that are a server setting rather than part of the T3 Connect link. */
 const SERVER_SETTINGS = {
@@ -294,12 +288,12 @@ function reportedTarget(
     return config?.environment.capabilities.threadMoveApprovalSetting === true
       ? both(
           config.settings.moveThreadsWithoutApproval,
-          (config.managedPolicy !== undefined &&
-          isManagedSettingPath(config.managedPolicy, "moveThreadsWithoutApproval")
+          config.managedPolicy !== undefined &&
+            isManagedSettingPath(config.managedPolicy, "moveThreadsWithoutApproval")
             ? msg`Managed by ${{ organization: config.managedPolicy.organization }}.`
             : environment.canWrite
               ? null
-              : NOT_YOURS),
+              : NOT_YOURS,
         )
       : null;
   }
