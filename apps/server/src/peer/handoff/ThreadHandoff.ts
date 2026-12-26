@@ -70,11 +70,9 @@ const LFS_DOWNLOAD_GUIDANCE =
 type HandoffState = OrchestrationV2ThreadHandoff["state"];
 
 /**
- * Moves a thread to a linked environment with its conversation and files. One copy stays
- * live: this one takes no turns while moving and only reads once moved; a failed move releases
- * it. An agent can only ask, with a card in its thread: the user accepts it and picks the
- * machine, unless `moveThreadsWithoutApproval` is on here and the agent named a machine that
- * can take the thread as it stands. Accepted mid-turn, it waits for the turn to end, and a message before then cancels.
+ * Moves a thread and its files to a linked environment. One copy stays live, and a failed move releases it.
+ * An agent asks with a card, which its user accepts, or `moveThreadsWithoutApproval` does for a usable suggestion.
+ * Accepted mid-turn, the move waits for the turn to end, and a message before then cancels it.
  */
 export class ThreadHandoff extends Context.Service<
   ThreadHandoff,
@@ -335,7 +333,11 @@ const make = Effect.gen(function* () {
           item.acceptedHandoffId === failed.handoffId &&
           item.failure !== undefined,
       );
-      if (asked?.type !== "handoff_request" || records.thread.archivedAt !== null || records.thread.deletedAt !== null) {
+      if (
+        asked?.type !== "handoff_request" ||
+        records.thread.archivedAt !== null ||
+        records.thread.deletedAt !== null
+      ) {
         return;
       }
       yield* threads.dispatch({
