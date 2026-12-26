@@ -44,7 +44,23 @@ import type { SwitchTarget } from "./scopedSwitch.ts";
 import { type AtomCommand, type AtomCommandResult, runAtomCommand } from "./state/runtime.ts";
 import { cloudChangeReplacesLink, isManagedTunnelActive } from "./t3ConnectState.ts";
 
-export type AccessSettingId = "approval" | "tunnel" | "preview" | "activity" | "webhooks";
+export type AccessSettingId =
+  | "approval"
+  | "moves"
+  | "tunnel"
+  | "preview"
+  | "activity"
+  | "webhooks";
+
+/** The switches that are a server setting rather than part of the T3 Connect link. */
+const SERVER_SETTINGS = {
+  approval: "requireConnectDeviceApproval",
+  moves: "moveThreadsWithoutApproval",
+  preview: "enablePreviewTunnel",
+} as const satisfies Partial<Record<AccessSettingId, keyof ServerSettingsPatch>>;
+
+const isServerSetting = (id: AccessSettingId): id is keyof typeof SERVER_SETTINGS =>
+  id in SERVER_SETTINGS;
 
 /** The switches of Sharing & access in their order, with one line that says what each is for. */
 export const ACCESS_SETTINGS: ReadonlyArray<{
@@ -56,6 +72,11 @@ export const ACCESS_SETTINGS: ReadonlyArray<{
     id: "approval",
     label: msg("Require approval"),
     description: msg("New T3 Connect devices wait"),
+  },
+  {
+    id: "moves",
+    label: msg("Move threads without asking"),
+    description: msg("Agents move them on their own"),
   },
   {
     id: "tunnel",
@@ -116,7 +137,7 @@ const pendingAccessChangesAtom = Atom.make<ReadonlyArray<PendingAccessChange>>([
 
 /** What a switch is read from, by identity: it is replaced when the environment reports again. */
 const settingSource = (id: AccessSettingId, { config, link }: AccessSettingsEnvironment): unknown =>
-  id === "approval" || id === "preview" ? (config?.settings ?? null) : link;
+  isServerSetting(id) ? (config?.settings ?? null) : link;
 
 function withPendingChanges(
   entry: AccessSettingsEnvironment,
@@ -266,6 +287,19 @@ function reportedTarget(
           allowsPreviewTunnel(config),
           policyLock(config.managedPolicy, "previewTunnel", "enablePreviewTunnel") ??
             (environment.canWrite ? null : NOT_YOURS),
+        )
+      : null;
+  }
+  if (id === "moves") {
+    return config?.environment.capabilities.threadMoveApprovalSetting === true
+      ? both(
+          config.settings.moveThreadsWithoutApproval,
+          (config.managedPolicy !== undefined &&
+          isManagedSettingPath(config.managedPolicy, "moveThreadsWithoutApproval")
+            ? msg`Managed by ${{ organization: config.managedPolicy.organization }}.`
+            : environment.canWrite
+              ? null
+              : NOT_YOURS),
         )
       : null;
   }
@@ -471,7 +505,7 @@ export function createAccessSettingWriter(app: {
     on: boolean,
     resolve: M,
   ) =>
-    id === "approval" || id === "preview"
+    isServerSetting(id)
       ? writeNow(id, environment, on, resolve)
       : withFreshLink(environment.environmentId, () => writeNow(id, environment, on, resolve));
   const writeNow = async (
@@ -485,18 +519,13 @@ export function createAccessSettingWriter(app: {
     const target = accessSettingTarget(id, current);
     const blocked = on ? target?.blocked.on : target?.blocked.off;
     if (blocked != null) return { refused: blocked };
-    if (id === "approval" || id === "preview") {
+    if (isServerSetting(id)) {
       return runAtomCommand(
         registry,
         app.updateSettings,
         {
           environmentId,
-          input: {
-            patch:
-              id === "approval"
-                ? { requireConnectDeviceApproval: on }
-                : { enablePreviewTunnel: on },
-          },
+          input: { patch: { [SERVER_SETTINGS[id]]: on } },
         },
         quiet,
       );

@@ -18,7 +18,7 @@ import {
   type OrchestratorMcpImportedMessage,
   type OrchestratorMcpThreadImportInput,
 } from "@t3tools/contracts/orchestratorMcp";
-import { ThreadHandoffError } from "@t3tools/contracts/peerLink";
+import { ThreadHandoffError, type PeerLink } from "@t3tools/contracts/peerLink";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ThreadHandoffOption, ThreadHandoffProjectChoice } from "@t3tools/contracts/rpc";
 import * as Context from "effect/Context";
@@ -50,6 +50,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../../serverActivation.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import { projectFolders } from "../../workspace/WorkspaceFolders.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
@@ -72,7 +73,8 @@ type HandoffState = OrchestrationV2ThreadHandoff["state"];
  * Moves a thread to a linked environment with its conversation and files. One copy stays
  * live: this one takes no turns while moving and only reads once moved; a failed move releases
  * it. An agent can only ask, with a card in its thread: the user accepts it and picks the
- * machine. Accepted mid-turn, it waits for the turn to end, and a message before then cancels.
+ * machine, unless `moveThreadsWithoutApproval` is on here and the agent named a machine that
+ * can take the thread as it stands. Accepted mid-turn, it waits for the turn to end, and a message before then cancels.
  */
 export class ThreadHandoff extends Context.Service<
   ThreadHandoff,
@@ -87,6 +89,7 @@ export class ThreadHandoff extends Context.Service<
     /**
      * Shows a card in the calling agent's thread asking its user to move it. Nothing moves
      * until a client answers with `start`; `environmentId` is a suggestion the user may change.
+     * Under `moveThreadsWithoutApproval` a usable suggestion is accepted at once (`accepted`).
      */
     readonly propose: (
       scope: McpInvocationContext.McpInvocationScope,
@@ -96,7 +99,11 @@ export class ThreadHandoff extends Context.Service<
         readonly continuationPrompt?: string | undefined;
       },
     ) => Effect.Effect<
-      { readonly environmentId?: EnvironmentId; readonly label?: string },
+      {
+        readonly environmentId?: EnvironmentId;
+        readonly label?: string;
+        readonly accepted?: boolean;
+      },
       ThreadHandoffError
     >;
     /**
@@ -243,6 +250,12 @@ const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  // Settings that cannot be read ask, as they do by default.
+  const movesWithoutApproval = serverSettings.getSettings.pipe(
+    Effect.map((settings) => settings.moveThreadsWithoutApproval),
+    Effect.orElseSucceed(() => false),
+  );
   const git = yield* HandoffGit.HandoffGit;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const httpClient = yield* HttpClient.HttpClient;
@@ -278,6 +291,7 @@ const make = Effect.gen(function* () {
     /** The move a clear ends, so clearing a later one is its own command. */
     clearing?: string,
     acceptRequestId?: TurnItemId,
+    acceptedBySetting?: boolean,
   ) =>
     threads
       .dispatch({
@@ -289,6 +303,7 @@ const make = Effect.gen(function* () {
         expected,
         handoff,
         ...(acceptRequestId === undefined ? {} : { acceptRequestId }),
+        ...(acceptedBySetting === true ? { acceptedBySetting } : {}),
       })
       .pipe(
         Effect.asVoid,
@@ -328,7 +343,7 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(`command:handoff:${threadId}:${failed.handoffId}:tell-agent`),
         threadId,
         messageId: MessageId.make(`message:handoff-failed:${failed.handoffId}`),
-        text: `The user accepted moving this thread to ${failed.label}, but the move failed: ${agentError} The thread stays here.`,
+        text: `${accepted.acceptedBySetting === true ? "Your move was accepted under the user's setting" : "The user accepted moving this thread"} to ${failed.label}, but the move failed: ${agentError} The thread stays here.`,
         notification: {
           source: { kind: "background_task" },
           outcome: "failed",
@@ -1113,6 +1128,59 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
 
+  /** Whether the thread's folder can be packed, or is a scratch folder that moves without Git. */
+  const folderOf = Effect.fn("ThreadHandoff.folderOf")(function* (
+    thread: OrchestrationV2AppThread,
+  ) {
+    const cwd =
+      thread.worktreePath ??
+      (yield* projects.getById(thread.projectId).pipe(
+        Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
+        Effect.orElseSucceed(() => undefined),
+      ));
+    // The move would refuse it once accepted, so no destination is offered.
+    const notGit = cwd !== undefined && !(yield* git.canPack(cwd));
+    const scratch =
+      notGit &&
+      thread.worktreePath !== null &&
+      (yield* managedFolders.isScratchProject(thread.projectId));
+    return { notGit, scratch };
+  });
+
+  const destinationFor = (
+    thread: OrchestrationV2AppThread,
+    link: PeerLink,
+    { notGit, scratch }: { readonly notGit: boolean; readonly scratch: boolean },
+  ): Effect.Effect<ThreadHandoffOption> => {
+    const destination = { environmentId: link.environmentId, label: link.label };
+    if (link.status !== "reachable" || link.access === "read-only") {
+      return Effect.succeed({
+        ...destination,
+        projectId: null,
+        reason:
+          link.status === "expired"
+            ? "The link expired."
+            : link.status !== "reachable"
+              ? "Not answering right now."
+              : "This link is read-only, so nothing can be moved over it.",
+      });
+    }
+    if (scratch) return Effect.succeed({ ...destination, projectId: null, reason: null });
+    if (notGit) {
+      return Effect.succeed({
+        ...destination,
+        projectId: null,
+        reason: "This thread's folder is not a Git repository with a commit, so it cannot move.",
+      });
+    }
+    return inspectRemoteProject(scopeFor(thread), link.environmentId, thread.projectId).pipe(
+      Effect.map((match) => ({ ...destination, ...match })),
+      Effect.catch((error) =>
+        Effect.succeed({ ...destination, projectId: null, reason: error.message }),
+      ),
+    );
+  };
+
   const options: ThreadHandoff["Service"]["options"] = Effect.fn("ThreadHandoff.options")(
     function* (threadId) {
       const records = yield* threads.getThreadRecords(threadId, []).pipe(
@@ -1130,55 +1198,10 @@ const make = Effect.gen(function* () {
           (cause) => new ThreadHandoffError({ reason: "failed", message: cause.message, cause }),
         ),
       );
-      const cwd =
-        records.thread.worktreePath ??
-        (yield* projects.getById(records.thread.projectId).pipe(
-          Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
-          Effect.orElseSucceed(() => undefined),
-        ));
-      // The move would refuse it once accepted, so no destination is offered.
-      const notGit = cwd !== undefined && !(yield* git.canPack(cwd));
-      const scratch =
-        notGit &&
-        records.thread.worktreePath !== null &&
-        (yield* managedFolders.isScratchProject(records.thread.projectId));
+      const { notGit, scratch } = yield* folderOf(records.thread);
       const options = yield* Effect.forEach(
         listed,
-        (link) =>
-          Effect.gen(function* () {
-            const destination = { environmentId: link.environmentId, label: link.label };
-            if (link.status !== "reachable" || link.access === "read-only") {
-              return {
-                ...destination,
-                projectId: null,
-                reason:
-                  link.status === "expired"
-                    ? "The link expired."
-                    : link.status !== "reachable"
-                      ? "Not answering right now."
-                      : "This link is read-only, so nothing can be moved over it.",
-              };
-            }
-            if (scratch) return { ...destination, projectId: null, reason: null };
-            if (notGit) {
-              return {
-                ...destination,
-                projectId: null,
-                reason:
-                  "This thread's folder is not a Git repository with a commit, so it cannot move.",
-              };
-            }
-            return yield* inspectRemoteProject(
-              scopeFor(records.thread),
-              link.environmentId,
-              records.thread.projectId,
-            ).pipe(
-              Effect.map((match) => ({ ...destination, ...match })),
-              Effect.catch((error) =>
-                Effect.succeed({ ...destination, projectId: null, reason: error.message }),
-              ),
-            );
-          }),
+        (link) => destinationFor(records.thread, link, { notGit, scratch }),
         { concurrency: 4 },
       );
       return { options, scratch };
@@ -1309,11 +1332,12 @@ const make = Effect.gen(function* () {
               ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
             };
       yield* closeOpenRequests(threadId);
+      const turnItemId = TurnItemId.make(
+        `turn-item:handoff-request:${(yield* random.uuidV4()).replaceAll("-", "")}`,
+      );
       yield* recordRequest(
         {
-          id: TurnItemId.make(
-            `turn-item:handoff-request:${(yield* random.uuidV4()).replaceAll("-", "")}`,
-          ),
+          id: turnItemId,
           threadId,
           runId: run.id,
           nodeId: run.rootNodeId,
@@ -1322,12 +1346,38 @@ const make = Effect.gen(function* () {
         },
         "pending",
       );
-      return suggestion;
+      if (input.environmentId === undefined || !(yield* movesWithoutApproval)) return suggestion;
+      // Anything a person would have to settle leaves the card up for them.
+      if (suggested === undefined) return suggestion;
+      const destination = yield* destinationFor(thread, suggested, yield* folderOf(thread));
+      const named = input.projectId;
+      const usable =
+        named === undefined
+          ? destination.reason === null
+          : named === destination.projectId ||
+            destination.projectChoices?.some((choice) => choice.id === named) === true;
+      if (!usable) return suggestion;
+      const projectId = named ?? destination.projectId ?? undefined;
+      return yield* startMove(
+        { threadId, environmentId: input.environmentId, projectId, turnItemId },
+        true,
+      ).pipe(
+        Effect.as({ ...suggestion, accepted: true }),
+        // The card is still open, so the user can act on whatever refused it.
+        Effect.catch((error) =>
+          Effect.logWarning("Could not move a thread without asking.", error).pipe(
+            Effect.as(suggestion),
+          ),
+        ),
+      );
     },
   );
 
-  const start: ThreadHandoff["Service"]["start"] = Effect.fn("ThreadHandoff.start")(
-    function* (input) {
+  const startMove = Effect.fn("ThreadHandoff.start")(
+    function* (
+      input: Parameters<ThreadHandoff["Service"]["start"]>[0],
+      bySetting: boolean,
+    ) {
       const records = yield* threads
         .getThreadRecords(input.threadId, ["runs"])
         .pipe(Effect.mapError(notFound));
@@ -1410,7 +1460,15 @@ const make = Effect.gen(function* () {
             ...base,
             acceptedAt: DateTime.formatIso(yield* DateTime.now),
           };
-          yield* setHandoff(input.threadId, current, pending, "pending", undefined, request.id);
+          yield* setHandoff(
+            input.threadId,
+            current,
+            pending,
+            "pending",
+            undefined,
+            request.id,
+            bySetting,
+          );
           // The turn may have ended while the other machine was asked about its projects.
           yield* settle(input.threadId);
           const settled = yield* threads
@@ -1431,7 +1489,15 @@ const make = Effect.gen(function* () {
           });
         }
         const moving: OrchestrationV2ThreadHandoff = { state: "departing", ...base };
-        yield* setHandoff(input.threadId, current, moving, "departing", undefined, request?.id);
+        yield* setHandoff(
+          input.threadId,
+          current,
+          moving,
+          "departing",
+          undefined,
+          request?.id,
+          bySetting,
+        );
         if (request === undefined) {
           yield* closeOpenRequests(input.threadId).pipe(Effect.ignoreCause({ log: true }));
         }
@@ -1439,6 +1505,8 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.forkIn(handoffs), Effect.flatMap(Fiber.join));
     },
   );
+
+  const start: ThreadHandoff["Service"]["start"] = (input) => startMove(input, false);
 
   const cancel: ThreadHandoff["Service"]["cancel"] = Effect.fn("ThreadHandoff.cancel")(
     function* (input) {

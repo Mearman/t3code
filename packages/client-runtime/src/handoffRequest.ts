@@ -18,7 +18,7 @@ export type HandoffRequestDisplay =
   | { readonly kind: "answered"; readonly accepted: boolean; readonly label: string };
 
 export function handoffRequestDisplay(
-  item: Pick<HandoffRequestItem, "handoffStatus" | "acceptedLabel">,
+  item: Pick<HandoffRequestItem, "handoffStatus" | "acceptedLabel" | "acceptedBySetting">,
   visibility: "local" | "inherited" | "synthetic",
   resolve: M = mSource,
 ): HandoffRequestDisplay {
@@ -32,7 +32,9 @@ export function handoffRequestDisplay(
         kind: "answered",
         accepted: true,
         label:
-          item.acceptedLabel === undefined
+          item.acceptedBySetting === true && item.acceptedLabel !== undefined
+            ? resolve(msg`Moved to ${{ machine: item.acceptedLabel }} without asking, by your setting`)
+            : item.acceptedLabel === undefined
             ? resolve(msg("Accepted"))
             : resolve(msg`Accepted for ${{ machine: item.acceptedLabel }}`),
       };

@@ -2250,6 +2250,8 @@ const OrchestrationV2HandoffRequestFields = {
   acceptedLabel: Schema.optional(Schema.String),
   /** The move accepting started, so its failure reaches this card. */
   acceptedHandoffId: Schema.optional(TrimmedNonEmptyString),
+  /** The environment's `moveThreadsWithoutApproval` setting accepted it, not a person. */
+  acceptedBySetting: Schema.optional(Schema.Boolean),
   /**
    * Why the accepted move failed. The status stays `accepted`, the user's answer: a new
    * status value would be rejected by clients that predate it.
@@ -4372,6 +4374,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     expected: Schema.NullOr(Schema.Literals(["pending", "departing", "departed", "failed"])),
     handoff: Schema.NullOr(OrchestrationV2ThreadHandoff),
     acceptRequestId: Schema.optional(TurnItemId),
+    /** With `acceptRequestId`: no person accepted, the environment's setting did. */
+    acceptedBySetting: Schema.optional(Schema.Boolean),
   }),
   /**
    * Records a delegated task that runs in a linked environment: the task, its

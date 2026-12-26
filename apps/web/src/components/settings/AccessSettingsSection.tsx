@@ -93,6 +93,7 @@ export function useAccessSettingsEnvironment(environmentId: EnvironmentId) {
 
 const SEARCH_IDS = {
   approval: "connect-device-approval",
+  moves: "move-threads-without-asking",
   tunnel: "t3-connect",
   preview: "preview-tunnel",
   activity: "publish-agent-activity",
@@ -112,6 +113,7 @@ export function AccessSettingsSection() {
   const summary = permissionsSummary(environments);
   const descriptions: Record<AccessSettingId, string> = {
     approval: gt`Devices that sign in to your T3 Connect account wait until someone already connected approves them.`,
+    moves: gt`Agents can move their thread to a linked environment without asking you first. Set for the environment the thread is on.`,
     tunnel: gt`Makes environments available to your other devices through T3 Connect.`,
     preview: gt`Lets other devices open an environment's local servers. Off: browser tabs stream from it instead.`,
     activity: gt`Sends activity to mobile notifications and Live Activities. Works without T3 Connect.`,
@@ -129,7 +131,7 @@ export function AccessSettingsSection() {
             const { title } = setting(SEARCH_IDS[id]);
             const presence = accessSettingPresence(id, settings);
             if (presence === "hidden") return null;
-            if (id !== "approval" && id !== "preview" && !signedIn) {
+            if (id !== "approval" && id !== "moves" && id !== "preview" && !signedIn) {
               return id === "tunnel" ? (
                 <SettingsRow
                   key={id}

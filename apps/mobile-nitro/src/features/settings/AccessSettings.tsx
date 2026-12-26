@@ -78,6 +78,7 @@ const {
 
 const ICONS: Record<AccessSettingId, string> = {
   approval: "checkmark.shield",
+  moves: "arrow.left.arrow.right",
   tunnel: "globe",
   preview: "desktopcomputer",
   activity: "bell.badge",

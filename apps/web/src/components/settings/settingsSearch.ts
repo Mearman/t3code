@@ -1747,6 +1747,13 @@ const SETTINGS_SEARCH_ITEMS = [
     cloudOnly: true,
   },
   {
+    id: "move-threads-without-asking",
+    title: msg("Move threads without asking"),
+    to: "/settings/access",
+    targetId: "access-settings",
+    searchTerms: [msg("handoff agent approval consent transfer machine environment security")],
+  },
+  {
     id: "preview-tunnel",
     title: msg("Preview tunnel"),
     to: "/settings/access",
