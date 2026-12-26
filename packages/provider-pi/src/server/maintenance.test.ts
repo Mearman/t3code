@@ -13,6 +13,23 @@ const noSpawn = ChildProcessSpawner.make(() =>
   Effect.die("maintenance resolution should not spawn a process here"),
 );
 
+const resolveLauncher = Effect.fn(function* (firstLine: string, env: NodeJS.ProcessEnv) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pi-maintenance-" });
+  const binaryPath = path.join(root, "bin", "pi");
+  yield* fileSystem.makeDirectory(path.dirname(binaryPath));
+  yield* fileSystem.writeFileString(
+    binaryPath,
+    `${firstLine}\nexec "${root}/runtime/node" "${root}/node_modules/pi/cli.js" "$@"\n`,
+  );
+  yield* fileSystem.chmod(binaryPath, 0o755);
+  return yield* resolveProviderMaintenanceCapabilitiesEffect(PiMaintenanceResolver, {
+    binaryPath,
+    env: { PATH: "", PI_CODING_AGENT_DIR: path.join(root, "agent"), ...env },
+  }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+});
+
 const resolveStandalone = Effect.fn(function* (
   env: NodeJS.ProcessEnv,
   options?: { readonly quotedWrapper?: boolean; readonly brandName?: string },
@@ -50,6 +67,24 @@ it.layer(NodeServices.layer)("PiMaintenanceResolver", (it) => {
         assert.isNull((yield* resolveStandalone({})).update);
         assert.isNull((yield* resolveStandalone({}, { quotedWrapper: true })).update);
         const configured = yield* resolveStandalone({ PI_SELF_UPDATE_COMMAND: "my-updater" });
+        assert.deepEqual(configured.update?.args, ["update", "--self"]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "keeps a shell launcher manual-only unless Pi has a self-update command",
+    () =>
+      Effect.gen(function* () {
+        for (const shebang of ["#!/bin/sh", "#!/usr/bin/env bash", "#!/bin/zsh -f"]) {
+          const pi = yield* resolveLauncher(shebang, {});
+          assert.isNull(pi.update);
+          assert.equal(pi.packageName, "@earendil-works/pi-coding-agent");
+        }
+        const node = yield* resolveLauncher("#!/usr/bin/env node", {});
+        assert.deepEqual(node.update?.args, ["update", "--self"]);
+        const configured = yield* resolveLauncher("#!/bin/sh", {
+          PI_SELF_UPDATE_COMMAND: "my-updater",
+        });
         assert.deepEqual(configured.update?.args, ["update", "--self"]);
       }).pipe(Effect.scoped),
   );

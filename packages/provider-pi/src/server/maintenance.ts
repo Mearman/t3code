@@ -79,6 +79,16 @@ const bunBinaryReleaseDir = Effect.fn("PiMaintenance.bunBinaryReleaseDir")(funct
   return target === undefined ? null : yield* releaseDir(target);
 });
 
+/**
+ * A shell launcher decides at run time which install it starts, so `pi update --self` cannot be
+ * shown to work through it: Pi refuses an install no global package manager owns, such as a pinned
+ * project-local one. An npm global bin is a link to Pi's own node script, not a shell script.
+ */
+const isShellWrapper = Effect.fn("PiMaintenance.isShellWrapper")(function* (commandPath: string) {
+  const script = yield* readWrapperScript(commandPath);
+  return /^#![^\n]*[/ \t](?:ba|da|z)?sh(?:[ \t\r\n]|$)/.test(script);
+});
+
 const decodeReleaseManifest = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({ piConfig: Schema.optional(Schema.Struct({ name: Schema.String })) }),
@@ -106,10 +116,11 @@ const resolvePiProviderMaintenance = Effect.fn("resolvePiProviderMaintenance")(f
   if (!context || update?.lockKey !== `${DRIVER_KIND}-native`) return capabilities;
   // The package-managed resolver may follow a shim, so check the executable it will run.
   const releaseDir = yield* bunBinaryReleaseDir(update.executable);
-  if (releaseDir === null) return capabilities;
-  const packageName = (yield* isRebrandedRelease(releaseDir)) ? null : NPM_PACKAGE_NAME;
+  if (releaseDir === null && !(yield* isShellWrapper(update.executable))) return capabilities;
+  const rebranded = releaseDir !== null && (yield* isRebrandedRelease(releaseDir));
+  const packageName = rebranded ? null : NPM_PACKAGE_NAME;
   if (yield* hasConfiguredSelfUpdateCommand(context)) return { ...capabilities, packageName };
-  // `pi update --self` always refuses the bun-binary release.
+  // `pi update --self` always refuses the bun-binary release, and may refuse what a wrapper starts.
   return makeManualOnlyProviderMaintenanceCapabilities({
     provider: DRIVER_KIND,
     packageName,
