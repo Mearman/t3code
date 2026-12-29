@@ -35,6 +35,7 @@ import {
   threadRuntimeHasInterruptibleRun,
   deriveThreadPendingBackgroundTasks,
 } from "./threadExecution.ts";
+import { settleQuestion } from "./threadSettle.ts";
 
 const now = DateTime.makeUnsafe("2026-07-28T10:00:00.000Z");
 
@@ -710,5 +711,45 @@ describe("usageLimitNoticeResetAt", () => {
         nowMs: Date.parse(now),
       }),
     ).toBe(expected);
+  });
+});
+
+describe("settleQuestion", () => {
+  const thread = (
+    title: string,
+    pendingBackgroundTasks: Parameters<typeof settleQuestion>[0][number]["pendingBackgroundTasks"],
+  ) => ({ title, pendingBackgroundTasks, settledOverride: null });
+
+  it("lists the commands a settle ends, not work that holds it back or a pull request watch", () => {
+    const question = settleQuestion([
+      thread("Fix login", [
+        { taskId: "dev", kind: "command", description: "pnpm dev" },
+        { taskId: "tests", kind: "command", description: "pnpm test", awaited: true },
+        { taskId: "review", kind: "subagent", description: "Review the change" },
+        {
+          taskId: "pull-request-watch:github.com/acme/app#7",
+          kind: "monitor",
+          description: "Watching pull request #7",
+        },
+      ]),
+    ]);
+    expect(question?.message).toBe("Settling this thread ends:\n• pnpm dev");
+  });
+
+  it("asks nothing when only work that holds the settle runs", () => {
+    expect(
+      settleQuestion([thread("Fix login", [{ taskId: "tests", kind: "command", awaited: true }])]),
+    ).toBeNull();
+  });
+
+  it("names each thread and counts what it leaves unlisted", () => {
+    const servers = Array.from({ length: 7 }, (_, index) => ({
+      taskId: `server-${index}`,
+      kind: "command" as const,
+      description: `serve ${index}`,
+    }));
+    const lines = settleQuestion([thread("One", servers), thread("Two", [])])!.message.split("\n");
+    expect(lines[1]).toBe("• One: serve 0");
+    expect(lines.at(-1)).toBe("• 1 more");
   });
 });

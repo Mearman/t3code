@@ -23,6 +23,7 @@ const state = vi.hoisted(() => ({
   familyLookupFails: false,
   scopes: new Map<string, Set<string>>(),
   threads: [] as {
+    pendingBackgroundTasks?: [];
     environmentId: EnvironmentId;
     id: ThreadId;
     projectId: ProjectId;
@@ -349,6 +350,7 @@ beforeEach(() => {
       id: target.threadId,
       projectId: ProjectId.make("project"),
       title: "Thread",
+      pendingBackgroundTasks: [],
       worktreePath: null,
       lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: target.threadId },
       session: null,

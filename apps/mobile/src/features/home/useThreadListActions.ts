@@ -5,6 +5,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import { getThreadListOrderedSection } from "@t3tools/client-runtime/state/thread-list";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { showThreadUndoNotice } from "./thread-undo-notice";
+import { settleQuestion } from "@t3tools/client-runtime/state/thread-settle";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import * as Cause from "effect/Cause";
@@ -144,6 +145,21 @@ function liveThread(thread: EnvironmentThreadShell): EnvironmentThreadShell {
       .get(environmentThreadShells.threadShellsAtom)
       .find((row) => row.id === thread.id && row.environmentId === thread.environmentId) ?? thread
   );
+}
+
+/** Asks before a settle ends running work. */
+async function confirmSettle(threads: ReadonlyArray<EnvironmentThreadShell>, m: M) {
+  const question = settleQuestion(threads, m);
+  if (question === null) return true;
+  return new Promise<boolean>((resolve) => {
+    void Dialog.confirm({
+      ...question,
+      confirmText: m(msg({ context: "verb, confirms settling a thread" })`Settle`),
+      destructive: true,
+      onConfirm: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
 }
 
 function useThreadActionExecutor(
@@ -479,6 +495,7 @@ export function useThreadListActions(): {
     });
   };
   const settleThread = async (thread: EnvironmentThreadShell) => {
+    if (!(await confirmSettle([thread], m))) return false;
     const key = scopedThreadKey(thread.environmentId, thread.id);
     const plan = ThreadUndo.planThreadUndo("settle", thread);
     const sequence = ThreadUndo.nextSequence();
@@ -1010,6 +1027,7 @@ export function useThreadListActions(): {
       }
       eligible.push(thread);
     }
+    if (!(await confirmSettle(eligible, m))) return 0;
     if (eligible.length > 0) selectionHaptic();
     const sequence = ThreadUndo.nextSequence();
     const succeeded: {

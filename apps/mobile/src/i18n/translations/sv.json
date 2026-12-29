@@ -8052,5 +8052,10 @@
   "bb1270b2126e33f3": ["På ", ["count"], " miljöer"],
   "7411bdeb7cecff5d": ["Logga ut alla andra klienter på ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Logga ut alla andra klienter på ", ["count"], " miljöer?"],
-  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."]
+  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."],
+  "793c2e4cb583af29": "Markera som klar och avsluta det som fortfarande körs?",
+  "d26a3629b4b4cff8": "När den här tråden markeras som klar avslutas:",
+  "1c4f6c887624a81e": "När de här trådarna markeras som klara avslutas:",
+  "be7f950fc59878fa": [["count", "plural", { "one": ["• ", ["count"], " till"], "other": ["• ", ["count"], " till"] }]],
+  "5404b0c0f0435f4e": "Markera som klar"
 }

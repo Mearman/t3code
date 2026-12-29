@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-order";
 import { canSnooze, resolveCustomSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { pinOrderKeyBetween } from "@t3tools/client-runtime/state/thread-sort";
+import { settleQuestion } from "@t3tools/client-runtime/state/thread-settle";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import * as Cause from "effect/Cause";
@@ -357,8 +358,22 @@ export async function confirmDeleteThread(thread: Thread) {
   return confirmed && executeAction("delete", live);
 }
 
+/** Asks before a settle ends running work. */
+async function confirmSettle(threads: ReadonlyArray<Thread>): Promise<boolean> {
+  const question = settleQuestion(threads, m);
+  return (
+    question === null ||
+    confirm({
+      ...question,
+      confirmText: m(msg({ context: "verb, confirms settling a thread" })`Settle`),
+      destructive: true,
+    })
+  );
+}
+
 export async function settleThread(input: Thread) {
   const thread = liveThread(input);
+  if (!(await confirmSettle([thread]))) return false;
   const key = threadKey(thread);
   const plan = ThreadUndo.planThreadUndo("settle", thread);
   const sequence = ThreadUndo.nextSequence();
@@ -936,6 +951,7 @@ export async function settleThreads(inputThreads: ReadonlyArray<Thread>): Promis
     }
     eligible.push(thread);
   }
+  if (!(await confirmSettle(eligible))) return 0;
   if (eligible.length > 0) impactHaptic();
   const sequence = ThreadUndo.nextSequence();
   const succeeded: {

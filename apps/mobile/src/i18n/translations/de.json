@@ -8452,5 +8452,10 @@
   "bb1270b2126e33f3": ["Auf ", ["count"], " Umgebungen"],
   "7411bdeb7cecff5d": ["Alle anderen Clients auf ", ["environment"], " abmelden?"],
   "a3ba97233cdeb61c": ["Alle anderen Clients auf ", ["count"], " Umgebungen abmelden?"],
-  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."]
+  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."],
+  "793c2e4cb583af29": "Erledigen und beenden, was noch läuft?",
+  "d26a3629b4b4cff8": "Das Erledigen dieses Threads beendet:",
+  "1c4f6c887624a81e": "Das Erledigen dieser Threads beendet:",
+  "be7f950fc59878fa": [["count", "plural", { "one": ["• ", ["count"], " weitere"], "other": ["• ", ["count"], " weitere"] }]],
+  "5404b0c0f0435f4e": "Erledigen"
 }

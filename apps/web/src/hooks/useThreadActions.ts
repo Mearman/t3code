@@ -11,6 +11,7 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { settleQuestion } from "@t3tools/client-runtime/state/thread-settle";
 import { canSnooze, threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import {
@@ -1027,7 +1028,23 @@ export function useThreadActions() {
     return result;
   };
 
-  const settleThread = async (target: ScopedThreadRef) => {
+  /** Asks before a settle ends running work; null when it ends none, so callers can act at once. */
+  const confirmSettle = (targets: ReadonlyArray<ScopedThreadRef>): Promise<boolean> | null => {
+    const question = settleQuestion(
+      targets.flatMap((target) => readThreadShell(target) ?? []),
+      m,
+    );
+    const localApi = readLocalApi();
+    return question === null || !localApi
+      ? null
+      : localApi.dialogs.confirm([question.title, question.message].join("\n"));
+  };
+
+  /** `confirmed` skips the question, for callers that asked it with `confirmSettle`. */
+  const settleThread = async (
+    target: ScopedThreadRef,
+    opts: { readonly confirmed?: boolean } = {},
+  ) => {
     if (!readEnvironmentServerConfigLoaded(target.environmentId)) {
       return AsyncResult.failure(
         Cause.fail(
@@ -1038,6 +1055,8 @@ export function useThreadActions() {
         ),
       );
     }
+    const asked = opts.confirmed ? null : confirmSettle([target]);
+    if (asked !== null && !(await asked)) return AsyncResult.success(undefined);
     const resolved = resolveThreadTarget(target);
     const nowIso = new Date().toISOString();
     const wokeAt = resolved ? threadWokeAt(resolved.thread, { now: nowIso }) : null;
@@ -1297,6 +1316,7 @@ export function useThreadActions() {
     unarchiveThread,
     deleteThread,
     confirmAndDeleteThread,
+    confirmSettle,
     settleThread,
     unsettleThread,
     snoozeThread,

@@ -78,6 +78,7 @@ const threadShell = vi.hoisted(() => ({
   snoozedUntil: null as string | null,
   projectId: "project",
   environmentId: "undo-env",
+  pendingBackgroundTasks: [] as Array<{ taskId: string; kind: string; description: string }>,
   session: null,
 }));
 // Archived rows have no loaded shell, so deleting one takes the unresolved path.
@@ -88,6 +89,13 @@ vi.mock("../state/entities", async (original) => ({
   readEnvironmentServerConfigLoaded: () => true,
   readThreadShell: () => (shellLoaded.current ? threadShell : null),
   waitForThreadShell,
+}));
+const localApi = vi.hoisted(() => ({
+  current: undefined as { dialogs: { confirm: (message: string) => Promise<boolean> } } | undefined,
+}));
+vi.mock("../localApi", async (original) => ({
+  ...(await original<typeof import("../localApi")>()),
+  readLocalApi: () => localApi.current,
 }));
 vi.mock("../state/use-atom-command", () => ({
   useAtomCommand: (command: unknown) => {
@@ -258,6 +266,21 @@ describe("delete navigation", () => {
       expect(router.history.listeners.size).toBe(0);
     },
   );
+});
+
+describe("settling a thread with running work", () => {
+  it.each([true, false])("asks first, and settles only when confirmed: %s", async (confirmed) => {
+    threadShell.pendingBackgroundTasks = [
+      { taskId: "dev", kind: "command", description: "pnpm dev" },
+    ];
+    const confirm = vi.fn(async (_message: string) => confirmed);
+    localApi.current = { dialogs: { confirm } };
+    await useThreadActions().settleThread(target);
+    threadShell.pendingBackgroundTasks = [];
+    localApi.current = undefined;
+    expect(confirm.mock.calls[0]![0]).toContain("pnpm dev");
+    expect(commands.settle).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+  });
 });
 
 describe("settle and snooze Undo", () => {

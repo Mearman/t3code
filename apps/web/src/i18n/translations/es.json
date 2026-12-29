@@ -13177,5 +13177,9 @@
   "bb1270b2126e33f3": ["En ", ["count"], " entornos"],
   "7411bdeb7cecff5d": ["¿Cerrar la sesión de los demás clientes en ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["¿Cerrar la sesión de los demás clientes en ", ["count"], " entornos?"],
-  "5effc6199cade99e": ["Los vínculos de otros equipos dejan de funcionar: ", ["machines"], "."]
+  "5effc6199cade99e": ["Los vínculos de otros equipos dejan de funcionar: ", ["machines"], "."],
+  "793c2e4cb583af29": "¿Resolver y terminar lo que sigue en ejecución?",
+  "d26a3629b4b4cff8": "Resolver este hilo termina:",
+  "1c4f6c887624a81e": "Resolver estos hilos termina:",
+  "be7f950fc59878fa": [["count", "plural", { "one": ["• ", ["count"], " más"], "many": ["• ", ["count"], " más"], "other": ["• ", ["count"], " más"] }]]
 }
