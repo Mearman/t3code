@@ -167,6 +167,7 @@ interface HarnessOptions {
   readonly projects?: ReadonlyArray<OrchestrationProjectShell>;
   readonly pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
   readonly git?: Partial<GitManager.GitManager["Service"]>;
+  readonly watches?: PullRequestWatchService.PullRequestWatchService["Service"];
   readonly managedPolicy?: Parameters<typeof ServerSettings.layerTest>[1];
 }
 
@@ -223,9 +224,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     ),
     Layer.succeed(
       PullRequestWatchService.PullRequestWatchService,
-      PullRequestWatchService.PullRequestWatchService.of({
-        setWatching: () => Effect.die("unused"),
-      }),
+      options.watches ??
+        PullRequestWatchService.PullRequestWatchService.of({
+          setWatching: () => Effect.die("unused"),
+        }),
     ),
     Layer.succeed(
       ProjectService.ProjectService,
@@ -2408,6 +2410,38 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
           .pipe(Effect.flip);
         expect(unknown.message).toContain("No reviewer named nobody");
       }),
+    );
+
+    it.effect(
+      "returns guidance to keep watching when checks already pass and documents unwatch semantics",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({
+            watches: PullRequestWatchService.PullRequestWatchService.of({
+              setWatching: () =>
+                Effect.succeed({
+                  host: "github.com",
+                  repository: "acme/app",
+                  number: 124,
+                  url: "https://github.com/acme/app/pull/124",
+                  watching: true,
+                  wasWatching: false,
+                  checksState: "passing",
+                }),
+            }),
+          });
+          const result = yield* harness.call("watch_pull_request", {
+            url: "https://github.com/acme/app/pull/124",
+          });
+          expect(result.next).toContain("keep watching while the PR stays open");
+          expect(result.next).toContain("reviews, comments, conflicts, or merge/close");
+          expect(PullRequestsToolkit.tools.watch_pull_request.description).toContain(
+            "Watch stays on past green CI",
+          );
+          expect(PullRequestsToolkit.tools.unwatch_pull_request.description).toContain(
+            "drop future review, comment, and check wakes",
+          );
+        }),
     );
   });
 });

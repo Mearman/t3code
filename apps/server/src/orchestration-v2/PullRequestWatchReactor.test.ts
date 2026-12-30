@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts/pullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -2106,5 +2107,119 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
       assert.deepEqual(messages, []);
     }),
+  );
+
+  it.effect(
+    "keeps a default watch active after checks pass and wakes on a later review and screenshot comment",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { threadId, key } = yield* createWatchedThread("review-after-green");
+        const projectId = ProjectId.make(`${threadId}-project`);
+        const baseDetail = watchedPullRequestDetail({
+          projectId,
+          number: key.number,
+          at: "2026-10-02T12:00:00.000Z",
+        });
+        let checksStatus: "pending" | "success" = "pending";
+        let remarks: ReadonlyArray<PullRequestComment> = [];
+        const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              layerWatchSource({
+                watchFingerprint: () =>
+                  Effect.sync(() => ({
+                    status: checksStatus,
+                    remarks: String(remarks.length),
+                  })),
+                detail: () =>
+                  Effect.sync(() => ({
+                    ...baseDetail,
+                    checks: [{ name: "ci", status: checksStatus, description: null, url: null }],
+                  })),
+                activity: () =>
+                  Effect.sync(() => ({
+                    comments: remarks,
+                    commentCount: remarks.length,
+                    commentsTruncated: false,
+                    reviewThreads: [],
+                    commits: [],
+                  })),
+              }),
+            ),
+          ),
+        );
+
+        // Sweep 1 baselines running checks.
+        yield* reactor.sweep;
+        const afterBaseline = yield* orchestrator.getThreadShell(threadId);
+        assert.isTrue(afterBaseline?.pullRequests?.[0]?.watch?.checksPending);
+
+        // Sweep 2 reports passing checks with the inbox closing while keeping the watch active.
+        checksStatus = "success";
+        yield* TestClock.adjust("2 minutes");
+        yield* reactor.sweep;
+
+        const afterGreen = yield* orchestrator.getThreadShell(threadId);
+        const greenWatch = afterGreen?.pullRequests?.[0]?.watch;
+        assert.isDefined(greenWatch);
+        assert.isFalse(greenWatch.checksPending);
+        assert.isUndefined(greenWatch.until);
+
+        const greenTasks = derivePendingBackgroundWork({
+          latestRun: undefined,
+          providerThreads: [],
+          turnItems: [],
+          activeProviderThreadId: null,
+          pullRequests: afterGreen?.pullRequests,
+        });
+        assert.lengthOf(greenTasks, 1);
+        assert.equal(greenTasks[0]?.kind, "monitor");
+        assert.isUndefined(greenTasks[0]?.awaited);
+
+        const messagesAfterGreen = (yield* orchestrator.getThreadRecords(threadId, ["messages"]))
+          .messages;
+        assert.lengthOf(messagesAfterGreen, 1);
+        assert.equal(messagesAfterGreen[0]?.notification?.summary, "#7: checks passed");
+        assert.include(messagesAfterGreen[0]!.text, "already returns to the user's inbox");
+        assert.notInclude(messagesAfterGreen[0]!.text, "call unwatch_pull_request first");
+
+        // Sweep 3 wakes on a later maintainer screenshot comment and changes-requested review.
+        remarks = [
+          {
+            id: "comment-after-green",
+            kind: "issue-comment",
+            author: { login: "maintainer", name: null, avatarUrl: null },
+            body: 'Some screens still look wrong:\n\n<img alt="dialog" src="https://example.com/dialog.png" />',
+            createdAt: "2026-10-02T12:10:00.000Z",
+            url: "https://github.com/acme/app/pull/7#issuecomment-1",
+            path: null,
+            reviewState: null,
+          },
+          {
+            id: "review-after-green",
+            kind: "review",
+            author: { login: "maintainer", name: null, avatarUrl: null },
+            body: "Please adjust the contrast on these screens.",
+            createdAt: "2026-10-02T12:11:00.000Z",
+            url: "https://github.com/acme/app/pull/7#pullrequestreview-1",
+            path: null,
+            reviewState: "CHANGES_REQUESTED",
+          },
+        ];
+        yield* TestClock.adjust("2 minutes");
+        yield* reactor.sweep;
+
+        const afterReview = yield* orchestrator.getThreadShell(threadId);
+        assert.isDefined(afterReview?.pullRequests?.[0]?.watch);
+        const messagesAfterReview = (yield* orchestrator.getThreadRecords(threadId, ["messages"]))
+          .messages;
+        assert.lengthOf(messagesAfterReview, 2);
+        assert.equal(messagesAfterReview[1]?.notification?.summary, "#7: new comments");
+        assert.include(messagesAfterReview[1]!.text, "Some screens still look wrong");
+        assert.include(messagesAfterReview[1]!.text, "Please adjust the contrast");
+      }),
   );
 });
