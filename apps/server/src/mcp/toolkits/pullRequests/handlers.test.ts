@@ -167,6 +167,7 @@ interface HarnessOptions {
   readonly projects?: ReadonlyArray<OrchestrationProjectShell>;
   readonly pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
   readonly git?: Partial<GitManager.GitManager["Service"]>;
+  readonly setWatching?: PullRequestWatchService.PullRequestWatchService["Service"]["setWatching"];
   readonly managedPolicy?: Parameters<typeof ServerSettings.layerTest>[1];
 }
 
@@ -224,7 +225,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     Layer.succeed(
       PullRequestWatchService.PullRequestWatchService,
       PullRequestWatchService.PullRequestWatchService.of({
-        setWatching: () => Effect.die("unused"),
+        setWatching: options.setWatching ?? (() => Effect.die("unused")),
       }),
     ),
     Layer.succeed(
@@ -581,6 +582,28 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
         expect(result.alreadyLinked).toBe(true);
         // regression: #58810 a settled thread's link kept the state it had at settle time
         expect(yield* Ref.get(harness.syncRequests)).toEqual([123]);
+      }),
+    );
+
+    it.effect("says a watch started after checks passed still wakes on a review", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          setWatching: ({ watching }) =>
+            Effect.succeed({
+              host: "github.com",
+              repository: "t3tools/t3code",
+              number: 5,
+              url: "https://github.com/t3tools/t3code/pull/5",
+              watching,
+              wasWatching: false,
+              checksState: "passing" as const,
+            }),
+        });
+        const started = yield* harness.call("watch_pull_request", { number: 5 });
+        expect(started).toMatchObject({
+          watching: true,
+          next: expect.stringContaining("still wakes you on later changes, such as a review"),
+        });
       }),
     );
 

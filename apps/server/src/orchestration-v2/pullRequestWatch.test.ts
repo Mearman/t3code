@@ -6,6 +6,7 @@ import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptS
 
 import {
   PULL_REQUEST_WATCH_WAKE_LIMIT,
+  combinePullRequestWatchWakes,
   evaluatePullRequestWatch as evaluate,
   pullRequestWatchMessage,
 } from "./pullRequestWatch.ts";
@@ -1259,6 +1260,41 @@ The guide gains a section called Failed checks.
 });
 
 describe("pullRequestWatchMessage", () => {
+  const wake = (number: number, watched: ThreadPullRequestWatch, checks: Detail["checks"]) =>
+    pullRequestWatchMessage({
+      number,
+      url: `https://github.com/acme/app/pull/${number}`,
+      baseBranch: "main",
+      headSha: "aaaaaaaaaa",
+      report: evaluatePullRequestWatch(watched, detail({ checks }), [
+        remark("reviewer", "2026-10-02T12:10:00Z"),
+      ]),
+    });
+  const passed = [check("test", "success")];
+  const running = [check("test", "pending")];
+
+  // regression: #46218 told to unwatch on every wake, agents missed the approval they waited for
+  it("asks for an unwatch only on a watch that holds its thread until merge", () => {
+    assert.include(wake(1, watch(), passed).text, "does not keep the thread in Working");
+    assert.include(wake(1, watch(), running).text, "only until the checks finish");
+    for (const checks of [passed, running]) {
+      assert.notInclude(wake(1, watch(), checks).text, "unwatch_pull_request");
+      assert.include(wake(1, watch({ until: "merged" }), checks).text, "unwatch_pull_request");
+    }
+  });
+
+  it("keeps each pull request's own hold when one wake covers several", () => {
+    const { text } = combinePullRequestWatchWakes([
+      wake(1, watch(), passed),
+      wake(2, watch({ until: "merged" }), passed),
+    ]);
+    const [first = "", second = ""] = text.split("Update on pull request #2");
+    assert.include(first, "does not keep the thread in Working");
+    assert.notInclude(first, "unwatch_pull_request");
+    assert.include(second, "unwatch_pull_request");
+    assert.lengthOf(text.split("Look into each item"), 2);
+  });
+
   it("is never offered back as a Tab suggestion", () => {
     const { text } = pullRequestWatchMessage({
       number: 42,

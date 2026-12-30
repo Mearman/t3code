@@ -97,8 +97,9 @@ Without a supported hosting integration, the link is saved but its status cannot
 
 - **Agent PR tools**: Agents can read, open, update, comment on, and merge PRs in the thread's repo using your configured sign-in (refusing merges if the head moved since last read).
 - **Watch / babysit a PR**: Ask an agent to watch or babysit a PR (or toggle it in **Linked items** / click the eye icon in thread details). The server checks watched PRs every 2 minutes. On hosts like Forgejo that offer separate check results but no live updates, it also polls running checks every 30 seconds. It wakes the agent when a check fails or needs maintainer approval, required checks pass, someone else comments or reviews, a conflict appears, the PR leaves the merge queue, or the PR merges or closes.
-  - Watched threads stay in the **Working** section while checks run (or until merge/close if the agent is waiting to act) and never auto-settle.
-  - Watching stops automatically on merge/close, Stop, settle/archive, 10 comment-only wakes in a row, or 8 consecutive read failures. Subagents cannot watch PRs—the parent thread watches instead.
+  - A watched thread stays in the **Working** section while checks run, then returns to **Active**. If the agent will act on the PR itself, such as merging it after approval, the thread stays in **Working** until the PR merges or closes. Watched threads never auto-settle.
+  - The watch stays on after the thread leaves **Working**, so a later review, comment, conflict or failed check still wakes the agent.
+  - Watching stops when you or the agent turn it off, and automatically on merge/close, Stop, settle/archive, 10 comment-only wakes in a row, or 8 consecutive read failures. Subagents cannot watch PRs, so the parent thread watches instead.
 
 ## GitHub stacks
 

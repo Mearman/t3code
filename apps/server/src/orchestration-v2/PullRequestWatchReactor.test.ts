@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts/pullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -1559,6 +1560,108 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }),
   );
 
+  // regression: #46218 agents dropped the watch once checks passed, so an approval woke nothing
+  it.effect("keeps waking for reviews after checks pass, without holding the thread", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId, key } = yield* createWatchedThread("approval-wait");
+      let status: "pending" | "success" = "pending";
+      let comments: ReadonlyArray<PullRequestComment> = [];
+      const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            layerWatchSource({
+              watchFingerprint: () => Effect.succeed({ status, remarks: String(comments.length) }),
+              detail: () =>
+                Effect.sync(() => ({
+                  ...watchedPullRequestDetail({
+                    projectId: ProjectId.make(`${threadId}-project`),
+                    number: key.number,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  checks: [{ name: "test", status, description: null, url: null }],
+                })),
+              activity: () =>
+                Effect.sync(() => ({
+                  comments,
+                  commentCount: comments.length,
+                  commentsTruncated: false,
+                  reviewThreads: [],
+                  commits: [],
+                })),
+            }),
+          ),
+        ),
+      );
+      const watchTask = Effect.map(orchestrator.getThreadShell(threadId), (thread) =>
+        derivePendingBackgroundWork({
+          latestRun: undefined,
+          providerThreads: [],
+          turnItems: [],
+          pullRequests: thread?.pullRequests,
+        }).map(({ kind, awaited }) => ({ kind, awaited })),
+      );
+      const wakes = Effect.map(
+        orchestrator.getThreadRecords(threadId, ["messages"]),
+        ({ messages }) =>
+          messages.flatMap(({ notification, text }) =>
+            notification === undefined ? [] : [{ summary: notification.summary, text }],
+          ),
+      );
+      const remark = (overrides: Partial<PullRequestComment>): PullRequestComment => ({
+        id: "remark",
+        kind: "review",
+        body: "",
+        author: { login: "reviewer", name: null, avatarUrl: null },
+        createdAt: "2026-10-02T12:00:00.000Z",
+        url: null,
+        path: null,
+        reviewState: null,
+        ...overrides,
+      });
+
+      yield* reactor.sweep;
+      assert.deepEqual(yield* watchTask, [{ kind: "monitor", awaited: true }]);
+
+      status = "success";
+      yield* reactor.sweep;
+      const passed = yield* wakes;
+      assert.deepEqual(
+        passed.map(({ summary }) => summary),
+        ["#7: checks passed"],
+      );
+      assert.notInclude(passed[0]!.text, "unwatch_pull_request");
+      assert.deepEqual(yield* watchTask, [{ kind: "monitor", awaited: undefined }]);
+
+      yield* TestClock.adjust("10 minutes");
+      const reviewedAt = DateTime.formatIso(yield* DateTime.now);
+      comments = [
+        remark({ id: "review", reviewState: "CHANGES_REQUESTED", createdAt: reviewedAt }),
+      ];
+      yield* reactor.sweep;
+      yield* TestClock.adjust("10 minutes");
+      comments = [
+        ...comments,
+        remark({
+          id: "screenshot",
+          kind: "issue-comment",
+          body: "Still broken: ![screenshot](https://example.com/broken.png)",
+          createdAt: DateTime.formatIso(yield* DateTime.now),
+        }),
+      ];
+      yield* reactor.sweep;
+      const reviewed = yield* wakes;
+      assert.deepEqual(
+        reviewed.map(({ summary }) => summary),
+        ["#7: checks passed", "#7: new comments", "#7: new comments"],
+      );
+      assert.include(reviewed[1]!.text, "CHANGES_REQUESTED");
+      assert.include(reviewed[2]!.text, "Still broken");
+    }),
+  );
+
   it.effect("batches approvals and failures separately per watched head", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1596,7 +1699,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       // Keep the first notification active while the next two arrive in separate sweeps.
       checks = [approval("Build")];
       yield* reactor.sweep;
-      checks = [approval("Test")];
+      checks = [approval("Test"), { ...approval("Lint"), status: "pending" }];
       yield* reactor.sweep;
       checks = [approval("Test"), approval("Preview")];
       yield* reactor.sweep;
@@ -1618,6 +1721,9 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       assert.include(pending[1]!.text, "Test");
       assert.include(pending[1]!.text, "Preview");
       assert.notInclude(pending[1]!.text, "Build");
+      // The rebuilt notice says how the watch holds the thread after its latest read.
+      assert.include(pending[1]!.text, "No check is running");
+      assert.notInclude(pending[1]!.text, "only until the checks finish");
 
       checks = Array.from({ length: 28 }, (_, index) => approval(`Job ${index}`));
       yield* reactor.sweep;

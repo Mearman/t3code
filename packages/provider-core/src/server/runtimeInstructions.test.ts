@@ -6,6 +6,14 @@ import {
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
+  // regression: #46218 a handback to ask for an approval is not the end of the watch
+  it("asks for an unwatch before handback only of PRs the agent is done with", () => {
+    assert.include(
+      PULL_REQUEST_LINKING_INSTRUCTIONS,
+      "Before handback, unwatch_pull_request any you are done with.",
+    );
+  });
+
   it("lists a multi-folder thread's folders and leaves single-folder text unchanged", () => {
     const base = { runtimeMode: "full-access", interactionMode: "default" } as const;
     const single = buildRuntimeInstructions({ harness: "Codex" });

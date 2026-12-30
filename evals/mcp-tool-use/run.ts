@@ -38,7 +38,11 @@ import {
   PreviewAutomationUnavailableError,
 } from "@t3tools/contracts/previewAutomation";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { PullRequestOperationError, PullRequestState } from "@t3tools/contracts/pullRequest";
+import {
+  PullRequestComment,
+  PullRequestOperationError,
+  PullRequestState,
+} from "@t3tools/contracts/pullRequest";
 import { AgentFeedbackMode, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -120,7 +124,10 @@ import { notListedHint } from "../../apps/server/src/peer/PeerForwarding.ts";
 import { PeerTransportFailure } from "../../apps/server/src/peer/PeerMcpClient.ts";
 import { proxyConfig } from "../shared/proxy.ts";
 import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/PullRequestSyncReactor.ts";
-import { PULL_REQUEST_ENDED_CLOSING } from "../../apps/server/src/orchestration-v2/pullRequestWatch.ts";
+import {
+  PULL_REQUEST_ENDED_CLOSING,
+  pullRequestWatchMessage,
+} from "../../apps/server/src/orchestration-v2/pullRequestWatch.ts";
 import { type BackgroundWait, makeBackgroundWait } from "./backgroundWait.ts";
 import { DeviceExpect, gradeDevice } from "./device-grading.ts";
 import { FileLinksExpect, gradeFileLinks } from "./file-link-grading.ts";
@@ -423,6 +430,19 @@ const McpToolUseWorld = Schema.StructWithRest(
   Rest,
 );
 
+/** The state behind a pull request watch wake, for T3's own wake text to become the prompt. */
+const PullRequestWake = Schema.Struct({
+  number: Schema.Number,
+  headSha: Schema.String,
+  /** What the wake reports, in this order. */
+  checksPassed: Schema.Struct({ count: Schema.Number, required: Schema.Boolean }),
+  remarks: Schema.optional(Schema.Array(PullRequestComment)),
+  /** Whether other checks still run, which keeps the thread in Working. */
+  checksPending: Schema.Boolean,
+  /** Set when the agent watches until merge, not only until the checks finish. */
+  until: Schema.optional(Schema.Literal("merged")),
+});
+
 /** One fake thread, one JSON object per line in a case file. */
 export const McpToolUseCase = Schema.Struct({
   id: Schema.String,
@@ -455,6 +475,8 @@ export const McpToolUseCase = Schema.Struct({
         taskEnded: Schema.optional(Schema.Literals(["message", "result"])),
       }),
     ),
+    /** The prompt is T3's wake for this pull request of the world. Leave `prompt` empty. */
+    pullRequestWake: Schema.optional(PullRequestWake),
     priorTurns: Schema.optional(
       Schema.Array(
         Schema.Struct({
@@ -1428,6 +1450,38 @@ const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTo
   const content = found.map((tool) => ({ type: "tool_reference", tool_name: tool.name }));
   return { type: "tool_result", tool_use_id: id, content };
 };
+
+/** T3's wake text for a case's `pullRequestWake`, built by the checkout's own code. */
+export const pullRequestWakeText = (wake: typeof PullRequestWake.Type, repo = "acme/app") =>
+  pullRequestWatchMessage({
+    number: wake.number,
+    url: `https://github.com/${repo}/pull/${wake.number}`,
+    baseBranch: "main",
+    headSha: wake.headSha,
+    report: {
+      changes: [
+        { kind: "checks-passed", ...wake.checksPassed },
+        ...(wake.remarks === undefined
+          ? []
+          : [{ kind: "remarks" as const, remarks: wake.remarks }]),
+      ],
+      currentFailures: [],
+      next: {
+        startedAt: "2026-10-02T12:00:00.000Z",
+        headSha: wake.headSha,
+        failedChecks: [],
+        passed: true,
+        passedChecks: [],
+        remarksThrough: "2026-10-02T12:00:00.000Z",
+        remarkIds: [],
+        conflicting: false,
+        wakes: 0,
+        checksPending: wake.checksPending,
+        ...(wake.until !== undefined && { until: wake.until }),
+      },
+      exhausted: false,
+    },
+  }).text;
 
 /** Messages for a case: reminders, context, prior turns with real tool blocks, then the prompt. */
 export const buildMessages = (sample: Sample) => {
@@ -3898,6 +3952,7 @@ const main = Effect.gen(function* () {
   const selected = yield* Effect.forEach(armCases, (testCase) =>
     Effect.gen(function* () {
       const question = testCase.setup.remoteQuestion;
+      const wake = testCase.setup.pullRequestWake;
       const leftOpen =
         question === undefined
           ? ""
@@ -3931,7 +3986,9 @@ const main = Effect.gen(function* () {
         ...testCase,
         prompt:
           question === undefined || question.taskEnded === "result"
-            ? testCase.prompt
+            ? wake === undefined
+              ? testCase.prompt
+              : pullRequestWakeText(wake, testCase.setup.world?.repo)
             : question.taskEnded === "message"
               ? leftOpen + delegatedCompletionText([question.taskId])
               : remoteQuestionNotice(
