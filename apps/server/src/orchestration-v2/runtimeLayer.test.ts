@@ -2276,17 +2276,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     runId: RunId | null,
     responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
     colorOptions: ReadonlyArray<{ label: string; description: string; value: string }> = [],
+    suffix = "",
   ) {
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
-    const requestId = RuntimeRequestId.make(`${threadId}:request`);
-    const nodeId = NodeId.make(`${threadId}:node`);
-    const itemId = TurnItemId.make(`${threadId}:item`);
+    const requestId = RuntimeRequestId.make(`${threadId}:request${suffix}`);
+    const nodeId = NodeId.make(`${threadId}:node${suffix}`);
+    const itemId = TurnItemId.make(`${threadId}:item${suffix}`);
     yield* eventSink.write({
-      commandId: CommandId.make(`${threadId}:seed`),
+      commandId: CommandId.make(`${threadId}:seed${suffix}`),
       events: [
         {
-          id: EventId.make(`${threadId}:node-event`),
+          id: EventId.make(`${threadId}:node-event${suffix}`),
           type: "node.updated",
           threadId,
           nodeId,
@@ -2310,7 +2311,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           },
         },
         {
-          id: EventId.make(`${threadId}:request-event`),
+          id: EventId.make(`${threadId}:request-event${suffix}`),
           type: "runtime-request.updated",
           threadId,
           nodeId,
@@ -2328,7 +2329,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           },
         },
         {
-          id: EventId.make(`${threadId}:item-event`),
+          id: EventId.make(`${threadId}:item-event${suffix}`),
           type: "turn-item.updated",
           threadId,
           nodeId,
@@ -2373,6 +2374,113 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     });
     return { requestId, nodeId, itemId };
   });
+
+  it.effect("expires an async question once a later message's run completes", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-superseded-question");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Superseded question",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const message: (key: string) => Effect.Effect<OrchestrationV2Run, unknown> =
+        Effect.fnUntraced(function* (key: string) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:${key}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${key}`),
+            text: "Go ahead.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          return (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        });
+      const complete = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          commandId: CommandId.make(`${run.id}:completed`),
+          events: [
+            {
+              id: EventId.make(`${run.id}:completed`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+      });
+      const expiryOf = (requestId: RuntimeRequestId) =>
+        orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime-request.updated" &&
+              event.payload.id === requestId &&
+              event.payload.status === "expired",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+
+      const old = yield* seedPendingQuestion(threadId, null, { type: "message" });
+      const other = yield* seedPendingQuestion(threadId, null, { type: "message" }, [], ":other");
+      yield* TestClock.adjust("1 second");
+
+      // Answering another question starts a run that says nothing about this one.
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make(`${threadId}:answer`),
+        threadId,
+        requestId: other.requestId,
+        answers: { color: "Blue", sizes: [], note: "" },
+      });
+      yield* complete((yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!);
+      yield* TestClock.adjust("1 second");
+
+      const run = yield* message("redirect");
+      yield* TestClock.adjust("1 second");
+      const current = yield* seedPendingQuestion(
+        threadId,
+        null,
+        { type: "message" },
+        [],
+        ":current",
+      );
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        before.runtimeRequests.find((request) => request.id === old.requestId)?.status,
+        "pending",
+      );
+      const expired = yield* expiryOf(old.requestId);
+      yield* complete(run);
+      yield* Fiber.join(expired);
+
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const status = (requestId: RuntimeRequestId) =>
+        after.runtimeRequests.find((request) => request.id === requestId)?.status;
+      assert.equal(status(old.requestId), "expired");
+      assert.equal(status(current.requestId), "pending");
+      assert.equal(after.turnItems.find((item) => item.id === old.itemId)?.status, "cancelled");
+      assert.equal(after.nodes.find((node) => node.id === old.nodeId)?.status, "cancelled");
+      assert.equal(after.turnItems.find((item) => item.id === current.itemId)?.status, "waiting");
+    }),
+  );
 
   it.effect("answers an async question after its provider exits and commits the answer once", () =>
     Effect.gen(function* () {

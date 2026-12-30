@@ -4510,8 +4510,81 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  // The title model cannot hear a voice message, so a thread opened by one is named from metadata
-  // alone. Once the first reply shows what was asked, title the thread again from the conversation.
+  /**
+   * A message from a person or agent sent after an async question, whose run then completed, has moved the thread past that question. Automatic wakes and answers to other questions have not, so their runs leave it open. Callers hold the thread lock, so an answer cannot race this.
+   */
+  const expireSupersededQuestions = Effect.fn("Orchestrator.expireSupersededQuestions")(function* (
+    threadId: ThreadId,
+    completed: OrchestrationV2Run,
+  ) {
+    const { runtimeRequests } = yield* projectionStore.getThreadRecords(
+      threadId,
+      ["runtimeRequests"],
+      { runtimeRequestStatuses: ["pending"] },
+    );
+    const earlier = runtimeRequests.filter(
+      (request) =>
+        request.kind === "user_input" &&
+        request.responseCapability.type === "message" &&
+        DateTime.toEpochMillis(request.createdAt) < DateTime.toEpochMillis(completed.requestedAt),
+    );
+    if (earlier.length === 0) return;
+    const { messages, nodes, turnItems } = yield* projectionStore.getThreadRecords(
+      threadId,
+      ["messages", "nodes", "turnItems"],
+      {
+        messageIds: [completed.userMessageId],
+        nodeIds: earlier.map((request) => request.nodeId),
+        turnItemTypes: ["user_input_request"],
+      },
+    );
+    const message = messages.find((candidate) => candidate.id === completed.userMessageId);
+    if (
+      message === undefined ||
+      (message.createdBy !== "user" && message.createdBy !== "agent") ||
+      message.notification !== undefined ||
+      message.id.startsWith("async-answer:")
+    )
+      return;
+    const now = yield* DateTime.now;
+    const requestIds = new Set(earlier.map((request) => request.id));
+    const nodeIds = new Set(earlier.map((request) => request.nodeId));
+    yield* writeSystemEvents([
+      ...earlier.map((request) => ({
+        type: "runtime-request.updated" as const,
+        threadId,
+        nodeId: request.nodeId,
+        occurredAt: now,
+        payload: { ...request, status: "expired" as const, resolvedAt: now },
+      })),
+      ...nodes
+        .filter((node) => nodeIds.has(node.id))
+        .map((node) => ({
+          type: "node.updated" as const,
+          threadId,
+          nodeId: node.id,
+          ...(node.runId === null ? {} : { runId: node.runId }),
+          occurredAt: now,
+          payload: { ...node, status: "cancelled" as const, completedAt: now },
+        })),
+      ...turnItems.flatMap((item) =>
+        item.type === "user_input_request" && requestIds.has(item.requestId)
+          ? [
+              {
+                type: "turn-item.updated" as const,
+                threadId,
+                ...(item.runId === null ? {} : { runId: item.runId }),
+                ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                occurredAt: now,
+                payload: { ...item, status: "cancelled" as const, completedAt: now, updatedAt: now },
+              },
+            ]
+          : [],
+      ),
+    ]);
+  });
+
+  // The title model cannot hear a voice message, so a thread opened by one is named from metadata alone. Once the first reply shows what was asked, title the thread again from the conversation.
   const retitleVoiceThread = Effect.fn("Orchestrator.retitleVoiceThread")(function* (
     threadId: ThreadId,
     run: OrchestrationV2Run,
@@ -21588,6 +21661,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }),
             ),
           );
+        if (run.status === "completed") {
+          yield* threadDispatch.withLock(threadId, expireSupersededQuestions(threadId, run)).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to expire superseded questions", {
+                threadId,
+                runId: run.id,
+                cause,
+              }),
+            ),
+          );
+        }
         yield* threadDispatch.withLock(threadId, retitleVoiceThread(threadId, run)).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Failed to retitle a voice thread", {
