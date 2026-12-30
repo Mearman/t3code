@@ -1452,7 +1452,7 @@ const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTo
 };
 
 /** T3's wake text for a case's `pullRequestWake`, built by the checkout's own code. */
-export const pullRequestWakeText = (wake: typeof PullRequestWake.Type, repo = "acme/app") =>
+const pullRequestWakeText = (wake: typeof PullRequestWake.Type, repo = "acme/app") =>
   pullRequestWatchMessage({
     number: wake.number,
     url: `https://github.com/${repo}/pull/${wake.number}`,
