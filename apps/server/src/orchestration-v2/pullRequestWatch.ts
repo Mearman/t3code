@@ -739,10 +739,47 @@ const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   "merge-queue-removed": "removed from merge queue",
 };
 
-const WATCHING_CLOSING =
-  "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.";
-const WATCHING_CLOSING_PLURAL =
-  "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox.";
+type WatchClosingMode = "inbox" | "checks-running" | "until-merged";
+
+const watchClosingMode = (
+  watch: Pick<ThreadPullRequestWatch, "until" | "checksPending"> | undefined,
+): WatchClosingMode =>
+  watch?.until === "merged"
+    ? "until-merged"
+    : watch?.checksPending === false
+      ? "inbox"
+      : "checks-running";
+
+const WATCHING_CLOSING_INBOX =
+  "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done: with no checks running, this thread already returns to the user's inbox while the watch stays on for reviews, comments, and later changes. Call unwatch_pull_request only if monitoring this PR is finished and no further wakes are wanted.";
+const WATCHING_CLOSING_INBOX_PLURAL =
+  "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done: with no checks running, this thread already returns to the user's inbox while those watches stay on for reviews, comments, and later changes. Call unwatch_pull_request only for PRs whose monitoring is finished and that need no further wakes.";
+const WATCHING_CLOSING_CHECKS_RUNNING =
+  "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. Once checks finish, this thread returns to the user's inbox automatically while the watch stays on for reviews, comments, and later changes. Call unwatch_pull_request only if monitoring this PR is finished and no further wakes are wanted.";
+const WATCHING_CLOSING_CHECKS_RUNNING_PLURAL =
+  "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. Once checks finish, this thread returns to the user's inbox automatically while those watches stay on for reviews, comments, and later changes. Call unwatch_pull_request only for PRs whose monitoring is finished and that need no further wakes.";
+const WATCHING_CLOSING_UNTIL_MERGED =
+  'Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again unless changing until. End your turn when you are done, and T3 Code wakes you on the next change. Waiting for checks, reviews, or approval is not a handback: keep watching while this PR stays open. To return the thread to the user\'s inbox once checks finish without losing review wakes, call watch_pull_request with until: "checks"; call unwatch_pull_request only if monitoring this PR is finished and no further wakes are wanted.';
+const WATCHING_CLOSING_UNTIL_MERGED_PLURAL =
+  'Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again unless changing until. End your turn when you are done, and T3 Code wakes you on the next change. Waiting for checks, reviews, or approval is not a handback: keep watching while those PRs stay open. To return the thread to the user\'s inbox once checks finish without losing review wakes, call watch_pull_request with until: "checks"; call unwatch_pull_request only for PRs whose monitoring is finished and that need no further wakes.';
+
+const WATCHING_CLOSING_BY_MODE: Record<WatchClosingMode, string> = {
+  inbox: WATCHING_CLOSING_INBOX,
+  "checks-running": WATCHING_CLOSING_CHECKS_RUNNING,
+  "until-merged": WATCHING_CLOSING_UNTIL_MERGED,
+};
+
+const WATCHING_CLOSING_PLURAL_BY_MODE: Record<WatchClosingMode, string> = {
+  inbox: WATCHING_CLOSING_INBOX_PLURAL,
+  "checks-running": WATCHING_CLOSING_CHECKS_RUNNING_PLURAL,
+  "until-merged": WATCHING_CLOSING_UNTIL_MERGED_PLURAL,
+};
+
+const WATCHING_CLOSING_PRECEDENCE: ReadonlyArray<WatchClosingMode> = [
+  "until-merged",
+  "checks-running",
+  "inbox",
+];
 
 /** Only the agent knows whether its reply leaves something open once the thread can settle. */
 export const PULL_REQUEST_ENDED_CLOSING =
@@ -758,20 +795,25 @@ export function combinePullRequestWatchWakes(
   wakes: readonly [PullRequestWatchWake, ...ReadonlyArray<PullRequestWatchWake>],
 ): PullRequestWatchWake {
   if (wakes.length === 1) return wakes[0];
-  const closings = [
-    [`\n\n${PULL_REQUEST_ENDED_CLOSING}`, PULL_REQUEST_ENDED_CLOSING],
-    [`\n\n${WATCHING_CLOSING}`, WATCHING_CLOSING_PLURAL],
-  ] as const;
+  const endedSuffix = `\n\n${PULL_REQUEST_ENDED_CLOSING}`;
+  const watchingSuffixes = WATCHING_CLOSING_PRECEDENCE.map(
+    (mode) => [mode, `\n\n${WATCHING_CLOSING_BY_MODE[mode]}`] as const,
+  );
+  const allSuffixes = [endedSuffix, ...watchingSuffixes.map(([, suffix]) => suffix)];
   const outcomes = wakes.map((wake) => wake.notification.outcome);
+  const hasEnded = wakes.some(({ text }) => text.endsWith(endedSuffix));
+  const watchingMode = WATCHING_CLOSING_PRECEDENCE.find((mode) => {
+    const suffix = `\n\n${WATCHING_CLOSING_BY_MODE[mode]}`;
+    return wakes.some(({ text }) => text.endsWith(suffix));
+  });
   return {
     text: [
       ...wakes.map(({ text }) => {
-        const closing = closings.find(([single]) => text.endsWith(single));
-        return closing ? text.slice(0, -closing[0].length) : text;
+        const suffix = allSuffixes.find((candidate) => text.endsWith(candidate));
+        return suffix ? text.slice(0, -suffix.length) : text;
       }),
-      ...closings.flatMap(([single, combined]) =>
-        wakes.some(({ text }) => text.endsWith(single)) ? [combined] : [],
-      ),
+      ...(hasEnded ? [PULL_REQUEST_ENDED_CLOSING] : []),
+      ...(watchingMode === undefined ? [] : [WATCHING_CLOSING_PLURAL_BY_MODE[watchingMode]]),
     ].join("\n\n"),
     notification: {
       source: { kind: "monitor" },
@@ -812,14 +854,20 @@ export function pullRequestWatchEndMessage(input: {
   };
 }
 
-function watchText(number: number, url: string, lines: readonly string[], exhausted = false) {
+function watchText(
+  number: number,
+  url: string,
+  lines: readonly string[],
+  exhausted = false,
+  closingMode: WatchClosingMode = "checks-running",
+) {
   return [
     `Update on pull request #${number} (${url}), which T3 Code is watching for you:`,
     ...lines,
     "",
     exhausted
       ? `T3 Code stopped watching after ${PULL_REQUEST_WATCH_WAKE_LIMIT} comment-only updates in a row. Call watch_pull_request to watch it again.`
-      : WATCHING_CLOSING,
+      : WATCHING_CLOSING_BY_MODE[closingMode],
   ].join("\n");
 }
 
@@ -864,6 +912,8 @@ export function combineQueuedCheckNotice(
         stamp.number,
         link.url,
         approvalLines(batch, ` on ${stamp.headSha.slice(0, 7)}`),
+        false,
+        watchClosingMode(link.watch),
       ),
       notification: { ...message.notification, source: { ...previous, approvalBatch: batch } },
     };
@@ -903,7 +953,7 @@ export function pullRequestWatchMessage(input: {
   const summary = changes.map((change) => SUMMARY[change.kind]);
   if (exhausted) summary.push("stopped watching");
   return {
-    text: watchText(input.number, input.url, lines, exhausted),
+    text: watchText(input.number, input.url, lines, exhausted, watchClosingMode(input.report.next)),
     notification: {
       source: {
         kind: "monitor",

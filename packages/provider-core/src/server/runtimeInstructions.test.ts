@@ -86,4 +86,15 @@ describe("buildRuntimeInstructions", () => {
     assert.include(block, `\n- Not listed: ${128 - shown} more\n</workspace_folders>`);
     assert.isBelow(new TextEncoder().encode(block).length, 4000);
   });
+
+  it("instructs agents to keep open PRs watched instead of unwatching on handback", () => {
+    assert.include(
+      PULL_REQUEST_LINKING_INSTRUCTIONS,
+      "Keep open PRs watched; unwatch_pull_request only when done.",
+    );
+    assert.notInclude(
+      PULL_REQUEST_LINKING_INSTRUCTIONS,
+      "Before handback, unwatch_pull_request any you watch.",
+    );
+  });
 });

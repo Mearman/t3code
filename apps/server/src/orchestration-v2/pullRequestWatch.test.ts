@@ -5,7 +5,10 @@ import { assert, describe, it } from "@effect/vitest";
 import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptSuggestion";
 
 import {
+  PULL_REQUEST_ENDED_CLOSING,
   PULL_REQUEST_WATCH_WAKE_LIMIT,
+  combinePullRequestWatchWakes,
+  combineQueuedCheckNotice,
   evaluatePullRequestWatch as evaluate,
   pullRequestWatchMessage,
 } from "./pullRequestWatch.ts";
@@ -1294,5 +1297,127 @@ describe("pullRequestWatchMessage", () => {
       offerablePromptSuggestion(turn, "Update the PR description too"),
       "Update the PR description too",
     );
+  });
+
+  it("tailors closing instructions to whether the watch holds Working or already returns to the inbox", () => {
+    const makeWake = (
+      number: number,
+      next: ThreadPullRequestWatch,
+      changes: Parameters<typeof pullRequestWatchMessage>[0]["report"]["changes"] = [
+        { kind: "checks-passed", count: 4, required: true },
+      ],
+    ) =>
+      pullRequestWatchMessage({
+        number,
+        url: `https://github.com/acme/app/pull/${number}`,
+        baseBranch: "main",
+        headSha: "0123456789abcdef",
+        report: { changes, currentFailures: [], next, exhausted: false },
+      });
+
+    const inbox = makeWake(1, watch({ checksPending: false }));
+    assert.include(inbox.text, "already returns to the user's inbox");
+    assert.include(inbox.text, "watch stays on for reviews, comments, and later changes");
+    assert.notInclude(inbox.text, "call unwatch_pull_request first");
+
+    const running = makeWake(2, watch({ checksPending: true }));
+    assert.include(running.text, "Once checks finish, this thread returns to the user's inbox");
+    assert.notInclude(running.text, "call unwatch_pull_request first");
+
+    const untilMerged = makeWake(3, watch({ checksPending: false, until: "merged" }));
+    assert.include(untilMerged.text, "Waiting for checks, reviews, or approval is not a handback");
+    assert.include(untilMerged.text, 'until: "checks"');
+    assert.notInclude(untilMerged.text, "call unwatch_pull_request first");
+
+    const mergedCombined = combinePullRequestWatchWakes([inbox, untilMerged]);
+    assert.include(
+      mergedCombined.text,
+      "Waiting for checks, reviews, or approval is not a handback",
+    );
+    assert.notInclude(mergedCombined.text, "already returns to the user's inbox");
+    assert.equal(
+      mergedCombined.text.match(/Call unwatch_pull_request|call unwatch_pull_request/g)?.length,
+      1,
+    );
+
+    const runningCombined = combinePullRequestWatchWakes([inbox, running]);
+    assert.include(
+      runningCombined.text,
+      "Once checks finish, this thread returns to the user's inbox",
+    );
+    assert.notInclude(runningCombined.text, "already returns to the user's inbox");
+
+    const ended = {
+      text: `Pull request #4 (https://github.com/acme/app/pull/4) was merged into main.\n\n${PULL_REQUEST_ENDED_CLOSING}`,
+      notification: {
+        source: { kind: "monitor" as const },
+        outcome: "completed" as const,
+        summary: "#4: merged, stopped watching",
+      },
+    };
+    const endedAndInbox = combinePullRequestWatchWakes([ended, inbox]);
+    assert.include(endedAndInbox.text, PULL_REQUEST_ENDED_CLOSING);
+    assert.include(endedAndInbox.text, "already returns to the user's inbox");
+  });
+
+  it("preserves the watch closing mode when combining queued approval notices", () => {
+    const linkWatch = watch({ headSha: "0123456789abcdef", checksPending: false });
+    const stamp = {
+      host: "github.com",
+      repository: "acme/app",
+      number: 7,
+      headSha: "0123456789abcdef",
+      watchStartedAt: linkWatch.startedAt,
+    };
+    const combined = combineQueuedCheckNotice(
+      {
+        thread: {
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "acme/app",
+              number: 7,
+              url: "https://github.com/acme/app/pull/7",
+              source: "agent",
+              linkedAt: STARTED,
+              snapshot: null,
+              stack: null,
+              watch: linkWatch,
+            },
+          ],
+        } as never,
+        runs: [{ userMessageId: MessageId.make("m-queued"), status: "queued" }] as never,
+        messages: [
+          {
+            id: MessageId.make("m-queued"),
+            text: "old",
+            notification: {
+              source: {
+                kind: "monitor",
+                pullRequest: stamp,
+                approvalBatch: { total: 1, lines: ["  - ci"] },
+              },
+              outcome: "updated",
+              summary: "#7: checks await approval",
+            },
+          },
+        ] as never,
+      },
+      {
+        text: "new",
+        notification: {
+          source: {
+            kind: "monitor",
+            pullRequest: stamp,
+            approvalBatch: { total: 1, lines: ["  - lint"] },
+          },
+          outcome: "updated",
+          summary: "#7: checks await approval",
+        },
+      },
+    );
+    assert.isDefined(combined);
+    assert.include(combined!.text, "already returns to the user's inbox");
+    assert.notInclude(combined!.text, "call unwatch_pull_request first");
   });
 });
